@@ -61,8 +61,9 @@ button.is-loading:disabled { cursor: wait; }
 .dev-mode-tip { margin: 0; color: #e2a03f; font-size: 12px; }
 .application-update-notice { margin: -2px 0 0; }
 .connection-status { align-items: flex-start; }
-.connection-status code { display: flex; flex: 1; flex-wrap: wrap; justify-content: flex-end; gap: 6px 16px; min-width: 0; }
-.connection-status code span { white-space: nowrap; }
+.connection-status code { display: flex; flex: 1; flex-wrap: nowrap; justify-content: safe flex-end; gap: 6px 16px; min-width: 0; max-width: 100%; overflow-x: auto; overflow-y: hidden; overscroll-behavior-x: contain; scrollbar-width: thin; }
+.connection-status code > span { flex: 0 0 auto; white-space: nowrap; }
+.connection-status code:focus-visible { outline: 2px solid #66d9ef; outline-offset: 2px; border-radius: 2px; }
 code { color: #c9e5ff; font-family: Consolas, monospace; }
 .service-tabs { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-top: 24px; }
 .service-tab { display: grid; place-items: center; min-width: 0; min-height: 48px; padding: 10px 12px; border: 1px solid #2b4562; border-radius: 10px; color: #9eb2cb; background: #0f1c2e; font: 600 15px "Microsoft YaHei", sans-serif; white-space: nowrap; }

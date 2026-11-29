@@ -2512,7 +2512,7 @@ onBeforeUnmount(() => {
         </div>
         <p v-if="applicationUpdateNotice" class="notice application-update-notice">{{ applicationUpdateNotice }}</p>
         <div><span>基线连接</span><code>H2/H3 多流 · 每连接最多 {{ proxy.connections.upstreamStreamLimit }} 个活动流</code></div>
-        <div class="connection-status"><span>连接状态</span><code><span title="当前管理页面与后端的实时状态通道">网页管理：{{ managementProtocol }}</span><span title="本地正在处理的 HTTP 请求数与本地 WebSocket 会话数">本地监听：http1.1_{{ proxy.connections.localHTTP1 }}&nbsp;&nbsp;ws_{{ proxy.connections.localWebSocket }}</span><span title="持续显示当前上游协议和承载类型">上游：{{ upstreamTransportStatus }}&nbsp;&nbsp;ws_{{ proxy.connections.upstreamWebSocket }}&nbsp;&nbsp;上游活动流_{{ proxy.connections.upstreamStreams }}</span><span v-if="proxy.connections.upstreamTransportError" class="connection-error">失败：{{ proxy.connections.upstreamTransportError }}</span></code></div>
+        <div class="connection-status"><span>连接状态</span><code tabindex="0"><span title="当前管理页面与后端的实时状态通道">网页管理：{{ managementProtocol }}</span><span title="本地正在处理的 HTTP 请求数与本地 WebSocket 会话数">本地监听：http1.1_{{ proxy.connections.localHTTP1 }}&nbsp;&nbsp;ws_{{ proxy.connections.localWebSocket }}</span><span title="持续显示当前上游协议和承载类型">上游：{{ upstreamTransportStatus }}&nbsp;&nbsp;ws_{{ proxy.connections.upstreamWebSocket }}&nbsp;&nbsp;上游活动流_{{ proxy.connections.upstreamStreams }}</span><span v-if="proxy.connections.upstreamTransportError" class="connection-error">失败：{{ proxy.connections.upstreamTransportError }}</span></code></div>
         <div v-if="proxy.connections.upstreamSessions.length" class="connection-status">
           <span>上游各连接</span>
           <code>
