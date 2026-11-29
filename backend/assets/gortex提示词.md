@@ -1,6 +1,6 @@
 第一部分：容器结构、选择器与全局输出约定
 1. 工具调用与四类门面容器
-直接调用对应 Gortex MCP 门面工具（入参即外层 JSON 对象，勿套伪函数壳；Gortex `facade-v1` 全量 21 个门面中，本契约收录 14 个本地开发门面，其余 7 个未收录：`explore`、`pr`、`publish_review`、`overlay`、`recall`、`remember`、`review`）。
+直接调用对应 Gortex MCP 门面工具（入参即外层 JSON 对象，勿套伪函数壳；本契约收录 14 个本地开发门面）。
 3. 全局 JSON、无折叠、预算硬锁与缓冲环边界
 - 显式动词头：外层必传 `operation`（`analyze` 必传 `kind`，`capabilities`/`ask` 除外）；服务端 `normalizeFacadeOperation` 会将 `-` 转为 `_` 并转小写，仍须按规范精确书写下划线原名。
 - 强制 `"json"` 与禁传例外：Schema 声明 `format` 的查询/分析统一传 `"format": "json"`（禁 `"toon"`/`"gcx"`/`"markdown"`；仅 `edit.docs`/`wiki`/`skill`/`export_graph` 按需选格式）；`read.file`、`ask` 及未声明 `format` 的操作按严格 Schema 规范不传 `format`。注：运行时 `arg_schema_guard.go` 的 `toolArgShapingKeys` 全局放行 `{format, fields, max_bytes, max_tokens, cursor}`，所有经 `respondJSONOrTOON` 的接口在运行时均可识别这些键，但日常仍以各节标注的严格 Schema 为准。
@@ -40,9 +40,9 @@
 ---
  第三部分：14 个本地开发门面命令与逐位置参数拆解（L1 ~ L3 源码全量核验）
 ---
-零、 工作区与多项目协同中枢 (`workspace` [9] / `workspace_admin` [14])
+零、 工作区与多项目协同中枢 (`workspace` [9] / `workspace_admin` [3])
 1. `workspace` — 工作区只读与导航（冷门面，共 9 个操作）
-> 容器提醒：冷封装门面，全部业务参数（及 `format`/`max_bytes`）放内层 `arguments`；省略 `operation` 服务端默认路由至 `"info"`（非 `"repos"`），务必显式传 `operation`；严禁传 `repo`/`workspace`/`root`/`cwd` 等仓选键（`list_repos`/`workspace_info` 传 `repo` 直接拒绝）。
+> 容器提醒：冷封装门面，全部业务参数（及 `format`/`max_bytes`）放内层 `arguments`；省略 `operation` 服务端默认路由至 `"info"`（非 `"repos"`），务必显式传 `operation`；严禁传 `repo`/`workspace`/`root`/`cwd` 等仓选键（`repos`/`info` 传 `repo` 直接拒绝）。
 完整基准调用模板：
   查仓库清单：`workspace`（`Arguments={"operation":"repos","arguments":{"format":"json","max_bytes":8400}}`）
   查工作区身份：`workspace`（`Arguments={"operation":"info","arguments":{"format":"json","max_bytes":8400}}`）
@@ -61,7 +61,7 @@
   `"graph"`：返回图谱节点与边数量按类型和语言的统计汇总（`per_repo_counts` 为未校验估算值；`gcx` 格式回退 `toon`）。
   `"project"`：跨项目轻量只读符号查询（免切主工程，直接检索指定外部工程或已纳管仓中的符号；不改变当前 `active_project`）。
   `"checkouts"`：列出当前会话可见的工作树家族（`family`）、`checkout_id` 与隔离路径状态（仅读目录缓存，不扫描磁盘）。
-  `"scopes"`：列出所有通过 `workspace_admin.save_scope` 保存的多仓/子路径复用作用域。
+  `"scopes"`：列出所有已保存的多仓/子路径复用作用域。
   `"proxy"`：查询远程 Gortex 代理（federation/proxy）花名册及其全局与会话生效状态。
 其他参数位置逐项说明：
   内层 `arguments` 位置参数逐项说明：
@@ -73,23 +73,17 @@
     `scopes` / `proxy`：无业务入参，传 `{}`。
   顶层严格禁传项：全 9 项严禁传顶层 `output` 与 `repo`/`workspace`/`root`/`cwd` 等仓选键。
 ---
-### 2. `workspace_admin` — 工作区管理与持久化富化（冷门面 + 4 项混合顶层 `output`，共 14 个操作）
+### 2. `workspace_admin` — 工作区管理（冷门面，收录 3 个操作）
 > 门禁与容器提醒：
-> 1. 项目已确保 `track` 就绪时，日常代码分析无需调用本门面（查 Git 历史/归属直接走原生 `git` 命令）；无默认 `operation`，省略必报错。
-> 2. **两类容器形制**：普通 10 项全放内层 `arguments`（严禁传顶层 `output` 与 `repo`/`root`/`cwd`）；**4 项混合分析富化**（`blame`、`coverage`、`sql_rebuild`、`temporal_verify`，对应 `analyze` 禁用的 4 个写状态 `kind`）的内层 `arguments` 允许 `{repo, project, scope, workspace}`（`coverage` 必填 `profile`），而 `format`/`max_bytes`/`compact` 必须放**外层顶层 `output`**！
+> 1. 日常代码分析无需调用本门面（查 Git 历史/归属直接走原生 `git` 命令）；无默认 `operation`，省略必报错。
+> 2. 全部业务参数放内层 `arguments`，严禁传顶层 `output` 与 `repo`/`root`/`cwd` 等仓选键。
 完整基准调用模板：
   切换主工程：`workspace_admin`（`Arguments={"operation":"set_active_project","arguments":{"project":"my-app"}}`）
   增量重索引：`workspace_admin`（`Arguments={"operation":"reindex","arguments":{"path":"my-app","paths":["src/auth"],"format":"json"}}`）
-  追踪新仓库：`workspace_admin`（`Arguments={"operation":"track","arguments":{"path":"E:/repos/my-app","name":"my-app"}}`）
-  移除仓库（需确认删行）：`workspace_admin`（`Arguments={"operation":"untrack","arguments":{"path":"my-app","confirm":false}}`）
-  保存复用作用域：`workspace_admin`（`Arguments={"operation":"save_scope","arguments":{"name":"auth-svc","repos":"my-app","paths":"internal/auth"}}`）
-  预计算 Git 变更频率/发布时间线：`workspace_admin`（`Arguments={"operation":"enrich_churn","arguments":{"path":"my-app","format":"json"}}`）
-  混合特例（外层顶层 `output`）：`workspace_admin`（`Arguments={"operation":"coverage","arguments":{"repo":"my-app","profile":"cover.out"},"output":{"format":"json","max_bytes":8400}}`）
-`operation` 位置可选参数（全部 14 个）：
-  普通管理类（10 个，无顶层 `output`）：
-    `"set_active_project"`：切换并持久化当前活跃主工程（重新限定后续默认工程范围）。
-    `"reindex"`：按 mtime/Merkle 增量重索引变更文件并剔除已删文件（支持 `paths` 局部重索引，开销远低于 `index`）。
-    `"index"`：全量重建指定已追踪仓库的图谱索引（多仓下须先已 `track`）。
+`operation` 位置可选参数（收录 3 个，无顶层 `output`）：
+  `"set_active_project"`：切换并持久化当前活跃主工程（重新限定后续默认工程范围）。
+  `"reindex"`：按 mtime/Merkle 增量重索引变更文件并剔除已删文件（支持 `paths` 局部重索引，开销远低于 `index`）。
+  `"index"`：全量重建指定已追踪仓库的图谱索引。
 ---
 ## 一、 检索中枢 (`search` [7])
 > 检索策略门禁：
@@ -162,7 +156,7 @@
   `"symbols"`：批量精读多个符号的签名、源码（门面默认注入 `include_source: true`）与 1 跳调用者/被调用者样本（仅 `function`/`method`，`callers`/`callees` 各上限 10 条带 `_truncated` 标志；推荐一次 2~8 个；配 `target.symbol` 自动转 `source`、配 `target.file` 自动转 `file`）。无 `ensureFresh` 自动刷新、无 `allow_secrets`/脱敏逻辑。
   `"summary"`：获取文件内定义的所有符号结构大纲（剔除 `KindFile`/`KindImport`，自动 `ensureFresh`，附 `dependents` 与 `etag`；无定义符号的已索引文件返回 `file_not_indexed` 引导；`read` 中唯一允许域过滤器的操作）。
   `"editing_context"`：改码前单次装配目标文件的定义、导入、`called_by`（跨文件硬上限 20）与 `calls`（跨文件硬上限 20），自动 `ensureFresh`；仅 `compress_bodies: true` 时附加 `source_compressed`。
-  `"history"`：查询当前 Gortex 会话内已修改符号的计次、变动轨迹与 `churning` 标记（修改 `>=3` 次为 `true`；查 Git 行级历史请用原生 `git` 或 `workspace_admin.blame`/`analyze(kind="churn")`）。
+  `"history"`：查询当前 Gortex 会话内已修改符号的计次、变动轨迹与 `churning` 标记（修改 `>=3` 次为 `true`；查 Git 行级历史请用原生 `git` 或 `analyze(kind="churn")`）。
   `"artifact"`：读取 `.gortex.yaml::artifacts` 登记的非代码知识资产元数据、引用符号与正文（单文件上限 64 KiB，超出置 `content_truncated: true`）。
 其他参数位置逐项说明：
   `target` 位置（严格单属性）：
@@ -332,7 +326,7 @@ operation	寻址容器（互斥）	options 容器与 repo	output 容器
 
 防报错五大红线（analyze 参数跨 kind 极度分裂，且全量严格校验 additionalProperties: false）：
 
-顶层鉴别键固定为 "kind"（全库唯一，严禁写成 "operation"；省略默认 "help"）。4 个写状态 kind（blame/coverage/sql_rebuild/temporal_verify）已被禁止，须改走 workspace_admin。
+顶层鉴别键固定为 "kind"（全库唯一，严禁写成 "operation"；省略默认 "help"）。
 重型分析严禁并发（单并发槽硬锁）：cycles、dead_code、hotspots、bottlenecks、clusters、components、kcore、louvain、pagerank、scc、wcc 等全图扫描 kind 服务端限并发 = 1，严禁并发同时调两个重型分析（否则立刻报 expensive analysis already running），须串行调用并等待 daemon 富化完成。
 严禁乱传 target：96 个 kind 中只有 4 个允许 target——co_change（file|symbol）、why（symbol）、def_use（symbol）必填，impact（file|symbol）可选；其余 92 个 kind 绝对禁传 target！
 严禁乱传 repo 与 output：13 个全禁域 kind 严禁传 repo/project/workspace/scope；communities/health/lint/recent_changes/help 没有 output 容器（禁塞 format）；impact/clones/untested/cross_repo 的 limit 放 output 而非 options。多仓下 path_prefix、cycles.scope、untested.file_prefix 全部必须带前导 <repo>/。
@@ -524,7 +518,7 @@ kind	单并发重型	target	options 关键字段与 repo 权限	output 精确形
   查单门面操作列表：`capabilities`（`Arguments={"domain":"change","detail":"summary"}`）
   查精确入参 Schema：`capabilities`（`Arguments={"domain":"edit","operation":"batch","detail":"schema"}`）
 `capabilities` 参数逐项说明：
-  `domain`（字符串，可选）：21 个全量门面名之一；省略时返回全部 21 个门面摘要及操作数。
+  `domain`（字符串，可选）：全量门面名之一；省略时返回全部门面摘要及操作数。
   `operation`（字符串，可选）：该门面下的具体 `operation`（或 `analyze` 下的 `kind`）；省略时返回该门面下所有操作清单。
   `detail`（字符串，可选，默认 `"summary"`）：仅 `"schema"` 返回精确 `input_schema` 与 `request_shape`，其余值（或省略）均返回摘要（勿传 `"operations"`）。
 `ask` 完整基准调用模板（无 `output`，参数放 `options`）：
