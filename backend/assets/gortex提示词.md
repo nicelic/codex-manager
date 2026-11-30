@@ -1,18 +1,16 @@
 第一部分：容器结构、选择器与全局输出约定
 1. 工具调用与收录范围
-直接调用对应 Gortex MCP 门面工具（入参即外层 JSON 对象，勿套伪函数壳，勿外包 `Arguments`/`arguments`/`params`）。下文各单工具章节的模板只列纯入参 JSON（归属该章节标题指定的门面工具）；跨工具段落则显式标明 `调用 <工具名>，入参 <JSON>`。直连 MCP 宿主直接传入该 JSON；经 `call_mcp_tool` 转发的宿主将工具名填入 `ToolName`、该 JSON 填入 `Arguments`（`ServerName="gortex"`）。注：入参 JSON 中的 `"output"` 是控制返回格式与体积的**输入参数**，不是返回结果。Gortex `facade-v1` 全量共 21 个门面：
-- 本契约收录 **14 个**本地开发门面（其中 `ask` 未配置 LLM 研究提供方时 `operations: []` 不可用）。
-- **其余 7 个未收录门面（`explore`、`pr`、`publish_review`、`overlay`、`recall`、`remember`、`review`）及 `edit.apply_overlay`**：日常本地编码不要盲猜调用；确需使用时必须先调用 `capabilities`，入参 {"domain":"<门面名>","operation":"<操作名>","detail":"schema"}，核对后再调用。
+直接调用对应 Gortex MCP 门面工具（入参即外层 JSON 对象，勿套伪函数壳，勿外包 `Arguments`/`arguments`/`params`）。下文各单工具章节的模板只列纯入参 JSON（归属该章节标题指定的门面工具）；跨工具段落则显式标明 `调用 <工具名>，入参 <JSON>`。直连 MCP 宿主直接传入该 JSON；经 `call_mcp_tool` 转发的宿主将工具名填入 `ToolName`、该 JSON 填入 `Arguments`（`ServerName="gortex"`）。注：入参 JSON 中的 `"output"` 是控制返回格式与体积的**输入参数**，不是返回结果。Gortex `facade-v1` 本地开发门面共 **12 个**：
+- 本契约完整收录以下 **12 个**本地开发门面（`workspace`、`workspace_admin`、`search`、`read`、`edit`、`refactor`、`change`、`analyze`、`relations`、`trace`、`session`、`capabilities`）。
 
-2. 四类门面容器总表（严禁混用容器形制）
+2. 三类门面容器总表（严禁混用容器形制）
 - **平铺门面**（`search`、`read`、`edit`、`refactor`、`change`、`relations`、`trace`、`analyze`）：顶层直接放 `operation`（**全库仅 `analyze` 用 `kind`**）+ 专属载荷（`target`/`to`/`source`/`query`/`match`/`replacement`/`content`/`changes`/`guard`/`dry_run`）+ `options` + `output`；**严禁外包 `"arguments"`**。
-- **冷封装门面**（`workspace`、`workspace_admin` 普通项、`response`、`session`）：顶层放 `operation`（`session.subscribe/unsubscribe` 另放顶层 `channel`）+ 内层 `arguments`（全部业务参数及 `format`/`max_bytes` 放 `arguments` 内）；**严禁传顶层 `output`**。
-- **混合特例**（`workspace_admin` 承接的 4 个写状态分析项 `blame`/`coverage`/`sql_rebuild`/`temporal_verify`）：业务与域选择器放内层 `arguments`，`format`/`max_bytes`/`compact` 必须放**外层顶层 `output`**。
-- **自省与研究门面**（`capabilities`、`ask`）：无 `operation` 鉴别头；`capabilities` 顶层传 `domain`/`operation`/`detail`，`ask` 顶层传 `question` + `options`（无 `output`，且当前环境未启用）。
+- **冷封装门面**（`workspace`、`workspace_admin`、`session`）：顶层放 `operation` + 内层 `arguments`（全部业务参数及 `format`/`max_bytes` 放 `arguments` 内）；**严禁传顶层 `output`**。
+- **自省门面**（`capabilities`）：无 `operation` 鉴别头，顶层传 `domain`/`operation`/`detail`（无 `output`）。
 
 3. 全局 JSON、无折叠、预算硬锁与运行时拦截边界
-- 显式动词头：外层必传 `operation`（`analyze` 必传 `kind`，`capabilities`/`ask` 除外）；服务端 `normalizeFacadeOperation` 会将 `-` 转为 `_` 并转小写，仍须按规范精确书写下划线原名。
-- 强制 `"json"` 与禁传例外：Schema 声明 `format` 的查询/分析统一传 `"format": "json"`（禁 `"toon"`/`"gcx"`/`"markdown"`；仅 `edit.docs`/`wiki`/`skill`/`export_graph` 按需选格式）；`read.file`、`ask` 及未声明 `format` 的操作按严格 Schema 规范不传 `format`。
+- 显式动词头：外层必传 `operation`（`analyze` 必传 `kind`，`capabilities` 除外）；服务端 `normalizeFacadeOperation` 会将 `-` 转为 `_` 并转小写，仍须按规范精确书写下划线原名。
+- 强制 `"json"` 与禁传例外：Schema 声明 `format` 的查询/分析统一传 `"format": "json"`（禁 `"toon"`/`"gcx"`/`"markdown"`）；`read.file` 及未声明 `format` 的操作按严格 Schema 规范不传 `format`。
 - 运行时拦截边界（源码实核）：服务端对两类错误字段直接**硬拒报 `invalid_argument`**——① `target.*`/`to.*` 不被目标操作消费（`rejectInertFacadeSelector`）；② 17 个仓选类键（`repo`/`project`/`workspace`/`root`/`cwd`/`dir`/`worktree` 等）传给未声明消费的操作（`validateFacadeRequestFields`）。其余未声明键在 `arg_schema_guard.go` 默认模式下附 `_ignored_options` 警告（且 `toolArgShapingKeys` 全局放行 `format`、`fields`、`max_bytes`、`max_tokens`、`cursor`），日常仍严格以各节 Schema 为准。
 - 绝对无折叠：`read.file`/`read.source`/`read.editing_context` 必须显式传 `"compress_bodies": false`；全库禁用 `compact: true`、`summary_only: true` 及改码前 `fidelity_globs`（如 `:omit`）/`max_lines` 截略；`read.symbols` 保持 `include_source: true`。
 - 分片、预算与标量底线：`read.file` 严禁盲读整文件，必传 `options.offset`（1 基行号）与 `options.limit`（推荐 `50~80`，硬上限 `<=150`，高密度中文/长行收紧至 `35~60`）+ `output: {"max_bytes": 8400}`。`respbudget.go` **只裁剪顶层数组字段，绝不截断 `read.file` 的 `content` 或 `read.source` 的 `source` 标量正文**（控体积须靠 `limit` 或 `options.max_chars`，超大单函数改用 `read.file` 分片）。服务端省略 `max_bytes`/`max_tokens` 时默认上限 `40000` 字节（非无上限，传 `0` 才退出该轴；`max_tokens` 按 `3.5` 字节/Token 与 `max_bytes` 取更严者）；日常支持 `max_bytes` 的查询统一按 `8400`（`search.winnow` 按 `8250`）防溢出。
@@ -48,9 +46,9 @@
 触发 `output.txt` 截断或缓冲句柄时，你可以使用宿主原生工具读取 `output.txt`，但是后面必须要更加注意第一部分第 3 点的分片规则，必须严格限制读取大小，不能因为能够使用原生工具就放肆不加限制。
 严禁原生读取本地 `mcp/gortex/*.json`；已知接口直接调用不空转 `capabilities`；一旦返回任何参数校验错误，立即停猜并调用一次 `capabilities`，入参 {"domain":"<门面名>","operation":"<操作名>","detail":"schema"} 对照纠偏（同 `domain+operation` 本会话禁重复再查）。
 ---
-第三部分：14 个本地开发门面命令与逐位置参数拆解（`gortex-0.64.11` 源码全量核验）
+第三部分：12 个本地开发门面命令与逐位置参数拆解（`gortex-0.64.11` 源码全量核验）
 ---
-零、 工作区与多项目协同中枢 (`workspace` [9] / `workspace_admin` [常用 3 + 管理 11])
+零、 工作区与多项目协同中枢 (`workspace` [9] / `workspace_admin` [3])
 1. `workspace` — 工作区只读与导航（冷门面，共 9 个操作）
 > 容器提醒：冷封装门面，全部业务参数（及 `format`/`max_bytes`）放内层 `arguments`；省略 `operation` 服务端默认路由至 `"info"`（非 `"repos"`），务必显式传 `operation`；严禁传 `repo`/`workspace`/`root`/`cwd` 等仓选键（`repos`/`info` 传 `repo` 直接拒绝）。
 完整基准调用模板（工具：`workspace`）：
@@ -83,22 +81,18 @@
     `scopes` / `proxy`：无业务入参，传 `{}`。
   顶层严格禁传项：全 9 项严禁传顶层 `output` 与 `repo`/`workspace`/`root`/`cwd` 等仓选键。
 ---
-### 2. `workspace_admin` — 工作区管理与写状态富化（冷门面 + 4 项混合顶层 `output`，共 14 个操作）
+### 2. `workspace_admin` — 工作区项目与索引管理（冷门面，共 3 个操作）
 > 门禁与容器提醒：
 > 1. 日常代码分析无需调用本门面（查 Git 历史/归属直接走原生 `git` 命令）；无默认 `operation`，省略必报错。
-> 2. **常用 3 项（全放内层 `arguments`，严禁传顶层 `output` 与 `repo`/`root`/`cwd`）**：特别注意 `index` 必填仓库**绝对路径**（`arguments.path`），而 `reindex` 可传仓前缀或绝对路径且 `arguments.path` 可省略。
-> 3. **4 项写状态分析特例**（`blame`、`coverage`、`sql_rebuild`、`temporal_verify`，对应 `analyze` 禁用的 4 个写状态 `kind`）：内层 `arguments` 允许 `repo`、`project`、`scope`、`workspace`（`coverage` 必填 `profile`），而 `format`/`max_bytes`/`compact` 必须放**外层顶层 `output`**！
-完整基准调用模板（常用 3 项，工具：`workspace_admin`）：
+> 2. 全部业务参数（及 `format`）均放内层 `arguments`，严禁传顶层 `output` 与 `repo`/`root`/`cwd`；`index` 必填仓库**绝对路径**（`arguments.path`），`reindex` 可传仓前缀或绝对路径且 `arguments.path` 可省略。
+完整基准调用模板（工具：`workspace_admin`）：
   切换主工程：{"operation":"set_active_project","arguments":{"project":"my-app"}}
   增量重索引：{"operation":"reindex","arguments":{"path":"my-app","paths":["src/auth"],"format":"json"}}
   全量重索引（必填绝对路径，无 `format`）：{"operation":"index","arguments":{"path":"E:/repos/my-app"}}
-常用 3 项说明：
+`operation` 位置可选参数（全部 3 个）：
   `"set_active_project"`：切换并持久化当前活跃主工程（必填 `arguments.project`）。
   `"reindex"`：按 mtime/Merkle 增量重索引变更文件并剔除已删文件（可选 `path` 仓前缀/绝对路径、`paths` 局部子路径数组、`format`；开销远低于 `index`）。
   `"index"`：全量重建指定仓库图谱索引（必填 `arguments.path` 为仓库绝对路径）。
-其余 11 项低频管理/富化操作（日常无需记忆，确需使用时先调用 `capabilities`，入参 {"domain":"workspace_admin","operation":"<op>","detail":"schema"} 现查）：
-  写状态分析 4 项（**外层顶层 `output`**）：`blame`、`coverage`（必填 `arguments.profile`）、`sql_rebuild`、`temporal_verify`（需 LLM）。
-  仓库/作用域管理 7 项（无顶层 `output`）：`track`、`untrack`、`save_scope`、`delete_scope`、`enrich_churn`、`enrich_releases`、`feedback`。
 ---
 ## 一、 检索中枢 (`search` [7])
 > 检索策略门禁：
@@ -172,7 +166,7 @@
   `"symbols"`：批量精读多个符号的签名、源码（门面默认注入 `include_source: true`）与 1 跳调用者/被调用者样本（仅 `function`/`method`，`callers`/`callees` 各上限 10 条带 `_truncated` 标志；推荐一次 2~8 个；配 `target.symbol` 自动转 `source`、配 `target.file` 自动转 `file`）。无 `ensureFresh` 自动刷新、无 `allow_secrets`/脱敏逻辑。
   `"summary"`：获取文件内定义的所有符号结构大纲（剔除 `KindFile`/`KindImport`，自动 `ensureFresh`，附 `dependents` 与 `etag`；无定义符号的已索引文件返回 `file_not_indexed` 引导，直接转 `read.file` 勿重试；`read` 中唯一允许域过滤器的操作）。
   `"editing_context"`：改码前单次装配目标文件的定义、导入、`called_by`（跨文件硬上限 20）与 `calls`（跨文件硬上限 20），自动 `ensureFresh`；仅 `compress_bodies: true` 时附加 `source_compressed`。
-  `"history"`：查询当前 Gortex 会话内已修改符号的计次、变动轨迹与 `churning` 标记（修改 `>=3` 次为 `true`；查 Git 行级历史请用原生 `git` 或调用 `analyze`，入参 {"kind":"churn","output":{"format":"json"}}）。
+  `"history"`：查询当前 Gortex 会话内已修改符号的计次、变动轨迹与 `churning` 标记（修改 `>=3` 次为 `true`；查 Git 行级历史请直接用原生 `git` 命令）。
   `"artifact"`：读取 `.gortex.yaml::artifacts` 登记的非代码知识资产元数据、引用符号与正文（单文件上限 64 KiB，超出置 `content_truncated: true`）。
 其他参数位置逐项说明：
   `target` 位置（严格单属性）：
@@ -201,14 +195,16 @@
     `artifact`：`{"format": "json"}`（Schema 无 `max_bytes`，仅 `json`/`toon` 无 `gcx`；运行时 `respondJSONOrTOON` 识别 `max_bytes`/`fields`/`max_tokens`）。
     `history`：省略 `output` 或 `{"compact": false}`（Schema 无 `format`/`max_bytes`；运行时 `respondJSONOrTOON` 识别 `format`/`fields`/`max_bytes`/`max_tokens`）。
 ---
-## 三、 修改与重构中枢 (`edit` [主力 4 + 导出 5] / `refactor` [主力 2 + 受限 4])
-### 5. `edit` — 代码与文件修改（平铺门面；省略 `operation` 默认 `"file"` 写盘，务必显式传 `operation`！）
+## 三、 修改与重构中枢 (`edit` [4] / `refactor` [主力 2 + 受限 4])
+### 5. `edit` — 代码与文件修改（平铺门面，共 4 个操作；省略 `operation` 默认 `"file"` 写盘，务必显式传 `operation`！）
+
+
 > 键名防串记与源码陷阱铁律：
 > 1. 单发 `edit.file` / `edit.symbol`：顶层用 `match` + `replacement` + `target`（严禁写 `old_string`/`old_source`）；CRLF/LF 行尾自动容错（触发时返回 `eol_normalized: true`）。
 > 2. 批量 `edit.batch`：`changes[]` 内须显式写 `op` 并用 `old_string`/`new_string`（`edit_file`）或 `old_source`/`new_source`（`edit_symbol`）；省略 `op` 仅按字段自动推断 `edit_file`/`edit_symbol`，`move_file`/`delete_file` 省略必报错；严禁写 `match`/`replacement`/`target`/`null`！
 > 3. **Schema 键位修正**：`guard` 仅在 `edit.file` 声明 `expected_occurrences`；`base_sha` 在 `edit.file`/`edit.write`/`edit.symbol` 的严格 Schema 中位于 `options`（非 `guard`；`edit.write` Schema 无 `guard` 容器）。
 > 4. 遇 `tool_blocked_by_mode` 先调用 `session`，入参 {"operation":"planning_mode","arguments":{"mode":"editing"}} 解锁（若遇工作流阶段锁 `tool_out_of_phase` 则调 `session.workflow` 推进或停止），禁连闪重试；UTF-16 源码文件拒改（涵盖 `edit.file`/`symbol`/`write` 覆写/`batch`）。
-主力改码 4 项基准调用模板（工具：`edit`）：
+完整基准调用模板（工具：`edit`）：
   单文件单点替换（含跨文件并发首选）：
     {"operation":"file","target":{"file":"my-app/src/a.rs"},"match":"old_call()","replacement":"new_call()","guard":{"expected_occurrences":1},"dry_run":false}
   原子/同文件多处批量修改：
@@ -217,12 +213,12 @@
     {"operation":"symbol","target":{"symbol":"my-app/src/b.rs::calc"},"match":"x + 1","replacement":"x + 2","dry_run":false}
   新建文件或整文件覆写：
     {"operation":"write","target":{"file":"my-app/src/new_mod.rs"},"content":"pub fn ready() -> bool { true }\n","dry_run":false}
-主力 4 项说明：
+`operation` 位置可选参数（全部 4 个）：
   `"file"`：单文件字符串精准替换（或 `replace_all: true` 全量替换）；带 `checkParseGate` 语法门禁与 `dry_run` unified-diff 预览，并独享 `guard.expected_occurrences`，单点修改及跨不同文件独立修改首选。
   `"batch"`：跨文件强原子事务或同文件 `>= 2` 处叠加修改（支持 `edit_file`、`edit_symbol`、`move_file`、`delete_file` 混合，失败全回滚，带持久化事务回执）；内部无 `checkParseGate`，源码改后优先跑原生编译/类型检查（仅确认已配 LSP 时可选 `change.diagnostics`）。
   `"symbol"`：限定在单个符号源码体内精准替换 1 处（支持 `dry_run` unified-diff 预览；无 `checkParseGate`、`guard`、`replace_all` 与 `allow_parse_errors`）。
   `"write"`：新建文件或整文件全量覆写（带 `checkParseGate`）。
-主力 4 项参数位置逐项说明：
+其他参数位置逐项说明：
   `target` 位置（严格单属性）：
     `file`、`write`：必填 `{"file": "<repo>/path/to/file"}`；
     `symbol`：必填 `{"symbol": "<repo>/path::Symbol"}`；
@@ -239,7 +235,7 @@
     `dry_run`（布尔）：`file`/`symbol`/`write`/`batch` 默认 `false`（建议实写均显式传 `false`）。注：`file`/`symbol`/`write` 的 `dry_run: true` 均返回 unified-diff 预览；`batch` 的 `dry_run: true` 仅返回依赖序计划与路径生命周期校验，**不检查磁盘内容里的 `old_string`/`old_source` 是否匹配**。
   `guard` 位置（严格 Schema 仅 `file` 声明）：
     `expected_occurrences`（整数，仅 `file`）：期望匹配次数（可配 `replace_all: true` 断言全量替换数；0 禁用）。
-  `options` 位置（主力 4 项严禁传 `repo`/`project`/`workspace`/`scope` 等仓选键！）：
+  `options` 位置（全 4 项严禁传 `repo`/`project`/`workspace`/`scope` 等仓选键！）：
     `file` 专属：`base_sha`（Git Blob SHA-1 漂移守卫）、`replace_all`（布尔，默认 `false`）、`allow_parse_errors`（布尔，跳过 `checkParseGate`）、`mutation_id`（幂等键）、`physical_evidence`（布尔，返回落盘后重读 SHA-256；**严禁与 `dry_run: true` 同传**，且对含敏感值的配置文件会直接拒绝，写工具无 `allow_secrets` 参数可放行）、`digest`（仅 `"sha256"`，须配 `physical_evidence: true`）。
     `symbol` 专属：`base_sha`、`mutation_id`、`physical_evidence`（同 `file`）、`digest`（严禁传 `allow_parse_errors`/`replace_all`/`guard`）。
     `write` 专属：`base_sha`、`allow_parse_errors`、`mutation_id`、`physical_evidence`（同 `file`）、`digest`。
@@ -247,14 +243,12 @@
   `output` 位置：
     `batch`：推荐省略 `output`（或传 `{"compact": false}`）；绝对严禁传 `"output": null` 或 `compact: true`。
     `file`/`symbol`/`write`：不传 `output`（严禁传 `format`）。
-低频脚手架与产物导出 5 项（日常改码不用，确需生成文档/Wiki/图谱/Skill 时先调用 `capabilities`，入参 {"domain":"edit","operation":"<op>","detail":"schema"} 现查；核心避雷）：
-  `scaffold`（默认 `dry_run: true`，实写必传 `false`，必填 `target.symbol` + `options.new_name`）、`docs`（多仓 `options.path_prefix` 须带 `<repo>/`）、`export_graph`（`options.scope` 是 Mermaid 范围，单选 `"architecture"`、`"communities"`、`"processes"`、`"all"`，而非 Saved-Scope）、`wiki`（`options.repo` 是输出子目录 slug 而非仓过滤器，固定 `enhance: false`）、`skill`（必填 `options.directory`，保持 `compress: false`）。另有未收录第 10 项 `apply_overlay`，日常不调用。
 ---
 ### 6. `refactor` — 语义级重构与 LSP 自动修复（平铺门面，共 6 个操作；省略 `operation` 默认 `"rename"` 写盘，务必显式传 `operation`！）
 > 分层与高危纠偏提醒：
 > 1. **主力跨语言重构（`rename`、`delete`）**：**`refactor.delete` 的 `dry_run` 服务端默认是 `true`**（与 `rename`/`move`/`inline` 默认 `false` 不同！），真正删除必须显式传 `"dry_run": false`！
 > 2. **受限操作（按环境与语种准入，不满足禁盲调）**：
->    - `fix_all` 与 `apply_code_action` 强依赖对应语言 LSP 就绪且**直接写盘无 `dry_run`**（行列号均为 **0-based**）；**一旦遇 `no_lsp_for`，同会话对同语言立即熔断**、改走原生编译检查 + `edit.file`，禁止重试！（且 `apply_code_action` 依赖低频 `change.code_actions` 提供的 `index`）。
+>    - `fix_all` 与 `apply_code_action` 强依赖对应语言 LSP 就绪且**直接写盘无 `dry_run`**（行列号均为 **0-based**）；**一旦遇 `no_lsp_for`，同会话对同语言立即熔断**、改走原生编译检查 + `edit.file`，禁止重试！（且 `apply_code_action` 依赖 `change.code_actions` 提供的 `index`）。
 >    - `move` 与 `inline` 当前**仅支持 Go 语言**（非 Go 仓库严禁调用，必报错）。
 完整基准调用模板（工具：`refactor`）：
   全局重命名（主力）：{"operation":"rename","target":{"symbol":"my-app/src/a.rs::old_fn"},"new_name":"new_fn","dry_run":false}
@@ -289,25 +283,25 @@
   `output` 位置：
     仅 `delete` 支持 `{"format": "json"}`（无 `max_bytes`）；其余 5 个操作不传 `output`。
 ---
-四、 改前影响预判与写回执辅助 (`change` [按需选用，非改后必跑])
+四、 改前影响预判与写回执辅助 (`change` [7，按需选用，非改后必跑])
 
 定位与分层选用门禁（核心原则）：
 - 与原生工具分工明确（不强制跑 `change` 闭环）：日常改完代码后的编译、类型检查、运行测试与 diff 核对，直接走宿主原生命令（`cargo check` / `cargo test` / `go test` / `pytest` / `npm test` / `git diff` / `git status`），不要每次改完都强跑 `change.detect` / `change.diagnostics` / `change.tests`！
 - 分层按需选用：
   - **主力（有图谱壁垒，按需选用）**：① 改公共函数/核心结构前评估分层爆炸半径与动态分发边界（`impact`）；② 改签名前静态核验调用点/实现破坏与返回值用法（`verify`）；③ 超大仓库全量测试过慢时，按改动符号静态反查受影响测试（`tests`）。
   - **超时应急**：写操作超时需确认 `disk_status` 与 `graph_status` 时查 `receipt`（平时重读文件或原生 `git diff` 即可）。
-  - **次选（高报错、日常优先原生替代）**：`detect`（仅整仓已跟踪 `git diff` → 符号映射，日常直接用原生 `git diff`）与 `diagnostics`（强依赖 LSP 在线，日常直接用原生编译检查）。
+  - **次选（依赖外部前置，日常优先原生替代）**：`detect`（仅整仓已跟踪 `git diff` → 符号映射，日常直接用原生 `git diff`）、`diagnostics`（强依赖 LSP 在线，日常直接用原生编译检查）与 `code_actions`（仅配合 `refactor.apply_code_action` 获取 LSP 修复动作 `index`）。
 
 防报错五大红线（基于 `gortex-0.64.11` 源码与 Schema 实核，严禁凭直觉混填）：
-1. 必须显式传 `operation`：省略 `operation` 服务端默认路由到 `"contract"`（非 `"detect"`），务必显式传 `operation`。
-2. `target` 与 `source` 严格看表：`impact`/`tests` 用 `target`（`tests` 禁传 `file`；`impact` 优先传 `symbol`/`symbols`，传 `file` 仅限源码文件）；`verify`/`receipt`/`detect`/`diagnostics` 用 `source`（`receipt` 键名是 `path` 不是 `file`；**`detect` 仅支持整仓 `git diff`，严禁传 `target` / `target.file`，严禁按文件循环并发调用**）。
-3. 禁盲信报错里的 `data.accepted_by` 重试：服务端 `facadeSelectorReaches` 对 `tests`/`edit_plan`/`guards`/`contract`/`pattern` 存在 `target.file` 宽泛误报，收到 `unsupported_target` 时直接按本表纠偏，严禁照 `accepted_by` 盲目换操作重试。
-4. 禁乱塞 `options.repo` 与 `output.format`：仅 `detect`/`diagnostics` 允许 `options.repo`（`impact`/`verify` 连 `options` 容器都没有，`tests`/`receipt` 严禁传 `repo`）；仅 `impact` 接受 `output.format` 与 `output.max_bytes`（且 `limit`/`offset`/`summary_only` 在 `output` 内），`tests`/`verify`/`receipt`/`diagnostics` 直接省略 `output`，`detect` 的 `output` 仅允许 `{"summary_only": false}`。
-5. 环境前置失败立即熔断：`diagnostics` 遇 `no_lsp_for` 时，同会话对同语言立即熔断、改走原生编译检查，禁止再调；`impact` 对无代码符号文件（如 `.toml`/`.json`/`.yaml`/`.md`）报 `file_not_indexed` 时立即止损，勿重试或重索引。
+1. 必须显式传 `operation`：省略 `operation` 不会默认路由到 `"detect"`，务必显式传 `operation`。
+2. `target` 与 `source` 严格看表：`impact`/`tests` 用 `target`（`tests` 禁传 `file`；`impact` 优先传 `symbol`/`symbols`，传 `file` 仅限源码文件）；`verify`/`receipt`/`detect`/`diagnostics`/`code_actions` 用 `source`（`receipt` 键名是 `path` 不是 `file`；**`detect` 仅支持整仓 `git diff`，严禁传 `target` / `target.file`，严禁按文件循环并发调用**）。
+3. 禁盲信报错里的 `data.accepted_by` 重试：服务端 `facadeSelectorReaches` 对 `tests` 等操作存在 `target.file` 宽泛误报，收到 `unsupported_target` 时直接按本表纠偏，严禁照 `accepted_by` 盲目换操作重试。
+4. 禁乱塞 `options.repo` 与 `output.format`：仅 `detect`/`diagnostics`/`code_actions` 允许 `options.repo`（`impact`/`verify` 连 `options` 容器都没有，`tests`/`receipt` 严禁传 `repo`）；仅 `impact` 接受 `output.format` 与 `output.max_bytes`（且 `limit`/`offset`/`summary_only` 在 `output` 内），`tests`/`verify`/`receipt`/`diagnostics`/`code_actions` 直接省略 `output`，`detect` 的 `output` 仅允许 `{"summary_only": false}`。
+5. 环境前置失败立即熔断：`diagnostics`/`code_actions` 遇 `no_lsp_for` 时，同会话对同语言立即熔断、改走原生编译检查，禁止再调；`impact` 对无代码符号文件（如 `.toml`/`.json`/`.yaml`/`.md`）报 `file_not_indexed` 时立即止损，勿重试或重索引。
 
-7. `change` — 改前影响分析、局部选测与写回执（平铺门面，严禁外包 `"arguments"`）
+7. `change` — 改前影响分析、局部选测与写回执（平铺门面，共 7 个操作，严禁外包 `"arguments"`）
 
-核心 6 项容器防报错速查表（按当前未改源码的 `gortex-0.64.11` 实际 Schema）：
+核心 7 项容器防报错速查表（按当前未改源码的 `gortex-0.64.11` 实际 Schema）：
 
 | operation | 层级 | 寻址容器（互斥） | options 容器与 repo | output 容器 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -317,6 +311,7 @@
 | `"receipt"` | 应急 | `source: {"path":"<repo>/..."}` 或省去改用 `options` | `options` 可选键：`mutation_id`、`receipt`（禁 `repo`） | 无 `output`（禁传） |
 | `"detect"` | 次选 | `source: {"scope":"unstaged"}`（`scope` 单选：`"unstaged"` 默认、`"staged"`、`"all"`、`"compare"`；**禁传 `target`**） | `options` 可选键：`repo`、`base_ref`、`limit`、`offset` | `{"summary_only": false}`（禁 `format`/`max_bytes`） |
 | `"diagnostics"` | 次选 | `source: {"file":"<repo>/..."}` | `options` 可选键：`repo`、`project`、`wait`、`timeout_ms` | 无 `output`（禁传） |
+| `"code_actions"` | 次选 | `source: {"file":"<repo>/..."}` | `options` 可选键：`repo`、`project`、`start_line`、`start_char`、`end_line`、`end_char`、`only`（均 0-based） | 无 `output`（禁传） |
 
 完整基准调用模板（工具：`change`，直接照抄防错）：
 - 主力（改前查爆炸半径）：{"operation":"impact","target":{"symbol":"my-app/src/main.rs::main"},"output":{"format":"json","max_bytes":8400,"limit":100,"summary_only":false}}
@@ -325,28 +320,25 @@
 - 应急（写超时查落盘与图谱回执）：{"operation":"receipt","source":{"path":"my-app/src/main.rs"}} 或 {"operation":"receipt","options":{"mutation_id":"mut-01"}}
 - 次选（仅需整仓 Git 变更符号映射，日常优先原生 `git diff`）：{"operation":"detect","source":{"scope":"unstaged"},"options":{"repo":"my-app","limit":100},"output":{"summary_only":false}}
 - 次选（仅确认已配 LSP 时用，日常优先原生编译检查）：{"operation":"diagnostics","source":{"file":"my-app/src/main.rs"},"options":{"repo":"my-app","wait":false}}
+- 次选（获取 LSP 修复动作 `index`，配合 `refactor.apply_code_action`）：{"operation":"code_actions","source":{"file":"my-app/src/main.rs"},"options":{"repo":"my-app","start_line":10,"start_char":0,"end_line":11,"end_char":0}}
 
-核心 6 个 `operation` 逐项说明：
+`operation` 位置可选参数（全部 7 个）：
 - `"impact"`：改前评估目标符号或源码文件的风险爆炸半径（`d=1` 必断、`d=2` 可能受影响、`d=3` 需测，附受影响执行流/社区、`test_files` 及动态分发不可解析边界 `lower_bound`/`boundaries`；对无代码符号的文件会返回 `file_not_indexed`，立即止损勿重试）。
 - `"verify"`：改公共接口/函数签名前，静态核验会破坏哪些调用点与接口实现方，并按返回值消费方式（`return_usage`）分类统计。
 - `"tests"`：仅静态沿调用图列出受改动符号影响的测试文件、测试函数与运行命令（不会实际执行测试；仅大仓精准选测时按需调用，实际验证仍跑原生测试）。
 - `"receipt"`：写操作超时或流式中断后，按 `source.path`、`options.mutation_id` 或 `options.receipt` 查询 `disk_status` 与 `graph_status`（全省略列近期记录；回执保留 30 分钟）。
 - `"detect"`：基于整仓 `git diff` 盘点工作区变更并映射到受影响符号与爆炸半径（不支持单文件 `target.file` 过滤，非 Git 目录或未跟踪新文件不可用；多仓必传 `options.repo`）。
 - `"diagnostics"`：读取目标文件最近一次 LSP 诊断（需对应语言 LSP 已运行，否则返回 `no_lsp_for` 并同会话熔断，无 LSP 时直接走原生编译检查）。
-
-其余中低频操作（日常无需记忆，确需使用时先调用 `capabilities`，入参 {"domain":"change","operation":"<op>","detail":"schema"} 现查容器后再调用）：架构/API/顺序类：`guards`（架构守卫）、`contract`（改前风险合同；仅建议用 `target: {"symbols": [...]}` 符号源，避开当前服务端 `normalizeFacadeChangeTargets` 对非符号源与 `source` 键名冲突的拦截）、`api_impact`（HTTP/gRPC 路由跨服务影响）、`edit_plan`（多符号依赖编辑序）、`pattern`（示例符号结构模式）、`ranges`（行区间转符号）、`code_actions`（LSP 修复动作列表，0-based）、`preview`/`simulate`（影子预演）、`compare_overlay`/`compare_branches`/`overlay_state`/`overlay_branches`（会话 overlay 查询）。
+- `"code_actions"`：读取文件指定 0-based 行列区间内可用的 LSP CodeAction（如 `quickfix`、`source.organizeImports`）及其 `index`，供 `refactor.apply_code_action` 复用同一坐标与 `only` 元组执行（需 LSP 就绪，遇 `no_lsp_for` 即熔断）。
 ---
-五、 架构分析中枢 (`analyze` [96] — 顶层必传 `"kind"`，严禁写 `"operation"`！)
+五、 架构分析中枢 (`analyze` [核心 14 项；其余可用 `help` + `capabilities` 现查] — 顶层必传 `"kind"`，严禁写 `"operation"`！)
 
-防报错五大红线（`analyze` 参数跨 `kind` 极度分裂；传错 `target` 或仓选键直接报 `invalid_argument`，其余未声明键触发 `_ignored_options`）：
-1. 顶层鉴别键固定为 `"kind"`（全库唯一，严禁写成 `"operation"`；省略默认 `"help"`）。**4 个写状态 `kind`（`blame`、`coverage`、`sql_rebuild`、`temporal_verify`）已被 `analyze` 硬拒（`tool_blocked_by_mode`），严禁在 `analyze` 上调用或重试**，确需执行须改走 `workspace_admin`（且 `output` 放顶层）。
-2. 重型分析严禁并发且须等预热完成（单并发槽硬锁，共 20 个 `expensiveAnalyzeKinds`）：
-   - 图算法与核心扫描 11 项：`cycles`、`dead_code`、`hotspots`、`bottlenecks`、`clusters`、`components`、`kcore`、`louvain`、`pagerank`、`scc`、`wcc`；
-   - 全语料扫描 9 项：`connectivity_health`、`constructors_missing_fields`、`doc_staleness`、`drupal_hooks`、`edge_audit`、`external_calls`、`role`、`swiftui_views`、`uikit_classes`。
-   - 以上 20 项服务端限并发 = 1（并发即报 `expensive analysis already running`），且 daemon 富化未达 `enrichment_complete` 前会报预热未完成；务必串行调用。
-3. 严禁乱传 `target`：96 个 `kind` 中只有 4 个允许 `target`——`co_change`（`file` 或 `symbol`）、`why`（`symbol`）、`def_use`（`symbol`）必填，`impact`（`file` 或 `symbol`）可选；其余 92 个 `kind` 绝对禁传 `target`！（特别注意：面向单文件的 `lint` 也**禁传 `target.file`**，路径须放 `options.path`，且仅内置 `gofmt`/`ruff`/`shellcheck`，日常优先用原生构建/Lint）。
-4. 严禁乱传 `repo` 与 `output`：13 个全禁域 `kind` 严禁传 `repo`/`project`/`workspace`/`scope`；`communities`/`health`/`lint`/`recent_changes`/`help` 没有 `output` 容器（禁塞 `format`）；`impact`/`clones`/`untested`/`cross_repo` 的 `limit` 放 `output` 而非 `options`。多仓下 `path_prefix`、`cycles.scope`、`untested.file_prefix` 全部必须带前导 `<repo>/`。
-5. 冷门 `kind` 绝不盲猜入参：高频项直接照下表与模板调用；其余冷门 `kind` 先调用 `analyze`，入参 {"kind":"help"} 查名，再调用一次 `capabilities`，入参 {"domain":"analyze","operation":"<kind>","detail":"schema"} 核对后再调用。
+防报错五大红线（`analyze` 参数跨 `kind` 分裂明显；传错 `target` 或仓选键直接报 `invalid_argument`，其余未声明键触发 `_ignored_options`）：
+1. 顶层鉴别键固定为 `"kind"`（全库唯一，严禁写成 `"operation"`；省略默认 `"help"`）。
+2. 重型分析严禁并发且须等预热完成（服务端单并发槽硬锁）：表中标记重型的图算法或全语料扫描类 `kind`（如 `cycles`、`dead_code`、`hotspots` 等）服务端限并发 = 1（并发即报 `expensive analysis already running`），且 daemon 富化未达 `enrichment_complete` 前会报预热未完成；务必串行调用。
+3. 严禁乱传 `target`：核心 14 项中仅 `def_use`（必填 `target.symbol`）与 `impact`（可选 `target.file`/`target.symbol`）允许 `target`，其余全部禁传 `target`。
+4. 严禁乱传 `repo` 与 `output`：核心项严格按下方速查表传参（`untested`、`architecture`、`help` 严禁传 `repo`；`help` 禁传 `output`；`impact`/`cross_repo`/`untested` 的 `limit` 放在 `output` 而非 `options`）。多仓下 `path_prefix`、`cycles.scope`、`untested.file_prefix` 全部必须带前导 `<repo>/`。
+5. 其余冷门 `kind` 绝不盲猜入参：高频项直接照下表与模板调用；确需使用下表之外的其余分析 `kind` 时，先调用 `analyze`（入参 {"kind":"help"}）查名，再调用一次 `capabilities`（入参 {"domain":"analyze","operation":"<kind>","detail":"schema"}）核对精确 Schema（含 `target`/`repo`/`output` 约束）后再调用。
 
 8. `analyze` — 静态图谱分析、安全审计与架构度量（平铺门面，严禁外包 `"arguments"`）
 
@@ -377,19 +369,7 @@
 - SAST 安全漏洞扫描：{"kind":"sast","options":{"repo":"my-app","language":"rust","severity":"error,warning"},"output":{"format":"json","max_bytes":8400}}
 - 未测生产符号扫描（禁 `repo`，`file_prefix` 须含 `<repo>/`，`output` 仅 `limit`）：{"kind":"untested","options":{"file_prefix":"my-app/src/","min_fan_in":1},"output":{"limit":50}}
 - 跨仓契约检查：{"kind":"contracts","options":{"action":"list","repo":"my-app"},"output":{"format":"json","max_bytes":8400}}
-- 查询全量 96 个 `kind` 速查目录（无 `output`）：{"kind":"help"}
-
-全量 96 个 `kind` 域选择器与 `output` 速查红黑名单（防冷门项踩雷）：
-- 域选择器白名单（13 全禁 + 3 部分 + 80 全限）：
-  - 全禁域（13 个，严禁传 `repo`/`project`/`workspace`/`scope`）：`architecture`、`coupling`、`churn`、`co_change`、`untested`、`extraction`、`knowledge_gaps`、`surprising_connections`、`agent_config`（仅允许 `root`）、`inspection_catalog`、`replay`、`lint`（必填 `options.path`，日常优先用原生构建/Lint）、`help`。
-  - 部分限域（3 个）：`contracts` 仅允许 `repo`、`project`、`ref`；`citation` 仅允许 `repo`；`why` 仅允许记忆域 `scope`（单选 `"workspace"` 或 `"global"`）。
-  - 其余 80 个 `kind`：均允许 `repo`、`project`、`scope`、`workspace`（注意 `cycles` 的 `scope` 为路径前缀，`cross_repo` 的 `repo` 为边界仓名）。
-- `output` 5 档形制（全库禁传 `compact: true`）：
-  - 完全无 `output`（5 个）：`communities`、`health`、`lint`、`recent_changes`、`help`。
-  - 仅 `compact`（1 个）：`agent_config`（省略或 `{"compact": false}`）。
-  - 仅 `limit`（1 个）：`untested`（`{"limit": 50}`）。
-  - 仅 `{"format":"json"}` 无 `max_bytes`（12 个）：`architecture`、`coupling`、`co_change`、`churn`、`extraction`、`inspection_catalog`、`inspections`、`why`、`replay`、`citation`、`knowledge_gaps`、`surprising_connections`（其中除 `architecture`/`inspection_catalog`/`inspections`/`citation` 外均可在 `output` 附 `limit`）。
-  - 其余 77 个 `kind`：传 `{"format": "json", "max_bytes": 8400}`（其中 `impact`/`clones`/`cross_repo`/`error_surface`/`unsafe_patterns` 可在 `output` 附 `limit`）。
+- 查询全部支持的 `kind` 速查目录（无 `output`）：{"kind":"help"}
 ---
 ## 六、 关系网络中枢 (`relations` [11])
 > 核心门禁与高危纠偏：
@@ -417,6 +397,8 @@
   `"references"`：综合入边、同名符号与导入文件判定“符号是否被使用”（可用 `options.name` 查已删符号短名）。
   `"declaration"`：根据代码使用点片段（字面量或 RE2 正则）反向定位其原始声明符号。
   `"import_path"`：给定要导入的符号名（裸名或 `pkg.Sym`）与目标文件路径，直接返回正确的导入路径与是否已导入。
+
+  
 其他参数位置逐项说明：
   `target` 位置（严格单属性）：
     `callers`、`dependencies`、`usages`、`implementations`、`overrides`、`hierarchy`、`dependents`、`cluster`：必填 `{"symbol": "<repo>/path::Symbol"}`（严禁传 `target.file`，查文件依赖须把文件节点 ID 放进 `target.symbol`）。
@@ -487,23 +469,17 @@
     `path`、`flow`、`taint`、`cfg`、`call_chain`：`{"format": "json", "max_bytes": 8400}`（`call_chain` 严禁传 `compact: true`）。
     `walk`、`graph`：`{"format": "json"}`（Schema 无 `max_bytes`）。
 ---
-## 八、 会话解锁 (`session`)、自省 (`capabilities`) 与低频/停用门面 (`response` / `ask`)
-### 11. `session` — 会话模式解锁与低频治理（冷门面，共 8 个公开操作，无默认 `operation`，严禁传顶层 `output` 与仓选键！）
-日常高频主力 2 项（工具：`session`，用于解除模式锁与工作流阶段锁）：
+## 八、 会话解锁 (`session`) 与自省 (`capabilities`)
+### 11. `session` — 会话模式与工作流解锁（冷门面，共 2 个操作，无默认 `operation`，严禁传顶层 `output` 与仓选键！）
+完整基准调用模板与操作说明（工具：`session`，用于解除模式锁与工作流阶段锁）：
   切换规划/编辑模式（解 `tool_blocked_by_mode`）：{"operation":"planning_mode","arguments":{"mode":"editing"}}
-  阶段工作流控制（解 `tool_out_of_phase`；阶段顺序 `explore → implement → verify`；`action` 单选：`"start"`、`"advance"`、`"status"`、`"stop"`）：{"operation":"workflow","arguments":{"action":"status"}}
-低频 6 项（单 Agent 日常开发极少用到，确需使用先调用 `capabilities`，入参 {"domain":"session","operation":"<op>","detail":"schema"} 现查）：
-  `subscribe` / `unsubscribe`（**顶层必填 `channel`** 严禁塞进 `arguments`，单选 `"daemon_health"`、`"diagnostics"`、`"graph_invalidated"`、`"stale_refs"`、`"workspace_readiness"`）、`cursor`（有状态游标，`goto` 必填精确符号 ID 不走短名解析）、`agents`（多 Agent 注册/文件建议锁）、`proxy_enable` / `proxy_disable`（会话级远程代理开关，必填 `arguments.slug`）。
+  阶段工作流控制（解 `tool_out_of_phase`；三阶段依次推进（勘察 → 实现 → 验证）；`action` 单选：`"start"`、`"advance"`、`"status"`、`"stop"`）：{"operation":"workflow","arguments":{"action":"status"}}
 
 ### 12. `capabilities` — 门面自省（平铺自省，无 `operation` 头）
 完整基准调用模板（工具：`capabilities`）：
   查全库门面总览：{"detail":"summary"}
   查单门面操作列表：{"domain":"change","detail":"summary"}
   查精确入参 Schema：{"domain":"edit","operation":"batch","detail":"schema"}
-参数说明：`domain`（21 个全量门面名之一，可选）、`operation`（具体 `operation` 或 `analyze` 的 `kind`，可选）、`detail`（仅 `"schema"` 返回精确 `input_schema` 与 `request_shape`，省略默认 `"summary"`，勿传 `"operations"`）。
-
-### 13. `response`（低频缓冲提炼）与 14. `ask`（当前环境未启用）
-- `response`（冷门面，5 操作 `stats`/`peek`/`slice`/`grep`/`export_context`，默认 `stats`，全放内层 `arguments`，严禁传顶层 `output`）：仅缓存 `[1024 B, 8 MiB]` 且成功的非 `response` 输出（最近 8 条）；**注意捕获发生在 `max_bytes: 8400` 裁剪之后**，已被 `8400` 裁掉的尾部无法用本门面恢复，日常实用率低，仅需对未裁正文的大结果做二次 `grep`/`slice` 时按需调用（参数不明先查 `capabilities`）。
-- `ask`（当前本地环境实测调用 `capabilities`，入参 {"domain":"ask"} 返回 `operations: []`，**未配置 LLM 研究提供方不可用，严禁盲调**；仅未来确认启用提供方后再调 `capabilities` 现查参数）。
+参数说明：`domain`（上述 12 个门面名之一，可选）、`operation`（具体 `operation` 或 `analyze` 的 `kind`，可选）、`detail`（仅 `"schema"` 返回精确 `input_schema` 与 `request_shape`，省略默认 `"summary"`，勿传 `"operations"`）。
 ---
 > 总结（通用分析与改码主链路）：`workspace.repos` 定仓认前缀 → `search`（`text`/`symbols`/`winnow`）精确定位 → `read`（`source`/`symbols`/`file`）精读未折叠原文 → `relations`（`callers`/`usages`/`dependencies`）核对影响 → `edit`（`file`/`batch`/`write`）/`refactor`（`rename`/`delete`）稳态修改 → 原生编译/测试/`git` 闭环验证；其余 `change`（主力 `impact`/`verify`/`tests`）、`trace`、`analyze` 按任务实际需要自主选用，并严守各门面容器形制、路径前缀与熔断契约。
