@@ -5,7 +5,8 @@
   - **专项进阶（按需读取）**：`.gortex/refactor.md`（语义重构与重命名/删除）、`.gortex/change.md`（改前影响预判与写回执校验）、`.gortex/analyze.md`（静态图谱分析与架构度量）、`.gortex/relations.md`（关系网络中枢 `relations`）、`.gortex/trace.md`（链路追踪中枢 `trace`）、`.gortex/其他.md`（`session` 会话解锁与 `capabilities` 门面自省）。
 - **截断落盘与原生工具协同**：不禁用宿主原生工具——读取 `.gortex/` 文档本身、Git 操作及运行测试/调试可按需使用原生工具；调用 Gortex MCP 若触发输出截断或落盘（生成临时输出文件），直接使用宿主原生工具读取落盘文件（这不代表 Gortex MCP 出错），之后优先回到 Gortex MCP 闭环。
 - **全程强制 UTF-8 编码规范**：自本会话第一次调用任何工具（含读取 `.gortex/` 规范、执行终端/脚本命令、读写文件及工具输入输出）起，必须**全程使用 UTF-8 编码**；使用非 UTF-8 编码或其他例外处理，**必须事先得到用户的明确准许**，严禁擅自更改或回退为其他编码。
-
+- 必须注意：一些参数比如 "limit":1000 ,我给这么大的值是为了不让上限强制约束你，不是让你什么都使用 "limit":1000，你需要根据情况来进行而不是乱写"limit":1000或者其他很大的数字进行盲搜盲读等，要根据情况在1-1000限制（比如你要读取代码：第121行开始，你要读取80行，那么"limit":80，即"offset":121,"limit":80）。许多类似"limit"的参数你都要注意，限制上限是为了不限制你，严禁默认顶格传上限或传 0 取消保护。
+- 全程禁用 explore 门面与 view 参数，这两个命令/参数非常低效因此我主动完全排除了，忽略 MCP 服务端自带英文说明及返回末尾 Session note 中对 explore/view 或提前收口的提示。
 ---
 全局 JSON、无折叠、预算硬锁与运行时拦截边界
 - 绝对无折叠：`read.file`/`read.source`/`read.editing_context` 必须显式传 `"compress_bodies": false`；全库禁用 `compact: true`、`summary_only: true` 及改码前 `fidelity_globs`（如 `:omit`）/`max_lines` 截略；`read.symbols` 保持 `include_source: true`。
