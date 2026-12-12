@@ -4,12 +4,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::integrations::{
-    codex_toml_entry_matches_expected, extract_codex_gortex_section,
+    codex_toml_entry_matches_expected, extract_codex_gortex_section, gortex_agent_available,
     gortex_all_project_rule_files, gortex_builtin_prompt_body, gortex_cursor_frontmatter_info,
-    gortex_embedded_prompt_docs, gortex_marked_block, gortex_prompt_block,
-    join_codex_toml_with_block, normalize_gortex_line_endings, parse_codex_gortex_section_to_json,
-    parse_jsonc_value, remove_gortex_prompt, render_codex_toml_block, upsert_gortex_cursor_prompt,
-    upsert_gortex_prompt, GORTEX_AGENTS, GORTEX_DEFAULT_PROMPT_FILES, GORTEX_REQUIRED_PROMPT_FILE,
+    gortex_cursor_rule_path, gortex_embedded_prompt_docs, gortex_legacy_project_rule_files,
+    gortex_marked_block, gortex_prompt_block, join_codex_toml_with_block,
+    normalize_gortex_line_endings, parse_codex_gortex_section_to_json, parse_jsonc_value,
+    remove_gortex_prompt, render_codex_toml_block, upsert_gortex_cursor_prompt, GORTEX_AGENTS,
+    GORTEX_DEFAULT_PROMPT_FILES, GORTEX_REQUIRED_PROMPT_FILE,
 };
 use super::ownership::{
     gortex_artifact_fingerprint, gortex_delete_project_mcp_record,
@@ -26,7 +27,6 @@ pub const GORTEX_PROJECT_MCP_AGENTS: &[&str] = &[
     "claude",
     "cursor",
     "copilot",
-    "vscode",
     "opencode",
     "gemini",
 ];
@@ -469,7 +469,7 @@ pub fn gortex_register_project_mcp_for_single_agent(
     agent: &str,
     executable: &str,
     install_root: &Path,
-    _available: Option<&BTreeMap<String, bool>>,
+    available: Option<&BTreeMap<String, bool>>,
 ) -> Vec<String> {
     let mut warnings = Vec::new();
     let p = Path::new(project);
@@ -485,6 +485,19 @@ pub fn gortex_register_project_mcp_for_single_agent(
     }
 
     if !GORTEX_PROJECT_MCP_AGENTS.contains(&agent) {
+        return warnings;
+    }
+
+    let is_avail = available
+        .and_then(|a| a.get(agent).copied())
+        .unwrap_or_else(|| gortex_agent_available(agent));
+    if !is_avail {
+        warnings.extend(gortex_remove_project_mcp_for_single_agent(
+            executable,
+            project,
+            agent,
+            install_root,
+        ));
         return warnings;
     }
 
@@ -512,7 +525,7 @@ pub fn gortex_remove_project_mcp_for_single_agent(
         }
         return warnings;
     }
-    if !GORTEX_PROJECT_MCP_AGENTS.contains(&agent) {
+    if !GORTEX_PROJECT_MCP_AGENTS.contains(&agent) && agent != "vscode" {
         return warnings;
     }
     let res = match agent {
@@ -547,13 +560,14 @@ pub fn gortex_register_project_mcp_for_project(
             available,
         ));
     }
-    warnings.extend(gortex_register_project_mcp_for_single_agent(
-        project,
-        "antigravity",
-        executable,
-        install_root,
-        available,
-    ));
+    for legacy_agent in ["antigravity", "vscode"] {
+        warnings.extend(gortex_remove_project_mcp_for_single_agent(
+            executable,
+            project,
+            legacy_agent,
+            install_root,
+        ));
+    }
     warnings
 }
 
@@ -571,16 +585,22 @@ pub fn gortex_remove_project_mcp(
             install_root,
         ));
     }
-    for agent in GORTEX_AGENTS {
-        if !GORTEX_PROJECT_MCP_AGENTS.contains(agent) {
+    for extra in GORTEX_AGENTS {
+        if !GORTEX_PROJECT_MCP_AGENTS.contains(extra) {
             warnings.extend(gortex_remove_project_mcp_for_single_agent(
                 executable,
                 project,
-                agent,
+                extra,
                 install_root,
             ));
         }
     }
+    warnings.extend(gortex_remove_project_mcp_for_single_agent(
+        executable,
+        project,
+        "vscode",
+        install_root,
+    ));
     warnings
 }
 
@@ -620,7 +640,35 @@ pub fn gortex_project_dir(project: &str) -> PathBuf {
     Path::new(&clean_path_str(project)).join(".gortex")
 }
 
+fn cleanup_empty_rule_parent_dir(rule_path: &Path) {
+    if let Some(parent) = rule_path.parent() {
+        let name = parent.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if name == "rules" {
+            let _ = fs::remove_dir(parent);
+            if let Some(grand) = parent.parent() {
+                if grand.file_name().and_then(|s| s.to_str()) == Some(".cursor") {
+                    let _ = fs::remove_dir(grand);
+                }
+            }
+        } else if name == ".github" {
+            let _ = fs::remove_dir(parent);
+        }
+    }
+}
+
 pub fn ensure_project_gortex_prompt_docs(project: &str, install_root: &Path) -> Vec<String> {
+    ensure_project_gortex_prompt_docs_with_cursor(
+        project,
+        install_root,
+        gortex_agent_available("cursor"),
+    )
+}
+
+pub fn ensure_project_gortex_prompt_docs_with_cursor(
+    project: &str,
+    install_root: &Path,
+    cursor_available: bool,
+) -> Vec<String> {
     let mut warnings = Vec::new();
     let project_clean = clean_path_str(project);
     let proj_path = Path::new(&project_clean);
@@ -641,6 +689,8 @@ pub fn ensure_project_gortex_prompt_docs(project: &str, install_root: &Path) -> 
             return warnings;
         }
     };
+
+    gortex_delete_project_prompt_records(&mut ownership, &project_clean);
 
     for (name, embedded_bytes) in gortex_embedded_prompt_docs() {
         let target = gortex_dir.join(&name);
@@ -667,24 +717,33 @@ pub fn ensure_project_gortex_prompt_docs(project: &str, install_root: &Path) -> 
         );
     }
 
-    let builtin_body = gortex_builtin_prompt_body();
-    for (agent, rule_path) in gortex_all_project_rule_files(&project_clean) {
-        let res = if agent == "cursor" {
-            upsert_gortex_cursor_prompt(&rule_path, builtin_body)
-        } else {
-            upsert_gortex_prompt(&rule_path, builtin_body)
-        };
-        match res {
+    // 清理早期版本错误写到项目根目录的平台规则块，改为统一走平台全局内置提示词 + 项目级 .gortex/ 分层文档
+    for (_, rule_path) in gortex_legacy_project_rule_files(&project_clean) {
+        match remove_gortex_prompt(&rule_path, "") {
+            Ok(_) => cleanup_empty_rule_parent_dir(&rule_path),
+            Err(e) => warnings.push(format!("清理旧版项目规则 {} 失败: {}", rule_path.display(), e)),
+        }
+    }
+
+    let cursor_rule = gortex_cursor_rule_path(&project_clean);
+    if cursor_available {
+        let builtin_body = gortex_builtin_prompt_body();
+        match upsert_gortex_cursor_prompt(&cursor_rule, builtin_body) {
             Ok((_, fp)) => {
                 gortex_project_prompt_record(
                     &mut ownership,
-                    agent,
+                    "cursor",
                     &project_clean,
-                    &rule_path.to_string_lossy(),
+                    &cursor_rule.to_string_lossy(),
                     &fp,
                 );
             }
-            Err(e) => warnings.push(format!("写入项目规则 {} 失败: {}", rule_path.display(), e)),
+            Err(e) => warnings.push(format!("写入 Cursor 项目规则 {} 失败: {}", cursor_rule.display(), e)),
+        }
+    } else {
+        match remove_gortex_prompt(&cursor_rule, "") {
+            Ok(_) => cleanup_empty_rule_parent_dir(&cursor_rule),
+            Err(e) => warnings.push(format!("清理 Cursor 项目规则 {} 失败: {}", cursor_rule.display(), e)),
         }
     }
 
@@ -692,6 +751,58 @@ pub fn ensure_project_gortex_prompt_docs(project: &str, install_root: &Path) -> 
         warnings.push(e);
     }
 
+    warnings
+}
+
+pub fn upsert_project_cursor_rule_owned(project: &str, install_root: &Path) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let project_clean = clean_path_str(project);
+    if !Path::new(&project_clean).is_dir() {
+        return warnings;
+    }
+    let cursor_rule = gortex_cursor_rule_path(&project_clean);
+    let builtin_body = gortex_builtin_prompt_body();
+    match upsert_gortex_cursor_prompt(&cursor_rule, builtin_body) {
+        Ok((_, fp)) => {
+            if let Ok(mut ownership) = read_gortex_ownership(install_root) {
+                gortex_project_prompt_record(
+                    &mut ownership,
+                    "cursor",
+                    &project_clean,
+                    &cursor_rule.to_string_lossy(),
+                    &fp,
+                );
+                if let Err(e) = write_gortex_ownership(install_root, &ownership) {
+                    warnings.push(e);
+                }
+            }
+        }
+        Err(e) => warnings.push(format!("写入 Cursor 项目规则 {} 失败: {}", cursor_rule.display(), e)),
+    }
+    warnings
+}
+
+pub fn remove_project_cursor_rule_owned(project: &str, install_root: &Path) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let project_clean = clean_path_str(project);
+    if project_clean.is_empty() {
+        return warnings;
+    }
+    let cursor_rule = gortex_cursor_rule_path(&project_clean);
+    match remove_gortex_prompt(&cursor_rule, "") {
+        Ok(_) => cleanup_empty_rule_parent_dir(&cursor_rule),
+        Err(e) => warnings.push(format!("移除 Cursor 项目规则 {} 失败: {}", cursor_rule.display(), e)),
+    }
+    if let Ok(mut ownership) = read_gortex_ownership(install_root) {
+        let norm_proj = project_clean.replace('/', "\\").to_ascii_lowercase();
+        ownership.project_prompts.retain(|_, v| {
+            !(v.agent == "cursor"
+                && v.project.replace('/', "\\").to_ascii_lowercase() == norm_proj)
+        });
+        if let Err(e) = write_gortex_ownership(install_root, &ownership) {
+            warnings.push(e);
+        }
+    }
     warnings
 }
 
@@ -707,8 +818,9 @@ pub fn remove_project_gortex_prompt_docs(
     }
 
     for (_, rule_path) in gortex_all_project_rule_files(&project_clean) {
-        if let Err(e) = remove_gortex_prompt(&rule_path, "") {
-            warnings.push(format!("移除项目规则 {} 失败: {}", rule_path.display(), e));
+        match remove_gortex_prompt(&rule_path, "") {
+            Ok(_) => cleanup_empty_rule_parent_dir(&rule_path),
+            Err(e) => warnings.push(format!("移除项目规则 {} 失败: {}", rule_path.display(), e)),
         }
     }
 
@@ -757,14 +869,9 @@ pub fn gortex_project_exclude_entries() -> &'static [&'static str] {
         "/.cursor/mcp.json",
         "/.cursor/rules/gortex-workflow.mdc",
         "/.github/mcp.json",
-        "/.github/copilot-instructions.md",
-        "/.vscode/mcp.json",
         "/.codex/config.toml",
         "/.gemini/settings.json",
         "/opencode.json",
-        "/AGENTS.md",
-        "/CLAUDE.md",
-        "/GEMINI.md",
     ]
 }
 
@@ -1023,55 +1130,34 @@ pub fn inspect_project_gortex_status_for_root(
     .trim()
     .to_string();
 
-    let mut any_rule_present = false;
-    let mut all_rules_complete = true;
-    for (rule_agent, rule_path) in gortex_all_project_rule_files(&clean) {
-        let mut present = false;
-        let mut complete = false;
-        if rule_path.is_file() {
-            if let Ok(data) = fs::read(&rule_path) {
-                if let Some(block) = gortex_marked_block(&data) {
-                    present = true;
-                    let norm_block = normalize_gortex_line_endings(&block).trim().to_string();
-                    let block_matches = if rule_agent == "cursor" {
-                        let (_, front_present, front_valid) =
-                            gortex_cursor_frontmatter_info(&String::from_utf8_lossy(&data));
-                        front_present && front_valid && norm_block == expected_rule_block
-                    } else {
-                        norm_block == expected_rule_block
-                    };
-                    complete = block_matches && required_doc_exists;
-                }
+    let mut cursor_present = false;
+    let mut cursor_complete = false;
+    let cursor_rule = gortex_cursor_rule_path(&clean);
+    if cursor_rule.is_file() {
+        if let Ok(data) = fs::read(&cursor_rule) {
+            if let Some(block) = gortex_marked_block(&data) {
+                cursor_present = true;
+                let norm_block = normalize_gortex_line_endings(&block).trim().to_string();
+                let (_, front_present, front_valid) =
+                    gortex_cursor_frontmatter_info(&String::from_utf8_lossy(&data));
+                cursor_complete =
+                    front_present && front_valid && norm_block == expected_rule_block;
             }
-        }
-        if present {
-            any_rule_present = true;
-        }
-        if !complete {
-            all_rules_complete = false;
-        }
-
-        status.rule_status_by_agent.insert(rule_agent.to_string(), (present, complete));
-        match rule_agent {
-            "codex" => {
-                status.rule_status_by_agent.insert("opencode".to_string(), (present, complete));
-            }
-            "gemini" => {
-                status.rule_status_by_agent.insert("antigravity".to_string(), (present, complete));
-            }
-            _ => {}
         }
     }
+    status
+        .rule_status_by_agent
+        .insert("cursor".to_string(), (cursor_present, cursor_complete));
 
-    status.prompt_configured = required_doc_exists || any_rule_present;
-    status.prompt_complete =
-        status.gortex_dir_exists && default_docs_complete && all_rules_complete;
+    status.prompt_configured = required_doc_exists;
+    status.prompt_complete = status.gortex_dir_exists && default_docs_complete;
 
     let mut all_mcp_complete = true;
     for agent in GORTEX_PROJECT_MCP_AGENTS {
         let Some(cfg_path) = gortex_project_mcp_config_path(agent, &clean) else {
             continue;
         };
+        let agent_avail = gortex_agent_available(agent);
         let (configured, complete) = if cfg_path.is_file() {
             if let Ok(content) = fs::read_to_string(&cfg_path) {
                 match *agent {
@@ -1132,8 +1218,10 @@ pub fn inspect_project_gortex_status_for_root(
         if configured {
             status.project_mcp_agents.push((*agent).to_string());
             status.project_mcp_configured = true;
-        }
-        if !complete {
+            if !complete {
+                all_mcp_complete = false;
+            }
+        } else if agent_avail {
             all_mcp_complete = false;
         }
     }

@@ -1166,16 +1166,70 @@ impl GortexService {
             }
         }
 
-        let aggregate_project_prompt = |agent: &str| -> (bool, bool) {
-            if per_project_statuses.is_empty() {
+        let expected_prompt_block = normalize_gortex_line_endings(&gortex_prompt_block(
+            gortex_builtin_prompt_body(),
+        ))
+        .trim()
+        .to_string();
+
+        let check_global_prompt = |agent: &str| -> (bool, bool) {
+            let paths = gortex_prompt_paths(agent);
+            if paths.is_empty() {
                 return (false, false);
             }
+            let mut any_present = false;
+            let mut all_complete = true;
+            for p in paths {
+                let mut present = false;
+                let mut complete = false;
+                if p.is_file() {
+                    if let Ok(data) = fs::read(&p) {
+                        if let Some(block) = gortex_marked_block(&data) {
+                            present = true;
+                            let norm = normalize_gortex_line_endings(&block).trim().to_string();
+                            complete = norm == expected_prompt_block;
+                        }
+                    }
+                }
+                if present {
+                    any_present = true;
+                }
+                if !complete {
+                    all_complete = false;
+                }
+            }
+            (any_present, any_present && all_complete)
+        };
+
+        let (codex_prompt, codex_prompt_complete) = check_global_prompt("codex");
+        let (claude_prompt, claude_prompt_complete) = check_global_prompt("claude");
+        let (copilot_prompt, copilot_prompt_complete) = check_global_prompt("copilot");
+        let (opencode_prompt, opencode_prompt_complete) = check_global_prompt("opencode");
+        let (shared_gemini_prompt, shared_gemini_prompt_complete) = check_global_prompt("gemini");
+        // Antigravity 与 Gemini CLI 共用 ~/.gemini/GEMINI.md：仅一方注册时不误报另一方“已写入”，两者都未注册时仍允许清理残留
+        let (antigravity_prompt, antigravity_prompt_complete) =
+            if antigravity_configured || !gemini_configured {
+                (shared_gemini_prompt, shared_gemini_prompt_complete)
+            } else {
+                (false, false)
+            };
+        let (gemini_prompt, gemini_prompt_complete) =
+            if gemini_configured || !antigravity_configured {
+                (shared_gemini_prompt, shared_gemini_prompt_complete)
+            } else {
+                (false, false)
+            };
+
+        // Cursor 没有全局规则文件，继续以已追踪项目的 .cursor/rules/gortex-workflow.mdc 判定
+        let (cursor_prompt, cursor_prompt_complete) = if per_project_statuses.is_empty() {
+            (false, false)
+        } else {
             let mut any_present = false;
             let mut all_complete = true;
             for st in &per_project_statuses {
                 let (present, complete) = st
                     .rule_status_by_agent
-                    .get(agent)
+                    .get("cursor")
                     .copied()
                     .unwrap_or((false, false));
                 if present {
@@ -1187,14 +1241,6 @@ impl GortexService {
             }
             (any_present, any_present && all_complete)
         };
-
-        let (codex_prompt, codex_prompt_complete) = aggregate_project_prompt("codex");
-        let (claude_prompt, claude_prompt_complete) = aggregate_project_prompt("claude");
-        let (cursor_prompt, cursor_prompt_complete) = aggregate_project_prompt("cursor");
-        let (copilot_prompt, copilot_prompt_complete) = aggregate_project_prompt("copilot");
-        let (opencode_prompt, opencode_prompt_complete) = aggregate_project_prompt("opencode");
-        let (antigravity_prompt, antigravity_prompt_complete) = aggregate_project_prompt("antigravity");
-        let (gemini_prompt, gemini_prompt_complete) = aggregate_project_prompt("gemini");
 
         let ownership = read_gortex_ownership(&install_root).unwrap_or_default();
         let mut project_mcp_projects = gortex_project_mcp_projects_from_ownership(&ownership);
@@ -1547,7 +1593,7 @@ impl GortexService {
         }
         let _ = fs::remove_dir_all(&staging_dir);
 
-        // 5. Clean up legacy global prompt and configure PATH
+        // 5. Clean up obsolete legacy single-file prompt doc and configure PATH
         cleanup_legacy_global_prompts(&install_root);
         let _ = fs::write(install_root.join(".gortex-version"), &target_release.tag_name);
         let _ = configure_gortex_path(&bin_dir);
@@ -1723,7 +1769,12 @@ impl GortexService {
         if let Err(e) = ensure_gortex_watch_config(project) {
             warnings.push(format!("自动监视配置: {}", e));
         }
-        warnings.extend(ensure_project_gortex_prompt_docs(project, install_root));
+        let cursor_available = available.get("cursor").copied().unwrap_or(false);
+        warnings.extend(ensure_project_gortex_prompt_docs_with_cursor(
+            project,
+            install_root,
+            cursor_available,
+        ));
         warnings.extend(gortex_register_project_mcp_for_project(
             project,
             exe_str,
@@ -1735,7 +1786,39 @@ impl GortexService {
         }
     }
 
-    fn remove_global_mcp_for_agent(agent: &str, install_root: &Path, warnings: &mut Vec<String>) {
+    fn agent_global_mcp_configured(agent: &str) -> bool {
+        let Some(p) = gortex_config_path(agent) else {
+            return false;
+        };
+        let Ok(content) = fs::read_to_string(&p) else {
+            return false;
+        };
+        match agent {
+            "codex" => extract_codex_gortex_section(&content).0.is_some(),
+            "opencode" => parse_jsonc_value(&content)
+                .ok()
+                .and_then(|v| v.get("mcp")?.get("gortex").cloned())
+                .is_some(),
+            _ => parse_jsonc_value(&content)
+                .ok()
+                .and_then(|v| v.get("mcpServers")?.get("gortex").cloned())
+                .is_some(),
+        }
+    }
+
+    fn should_preserve_shared_gemini_prompt(removing_agent: &str) -> bool {
+        match removing_agent {
+            "antigravity" => Self::agent_global_mcp_configured("gemini"),
+            "gemini" => Self::agent_global_mcp_configured("antigravity"),
+            _ => false,
+        }
+    }
+
+    fn remove_global_mcp_config_only(
+        agent: &str,
+        install_root: &Path,
+        warnings: &mut Vec<String>,
+    ) {
         match agent {
             "codex" => {
                 if let Err(e) = update_codex_mcp_config_owned("", install_root, true) {
@@ -1756,10 +1839,18 @@ impl GortexService {
                 }
             }
         }
-        for p in gortex_prompt_paths(agent) {
-            let _ = remove_gortex_prompt(&p, "");
-        }
         crate::tools::gortex::legacy_hook_cleaner::clean_legacy_gortex_hooks_for_agent(agent, install_root);
+    }
+
+    fn remove_global_mcp_for_agent(agent: &str, install_root: &Path, warnings: &mut Vec<String>) {
+        Self::remove_global_mcp_config_only(agent, install_root, warnings);
+        if !Self::should_preserve_shared_gemini_prompt(agent) {
+            for p in gortex_prompt_paths(agent) {
+                if let Err(e) = remove_gortex_prompt(&p, "") {
+                    warnings.push(format!("{} 全局提示词 ({}): {}", agent, p.display(), e));
+                }
+            }
+        }
     }
 
     fn register_global_mcp_for_agent(
@@ -1772,7 +1863,7 @@ impl GortexService {
         if !available.get(agent).copied().unwrap_or(false) {
             return;
         }
-        Self::remove_global_mcp_for_agent(agent, install_root, warnings);
+        Self::remove_global_mcp_config_only(agent, install_root, warnings);
         match agent {
             "codex" => {
                 if let Err(e) = update_codex_mcp_config_owned(exe_str, install_root, false) {
@@ -1793,16 +1884,43 @@ impl GortexService {
                 }
             }
         }
+        let builtin_body = gortex_builtin_prompt_body();
+        for p in gortex_prompt_paths(agent) {
+            if let Err(e) = upsert_gortex_prompt(&p, builtin_body) {
+                warnings.push(format!("{} 全局提示词 ({}): {}", agent, p.display(), e));
+            }
+        }
     }
 
     fn remove_single_platform_internal(
         agent: &str,
         install_root: &Path,
-        _exe_str: &str,
+        exe_str: &str,
         warnings: &mut Vec<String>,
     ) {
-        // 单平台操作仅管全局 MCP；项目级 MCP 与 .gortex 提示词由顶部总开关及 track/untrack 统一管理
+        let tracked = Self::get_tracked_projects();
+        for proj in &tracked {
+            warnings.extend(gortex_remove_project_mcp_for_single_agent(
+                exe_str,
+                proj,
+                agent,
+                install_root,
+            ));
+            if agent == "cursor" {
+                warnings.extend(remove_project_cursor_rule_owned(proj, install_root));
+            }
+        }
         Self::remove_global_mcp_for_agent(agent, install_root, warnings);
+
+        let any_global_left = GORTEX_AGENTS
+            .iter()
+            .any(|a| Self::agent_global_mcp_configured(a));
+        if let Ok(mut ownership) = read_gortex_ownership(install_root) {
+            if ownership.project_mcp_enabled && !any_global_left && ownership.project_mcp.is_empty() {
+                ownership.project_mcp_enabled = false;
+                let _ = write_gortex_ownership(install_root, &ownership);
+            }
+        }
     }
 
     fn register_single_platform_internal(
@@ -1812,12 +1930,38 @@ impl GortexService {
         available: &BTreeMap<String, bool>,
         warnings: &mut Vec<String>,
     ) {
-        // 单平台操作仅管全局 MCP；项目级 MCP 与 .gortex 提示词由顶部总开关及 track/untrack 统一管理
         if !available.get(agent).copied().unwrap_or(false) {
-            warnings.push(format!("{} 未检测到全局配置，已跳过全局 MCP 注册", agent));
+            warnings.push(format!("{} 未检测到全局配置，已跳过全局 MCP 与提示词注册", agent));
             return;
         }
         Self::register_global_mcp_for_agent(agent, install_root, exe_str, available, warnings);
+
+        let tracked = Self::get_tracked_projects();
+        for proj in &tracked {
+            if let Err(e) = ensure_gortex_watch_config(proj) {
+                warnings.push(format!("自动监视配置: {}", e));
+            }
+            let keep_cursor_rule = available.get("cursor").copied().unwrap_or(false)
+                && (agent == "cursor" || Self::agent_global_mcp_configured("cursor"));
+            warnings.extend(ensure_project_gortex_prompt_docs_with_cursor(
+                proj,
+                install_root,
+                keep_cursor_rule,
+            ));
+            warnings.extend(gortex_register_project_mcp_for_single_agent(
+                proj,
+                agent,
+                exe_str,
+                install_root,
+                Some(available),
+            ));
+            if let Err(e) = sync_project_git_exclude(proj, false) {
+                warnings.push(format!(".git/info/exclude: {}", e));
+            }
+        }
+        if !tracked.is_empty() && Self::get_daemon_status().0 {
+            reload_gortex_daemon_async();
+        }
     }
 
     pub fn register_mcp(platform: Option<&str>) -> Result<Vec<String>, String> {
@@ -2084,6 +2228,33 @@ impl GortexService {
                 &available,
                 &mut warnings,
             );
+        } else {
+            if let Err(e) = ensure_gortex_watch_config(clean_path) {
+                warnings.push(format!("自动监视配置: {}", e));
+            }
+            let cursor_configured_globally = available.get("cursor").copied().unwrap_or(false)
+                && Self::agent_global_mcp_configured("cursor");
+            warnings.extend(ensure_project_gortex_prompt_docs_with_cursor(
+                clean_path,
+                &install_root,
+                cursor_configured_globally,
+            ));
+            for agent in GORTEX_PROJECT_MCP_AGENTS {
+                if available.get(*agent).copied().unwrap_or(false)
+                    && Self::agent_global_mcp_configured(agent)
+                {
+                    warnings.extend(gortex_register_project_mcp_for_single_agent(
+                        clean_path,
+                        agent,
+                        &exe_str,
+                        &install_root,
+                        Some(&available),
+                    ));
+                }
+            }
+            if let Err(e) = sync_project_git_exclude(clean_path, false) {
+                warnings.push(format!(".git/info/exclude: {}", e));
+            }
         }
 
         refresh_watch_enforcer_snapshots(&config_path, &Self::get_project_registry_path());

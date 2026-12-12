@@ -235,23 +235,36 @@ sandbox = "elevated"
 
         let body = gortex_builtin_prompt_body();
         assert!(body.contains(".gortex/使用gortex-mcp前必读内容.md"));
-        assert!(body.contains(".gortex/search.md"));
-        assert!(body.contains(".gortex/read.md"));
-        assert!(body.contains(".gortex/edit.md"));
-        assert!(body.contains(".gortex/refactor.md"));
-        assert!(body.contains(".gortex/change.md"));
-        assert!(body.contains(".gortex/analyze.md"));
-        assert!(body.contains(".gortex/relations.md"));
-        assert!(body.contains(".gortex/trace.md"));
-        assert!(body.contains(".gortex/其他.md"));
-        assert!(body.contains("无需逐项目重复读取"));
+        assert!(body.contains("前置必读与未纳管兜底"));
+        assert!(body.contains("unbound_global"));
+        assert!(body.contains("options.repo"));
+        assert!(body.contains("set_active_project"));
+        assert!(body.contains("无需重复读取"));
         assert!(body.contains("不禁用宿主原生工具"));
-        assert!(body.contains("落盘文件"));
-        assert!(body.contains("### 4."));
         assert!(body.contains("UTF-8"));
-        assert!(body.contains("明确准许"));
+        assert!(!body.contains(".gortex/search.md"));
         assert!(!body.contains("code-Manager-rust"));
         assert!(!body.contains("gortex提示词.md"));
+
+        let required_doc = docs
+            .iter()
+            .find(|(name, _)| name == "使用gortex-mcp前必读内容.md")
+            .map(|(_, bytes)| String::from_utf8_lossy(bytes).to_string())
+            .unwrap();
+        assert!(required_doc.contains(".gortex/search.md"));
+        assert!(required_doc.contains(".gortex/read.md"));
+        assert!(required_doc.contains(".gortex/edit.md"));
+        assert!(required_doc.contains(".gortex/refactor.md"));
+        assert!(required_doc.contains(".gortex/change.md"));
+        assert!(required_doc.contains(".gortex/analyze.md"));
+        assert!(required_doc.contains(".gortex/relations.md"));
+        assert!(required_doc.contains(".gortex/trace.md"));
+        assert!(required_doc.contains(".gortex/其他.md"));
+        assert!(required_doc.contains("落盘文件"));
+        assert!(required_doc.contains("UTF-8"));
+        assert!(required_doc.contains("明确准许"));
+        assert!(required_doc.contains("unbound_global"));
+        assert!(required_doc.contains("options.repo"));
     }
 
     #[test]
@@ -929,9 +942,13 @@ projects:
 
     #[test]
     fn test_project_gortex_prompt_mcp_and_git_exclude_lifecycle() {
-        use crate::tools::gortex::integrations::GORTEX_REQUIRED_PROMPT_FILE;
+        use std::collections::BTreeMap;
+        use crate::tools::gortex::integrations::{
+            gortex_builtin_prompt_body, gortex_cursor_rule_path, upsert_gortex_cursor_prompt,
+            upsert_gortex_prompt, GORTEX_REQUIRED_PROMPT_FILE,
+        };
         use crate::tools::gortex::project_mcp::{
-            ensure_project_gortex_prompt_docs, gortex_project_dir,
+            ensure_project_gortex_prompt_docs_with_cursor, gortex_project_dir,
             gortex_register_project_mcp_for_project, gortex_remove_project_mcp,
             inspect_project_gortex_status, remove_project_gortex_prompt_docs,
             sync_project_git_exclude, GORTEX_PROJECT_MCP_AGENTS,
@@ -960,7 +977,12 @@ projects:
         let proj_str = project_dir.to_string_lossy().to_string();
         let exe_str = r"C:\Gortex\bin\gortex.exe";
 
-        // 1. .gortex.yaml includes exclude for .gortex/ and project-level MCP configs
+        // 1. Seed v1.0.50 .gortex.yaml with deprecated excludes and verify seamless migration + clean removal
+        std::fs::write(
+            project_dir.join(".gortex.yaml"),
+            "watch:\n  enabled: true\n  debounce_ms: 100\nsearch:\n  index_prose: true\nworkspace: default\nexclude:\n  - .gortex/\n  - /.github/copilot-instructions.md\n  - /.vscode/mcp.json\n  - /AGENTS.md\n",
+        )
+        .unwrap();
         assert!(ensure_gortex_watch_config(&proj_str).unwrap());
         let yaml_text = std::fs::read_to_string(project_dir.join(".gortex.yaml")).unwrap();
         for pat in [
@@ -969,63 +991,122 @@ projects:
             "/.cursor/mcp.json",
             "/.cursor/rules/gortex-workflow.mdc",
             "/.github/mcp.json",
-            "/.github/copilot-instructions.md",
-            "/.vscode/mcp.json",
             "/.codex/config.toml",
             "/.gemini/settings.json",
             "/opencode.json",
         ] {
             assert!(yaml_text.contains(pat), ".gortex.yaml missing exclude pattern: {}", pat);
         }
-        // Idempotent second call makes no unnecessary rewrite
+        assert!(!yaml_text.contains("/.github/copilot-instructions.md"));
+        assert!(!yaml_text.contains("/.vscode/mcp.json"));
+        assert!(!yaml_text.contains("/AGENTS.md"));
         assert!(!ensure_gortex_watch_config(&proj_str).unwrap());
 
-        // 2. Register .gortex/ prompt docs, rule files, project MCPs (unconditionally), and .git/info/exclude
-        let p_warns = ensure_project_gortex_prompt_docs(&proj_str, &install_root);
+        // 2. Seed v1.0.50 leftovers (root rule files, unavailable opencode/cursor MCP) and verify cleanup + gating
+        std::fs::write(project_dir.join("AGENTS.md"), "Keep user project notes\n").unwrap();
+        upsert_gortex_prompt(&project_dir.join("AGENTS.md"), gortex_builtin_prompt_body()).unwrap();
+        upsert_gortex_prompt(&project_dir.join("CLAUDE.md"), gortex_builtin_prompt_body()).unwrap();
+        upsert_gortex_prompt(&project_dir.join("GEMINI.md"), gortex_builtin_prompt_body()).unwrap();
+        upsert_gortex_prompt(
+            &project_dir.join(".github").join("copilot-instructions.md"),
+            gortex_builtin_prompt_body(),
+        )
+        .unwrap();
+        upsert_gortex_cursor_prompt(&gortex_cursor_rule_path(&proj_str), gortex_builtin_prompt_body())
+            .unwrap();
+        let mut partial_avail: BTreeMap<String, bool> = BTreeMap::new();
+        for agent in GORTEX_PROJECT_MCP_AGENTS {
+            partial_avail.insert((*agent).to_string(), true);
+        }
+        let m_seed = gortex_register_project_mcp_for_project(
+            &proj_str,
+            exe_str,
+            &install_root,
+            Some(&partial_avail),
+        );
+        assert!(m_seed.is_empty(), "seed mcp warnings: {:?}", m_seed);
+
+        partial_avail.insert("cursor".to_string(), false);
+        partial_avail.insert("opencode".to_string(), false);
+        let p_warns_partial =
+            ensure_project_gortex_prompt_docs_with_cursor(&proj_str, &install_root, false);
+        assert!(p_warns_partial.is_empty(), "partial prompt warnings: {:?}", p_warns_partial);
+        let m_warns_partial = gortex_register_project_mcp_for_project(
+            &proj_str,
+            exe_str,
+            &install_root,
+            Some(&partial_avail),
+        );
+        assert!(m_warns_partial.is_empty(), "partial mcp warnings: {:?}", m_warns_partial);
+
+        // User notes in AGENTS.md preserved without Gortex block; pure Gortex rule files deleted
+        let agents_after = std::fs::read_to_string(project_dir.join("AGENTS.md")).unwrap();
+        assert!(agents_after.contains("Keep user project notes"));
+        assert!(!agents_after.contains("code-manager:gortex:rules:start"));
+        assert!(!project_dir.join("CLAUDE.md").exists());
+        assert!(!project_dir.join("GEMINI.md").exists());
+        assert!(!project_dir.join(".github").join("copilot-instructions.md").exists());
+        assert!(!gortex_cursor_rule_path(&proj_str).exists());
+        assert!(!project_dir.join("opencode.json").exists());
+        assert!(!project_dir.join(".cursor").join("mcp.json").exists());
+        assert!(!project_dir.join(".vscode").join("mcp.json").exists());
+        let _ = std::fs::remove_file(project_dir.join("AGENTS.md"));
+
+        // 3. Full available set writes .gortex/*.md + Cursor rule + all 6 project MCPs + clean exclude
+        let all_avail: BTreeMap<String, bool> = GORTEX_PROJECT_MCP_AGENTS
+            .iter()
+            .map(|a| ((*a).to_string(), true))
+            .collect();
+        let p_warns = ensure_project_gortex_prompt_docs_with_cursor(&proj_str, &install_root, true);
         assert!(p_warns.is_empty(), "prompt warnings: {:?}", p_warns);
-        let m_warns = gortex_register_project_mcp_for_project(&proj_str, exe_str, &install_root, None);
+        let m_warns = gortex_register_project_mcp_for_project(
+            &proj_str,
+            exe_str,
+            &install_root,
+            Some(&all_avail),
+        );
         assert!(m_warns.is_empty(), "mcp warnings: {:?}", m_warns);
         assert!(sync_project_git_exclude(&proj_str, false).unwrap());
 
         let gortex_dir = gortex_project_dir(&proj_str);
         assert!(gortex_dir.join(GORTEX_REQUIRED_PROMPT_FILE).is_file());
         assert!(gortex_dir.join("search.md").is_file());
+        assert!(gortex_cursor_rule_path(&proj_str).is_file());
         assert!(project_dir.join(".mcp.json").is_file());
-        assert!(project_dir.join(".vscode").join("mcp.json").is_file());
         assert!(project_dir.join(".codex").join("config.toml").is_file());
-        assert!(project_dir.join("AGENTS.md").is_file());
-        assert!(project_dir.join("CLAUDE.md").is_file());
-        assert!(project_dir.join("GEMINI.md").is_file());
-
-        let vscode_json: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(project_dir.join(".vscode").join("mcp.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(vscode_json["servers"]["gortex"]["type"], "stdio");
+        assert!(project_dir.join("opencode.json").is_file());
+        assert!(!project_dir.join(".vscode").join("mcp.json").exists());
+        assert!(!project_dir.join("AGENTS.md").exists());
+        assert!(!project_dir.join("CLAUDE.md").exists());
+        assert!(!project_dir.join("GEMINI.md").exists());
+        assert!(!project_dir.join(".github").join("copilot-instructions.md").exists());
 
         let exclude_text =
             std::fs::read_to_string(project_dir.join(".git").join("info").join("exclude")).unwrap();
         assert!(exclude_text.contains("*.log"));
         assert!(exclude_text.contains(".gortex/"));
-        assert!(exclude_text.contains("/.vscode/mcp.json"));
-        assert!(exclude_text.contains("/AGENTS.md"));
+        assert!(exclude_text.contains("/.mcp.json"));
         assert!(exclude_text.contains("/opencode.json"));
+        assert!(!exclude_text.contains("/AGENTS.md"));
+        assert!(!exclude_text.contains("/.github/copilot-instructions.md"));
+        assert!(!exclude_text.contains("/.vscode/mcp.json"));
 
-        // 3. Status inspector sees everything complete
+        // 4. Status inspector sees .gortex prompt complete without root platform .md files
         let st = inspect_project_gortex_status(&proj_str);
         assert!(st.project_dir_exists);
         assert!(st.gortex_dir_exists);
         assert!(st.prompt_configured);
         assert!(st.prompt_complete);
         assert!(st.prompt_file_count >= 10);
+        assert_eq!(st.rule_status_by_agent.get("cursor").copied(), Some((true, true)));
         assert!(st.project_mcp_configured);
         assert!(st.project_mcp_complete);
         assert_eq!(st.project_mcp_agents.len(), GORTEX_PROJECT_MCP_AGENTS.len());
 
-        // 4. Register deletes-and-recreates managed .md files; remove_mcp deletes by filename regardless of content
+        // 5. Re-ensure refreshes managed .md files; remove_mcp deletes by filename regardless of content
         std::fs::write(gortex_dir.join("search.md"), "user custom search notes\n").unwrap();
         std::fs::write(gortex_dir.join("custom-notes.md"), "unrelated user file\n").unwrap();
-        let p_warns_2 = ensure_project_gortex_prompt_docs(&proj_str, &install_root);
+        let p_warns_2 = ensure_project_gortex_prompt_docs_with_cursor(&proj_str, &install_root, true);
         assert!(p_warns_2.is_empty());
         assert_ne!(
             std::fs::read_to_string(gortex_dir.join("search.md")).unwrap(),
@@ -1039,22 +1120,27 @@ projects:
         std::fs::write(gortex_dir.join("search.md"), "modified before remove\n").unwrap();
         let rm_mcp_warns = gortex_remove_project_mcp(exe_str, &proj_str, &install_root);
         assert!(rm_mcp_warns.is_empty(), "rm mcp warnings: {:?}", rm_mcp_warns);
-        // Empty JSON/TOML MCP files are deleted instead of leaving `{}` stubs
         assert!(!project_dir.join(".mcp.json").exists());
-        assert!(!project_dir.join(".vscode").join("mcp.json").exists());
         assert!(!project_dir.join(".codex").join("config.toml").exists());
+        assert!(!project_dir.join("opencode.json").exists());
 
         let rm_doc_warns = remove_project_gortex_prompt_docs(&proj_str, &install_root, false);
         assert!(rm_doc_warns.is_empty());
-        assert!(!project_dir.join("CLAUDE.md").exists());
-        // Managed file deleted by filename regardless of content, while unrelated file stays until purge
+        assert!(!gortex_cursor_rule_path(&proj_str).exists());
         assert!(!gortex_dir.join("search.md").exists());
         assert!(gortex_dir.join("custom-notes.md").is_file());
 
-        // 5. Untrack purge removes .gortex/ dir, .gortex.yaml, and git exclude block without deleting project source
+        // 6. Untrack purge removes .gortex/ dir, .gortex.yaml, and git exclude block without deleting project source
         let purge_warns = remove_project_gortex_prompt_docs(&proj_str, &install_root, true);
         assert!(purge_warns.is_empty());
         assert!(!gortex_dir.exists());
+        assert!(remove_managed_gortex_yaml(&proj_str).unwrap());
+        assert!(!project_dir.join(".gortex.yaml").exists());
+        std::fs::write(
+            project_dir.join(".gortex.yaml"),
+            "watch:\n  enabled: true\n  debounce_ms: 100\nsearch:\n  index_prose: true\nworkspace: default\nexclude:\n  - .gortex/\n  - /.github/copilot-instructions.md\n  - /.vscode/mcp.json\n",
+        )
+        .unwrap();
         assert!(remove_managed_gortex_yaml(&proj_str).unwrap());
         assert!(!project_dir.join(".gortex.yaml").exists());
         assert!(sync_project_git_exclude(&proj_str, true).unwrap());
@@ -1065,6 +1151,100 @@ projects:
         assert!(project_dir.join("src").join("main.rs").is_file());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_legacy_single_prompt_doc_cleanup_preserves_builtin_block() {
+        use crate::tools::gortex::integrations::{
+            cleanup_legacy_global_prompts, gortex_builtin_prompt_body, gortex_marked_block,
+            has_legacy_global_prompt_artifacts, remove_gortex_prompt, upsert_gortex_prompt,
+        };
+
+        let base = std::env::temp_dir().join(format!(
+            "gortex_global_prompt_cleanup_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let install_root = base.join("Gortex");
+        std::fs::create_dir_all(&install_root).unwrap();
+
+        let legacy_single = install_root.join("gortex提示词.md");
+        assert!(!has_legacy_global_prompt_artifacts(&install_root));
+        std::fs::write(&legacy_single, "old monolithic prompt\n").unwrap();
+        assert!(has_legacy_global_prompt_artifacts(&install_root));
+
+        let global_prompt = base.join("AGENTS.md");
+        std::fs::write(&global_prompt, "# Global User Rules\nStay concise.\n").unwrap();
+        let builtin_body = gortex_builtin_prompt_body();
+        assert!(builtin_body.contains(".gortex/使用gortex-mcp前必读内容.md"));
+        assert!(builtin_body.contains("同会话免重复读取"));
+        assert!(builtin_body.contains("UTF-8"));
+        upsert_gortex_prompt(&global_prompt, builtin_body).unwrap();
+
+        cleanup_legacy_global_prompts(&install_root);
+        assert!(!legacy_single.exists());
+        assert!(!has_legacy_global_prompt_artifacts(&install_root));
+
+        let global_bytes = std::fs::read(&global_prompt).unwrap();
+        assert!(gortex_marked_block(&global_bytes).is_some());
+        let global_text = String::from_utf8(global_bytes).unwrap();
+        assert!(global_text.contains("# Global User Rules"));
+        assert!(global_text.contains(".gortex/使用gortex-mcp前必读内容.md"));
+
+        assert!(remove_gortex_prompt(&global_prompt, "").unwrap());
+        let stripped_text = std::fs::read_to_string(&global_prompt).unwrap();
+        assert!(stripped_text.contains("# Global User Rules"));
+        assert!(!stripped_text.contains("code-manager:gortex:rules:start"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_bridge_initialize_instructions_injection() {
+        use crate::tools::gortex::bridge::{
+            extract_initialize_request_id_key, inject_mcp_initialize_instructions,
+            GORTEX_MCP_INITIALIZE_INSTRUCTIONS,
+        };
+
+        let init_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {}
+        });
+        assert_eq!(
+            extract_initialize_request_id_key(&init_req),
+            Some("1".to_string())
+        );
+        let non_init = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list"
+        });
+        assert_eq!(extract_initialize_request_id_key(&non_init), None);
+
+        // Injects when instructions absent
+        let resp_empty = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{}}}"#;
+        let rewritten = inject_mcp_initialize_instructions(resp_empty).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&rewritten).unwrap();
+        let inst = v["result"]["instructions"].as_str().unwrap();
+        assert!(inst.contains(".gortex/使用gortex-mcp前必读内容.md"));
+        assert_eq!(inst, GORTEX_MCP_INITIALIZE_INSTRUCTIONS);
+
+        // Appends when upstream instructions exist
+        let resp_existing = r#"{"jsonrpc":"2.0","id":1,"result":{"instructions":"Upstream server ready."}}"#;
+        let rewritten2 = inject_mcp_initialize_instructions(resp_existing).unwrap();
+        let v2: serde_json::Value = serde_json::from_str(&rewritten2).unwrap();
+        let inst2 = v2["result"]["instructions"].as_str().unwrap();
+        assert!(inst2.starts_with("Upstream server ready."));
+        assert!(inst2.contains(".gortex/使用gortex-mcp前必读内容.md"));
+
+        // Idempotent when already present
+        assert!(inject_mcp_initialize_instructions(&rewritten2).is_none());
+
+        // Skips error responses
+        let resp_err = r#"{"jsonrpc":"2.0","id":1,"result":{"isError":true}}"#;
+        assert!(inject_mcp_initialize_instructions(resp_err).is_none());
     }
 
     #[test]

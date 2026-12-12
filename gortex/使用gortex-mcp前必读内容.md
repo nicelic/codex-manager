@@ -1,14 +1,21 @@
- 全局 JSON、无折叠、预算硬锁与运行时拦截边界
+## 零前导：Gortex 分层按需索引、原生工具协同与编码底线
+
+- **分层按需读取索引（禁全量加载）**：完成本文档后，**不要一次性全量加载其余全部模块文档**，仅按当前任务阶段按需使用宿主原生只读工具读取以下对应文档（同会话已完整载入过即免重复读取，跨已 `track` 项目同样直接复用）：
+  - **日常核心（高频必看）**：`.gortex/search.md`、`.gortex/read.md`（代码探测、检索与符号读取优先读）；`.gortex/edit.md`（准备改码时读）。
+  - **专项进阶（按需读取）**：`.gortex/refactor.md`（语义重构与重命名/删除）、`.gortex/change.md`（改前影响预判与写回执校验）、`.gortex/analyze.md`（静态图谱分析与架构度量）、`.gortex/relations.md`（关系网络中枢 `relations`）、`.gortex/trace.md`（链路追踪中枢 `trace`）、`.gortex/其他.md`（`session` 会话解锁与 `capabilities` 门面自省）。
+- **截断落盘与原生工具协同**：不禁用宿主原生工具——读取 `.gortex/` 文档本身、Git 操作及运行测试/调试可按需使用原生工具；调用 Gortex MCP 若触发输出截断或落盘（生成临时输出文件），直接使用宿主原生工具读取落盘文件（这不代表 Gortex MCP 出错），之后优先回到 Gortex MCP 闭环。
+- **全程强制 UTF-8 编码规范**：自本会话第一次调用任何工具（含读取 `.gortex/` 规范、执行终端/脚本命令、读写文件及工具输入输出）起，必须**全程使用 UTF-8 编码**；使用非 UTF-8 编码或其他例外处理，**必须事先得到用户的明确准许**，严禁擅自更改或回退为其他编码。
+
+---
+全局 JSON、无折叠、预算硬锁与运行时拦截边界
 - 绝对无折叠：`read.file`/`read.source`/`read.editing_context` 必须显式传 `"compress_bodies": false`；全库禁用 `compact: true`、`summary_only: true` 及改码前 `fidelity_globs`（如 `:omit`）/`max_lines` 截略；`read.symbols` 保持 `include_source: true`。
-- 使用gortex mcp分析代码的时候，有的平台会触发截断落盘，这时候使用原生工具读取落盘文件，但是之后还是优先转到gortex mcp进行工作，因为这不代表gortex mcp是出错误的。
 - 调用mcp的时候若是提示gortex deamon未启动那么你可以进行启动。
-- 之后的所有分析编辑输入输出，必须全程使用utf-8进行。
 ---
 第二部分：【L0 全局执行铁律】
 
 铁律：开局探测、跨仓与准入止损
-未知环境先一跳 `workspace.repos`（同会话工作区未变直接复用；仅遇 `unbound_global`、归属需对齐或 `state != "ready"` 时按需补调 `active_project`/`index`）。若目标属于被索引排除的构建产物/依赖缓存（`target/`、`dist/`、`.cargo/`、`node_modules/`），直接说明未纳管，严禁死循环重试。
-跨仓只读免切项目（用 `workspace.project` 或带 `<repo>/` 前缀的 `read`）；对外部仓执行依赖主工程上下文的重构、测试图分析或批量改动前，先 `workspace_admin.set_active_project`（单仓并发查询可按允许传 `options.repo`）。
+未知环境先一跳 `workspace.repos`（同会话工作区未变直接复用；仅遇 `unbound_global`、归属需对齐或 `state != "ready"` 时按需补调 `active_project`/`index`）。多项目或 `unbound_global` 会话下先按当前工作区匹配 `members[].path` 认清主仓 `repo` 前缀，日常检索、精读与编辑显式传入 `options.repo` 或 `<repo>/` 前缀，不扫描无关仓库，也不随意改动全局 `active_project`。若目标属于未纳管目录或被索引排除的构建产物/依赖缓存（`target/`、`dist/`、`.cargo/`、`node_modules/`），直接说明未纳管并按需使用原生工具，严禁死循环重试。
+跨仓只读免切项目（用 `workspace.project` 或带 `<repo>/` 前缀的 `read`）；仅在单会话独占场景下对外部仓执行依赖主工程上下文的重构、测试图分析或批量改动前，才显式调用 `workspace_admin.set_active_project`（单仓并发查询可按允许传 `options.repo`）。
 
 铁律：稳态编辑路由、键名隔离与快速熔断
 - 路由优先级与键名隔离：

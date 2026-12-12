@@ -172,6 +172,18 @@ pub fn gortex_all_project_rule_files(project: &str) -> Vec<(&'static str, PathBu
     ]
 }
 
+/// 仅包含历史上错误写入项目根目录的平台规则文件（用于清理残留，不再写入）
+pub fn gortex_legacy_project_rule_files(project: &str) -> Vec<(&'static str, PathBuf)> {
+    let clean = clean_path_str(project);
+    let p = Path::new(&clean);
+    vec![
+        ("codex", p.join("AGENTS.md")),
+        ("claude", p.join("CLAUDE.md")),
+        ("copilot", p.join(".github").join("copilot-instructions.md")),
+        ("gemini", p.join("GEMINI.md")),
+    ]
+}
+
 pub fn gortex_cursor_rule_path(project: &str) -> PathBuf {
     Path::new(project).join(".cursor").join("rules").join("gortex-workflow.mdc")
 }
@@ -660,45 +672,19 @@ pub fn upsert_gortex_prompt(path: &Path, body: &str) -> Result<(bool, String), S
     Ok((true, fp))
 }
 
-/// 生成注入各平台项目级规则入口的精简内置引导提示词（指向项目内 `.gortex/` 分层文档）
+/// 生成注入各平台全局规则入口的极简内置引导提示词（只负责开局路由与境界兜底，具体索引与细则统一位于项目 `.gortex/使用gortex-mcp前必读内容.md`）
 pub fn gortex_builtin_prompt_body() -> &'static str {
-    r#"## Gortex MCP 协作与分层按需规范
+    r#"## Gortex MCP 协作入口规范
 
-在当前项目中进行代码探测、检索、阅读、分析与编辑时，**全程优先使用 Gortex MCP** 完成；不禁用宿主原生工具（如读取规范文档、处理超长落盘结果、Git 操作及运行测试/调试均可按需使用原生工具）。
+在当前项目中进行代码探测、检索、阅读、分析与编辑时，**全程优先使用 Gortex MCP**（不禁用宿主原生工具用于读规范、读落盘文件、Git 及测试调试）；自本会话**第一次调用任何工具**起必须**全程使用 UTF-8 编码**。
 
-### 1. 前置必读与免重复读取规则
-- **首次必读**：调用 Gortex MCP 前，请先使用宿主原生只读工具完整读取当前项目下的 `.gortex/使用gortex-mcp前必读内容.md`。
-- **同会话免重复读取**：所有已 `track` 的项目均包含同源的项目级 `.gortex/` 提示词规范。**同一会话中只要已在上下文中完整载入过必读文档或对应模块文档，后续切换至其他已 `track` 项目分析时无需逐项目重复读取**，直接复用已掌握的规范即可。
-
-### 2. 分层按需读取索引（日常仅需高频文档）
-完成必读文档后，**不要一次性全量加载所有模块文档**，按当前任务阶段按需读取 `.gortex/` 下的对应文档即可（日常一般只需 `search.md`、`read.md`、`edit.md`）：
-- **日常核心（高频必看）**：
-  - `.gortex/search.md`、`.gortex/read.md`：代码检索、文件与符号读取（分析/阅读阶段优先读取）
-  - `.gortex/edit.md`：代码编辑与文件修改（准备改码时再读取）
-- **专项进阶（按需读取）**：
-  - `.gortex/refactor.md`：语义级重构与 LSP 自动修复
-  - `.gortex/change.md`：改前影响预判与写回执辅助（`change`）
-  - `.gortex/analyze.md`：静态图谱分析、安全审计与架构度量
-  - `.gortex/relations.md`：关系网络中枢（`relations`）
-  - `.gortex/trace.md`：链路追踪中枢（`trace`）
-  - `.gortex/其他.md`：会话解锁（`session`）与门面自省（`capabilities`）
-
-### 3. 截断落盘与原生工具协同
-- 读取 `.gortex/` 下的规范文档本身，直接使用宿主原生只读工具。
-- 若调用 Gortex MCP 触发结果截断或超长输出落盘（生成临时输出文件），**直接使用宿主原生工具读取落盘文件**。
-- 日常工程代码优先保持在 Gortex MCP 闭环内完成；如使用原生工具完成了辅助排查、落盘读取或测试运行，后续代码修改与分析优先回到 Gortex MCP。
-
-### 4. 全程强制 UTF-8 编码规范
-- **从第一次调用工具开始全程使用 UTF-8**：自本会话**第一次调用任何工具**（含读取 `.gortex/` 规范文档、执行终端/脚本命令、读写文件及工具输入输出）起，必须**全程使用 UTF-8 编码**。
-- **其他操作或编码须获明确准许**：除上述规范外，任何使用非 UTF-8 编码或其他例外处理，**必须事先得到用户的明确准许**，严禁擅自更改或回退为其他编码。"#
+1. **前置必读与未纳管兜底**：调用 Gortex MCP 前，先用宿主原生只读工具完整读取当前项目下的 `.gortex/使用gortex-mcp前必读内容.md`（内含 9 份子文档分层索引、落盘协同与编码细则）。若当前目录无此文件（未 `track` 项目或外层多项目父目录），先一跳 `workspace.repos` 核对目标路径是否命中 `members[].path`：命中则改读目标项目下的 `.gortex/使用gortex-mcp前必读内容.md`；未命中说明未纳管，直接使用宿主原生工具，不再强找 `.gortex/`。
+2. **多项目与 `unbound_global` 隔离**：存在多个已 `track` 仓库或返回 `mode: "unbound_global"` 时，先按当前工作区匹配 `members[].path` 锁定 `repo` 前缀；除非明确需要跨仓对照，所有查询/读取/编辑均显式限定该 `options.repo` 或 `<repo>/` 前缀，不扫描无关项目，也不随意调用 `set_active_project`。
+3. **同会话免重复读取**：所有已 `track` 项目的 `.gortex/` 同源；**同一会话上下文已完整载入过必读或模块文档后，切换至其他已 `track` 项目时无需重复读取**，直接复用即可。"#
 }
 
 pub fn cleanup_legacy_global_prompts(install_root: &Path) {
-    for agent in GORTEX_AGENTS {
-        for p in gortex_prompt_paths(agent) {
-            let _ = remove_gortex_prompt(&p, "");
-        }
-    }
+    // 仅清理早期版本遗留在安装目录下的单文件提示词；各平台全局内置提示词仍由注册/移除 MCP 维护
     let legacy_doc = install_root.join("gortex提示词.md");
     if legacy_doc.is_file() {
         let _ = fs::remove_file(&legacy_doc);
@@ -706,23 +692,7 @@ pub fn cleanup_legacy_global_prompts(install_root: &Path) {
 }
 
 pub fn has_legacy_global_prompt_artifacts(install_root: &Path) -> bool {
-    if install_root.join("gortex提示词.md").is_file() {
-        return true;
-    }
-    for agent in GORTEX_AGENTS {
-        for p in gortex_prompt_paths(agent) {
-            if p.is_file() {
-                if let Ok(data) = fs::read(&p) {
-                    if gortex_marked_block(&data).is_some()
-                        || legacy_prompt_compat::is_legacy_prompt_content(&String::from_utf8_lossy(&data))
-                    {
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    false
+    install_root.join("gortex提示词.md").is_file()
 }
 
 // =========================================================================

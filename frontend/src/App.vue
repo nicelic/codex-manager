@@ -379,6 +379,11 @@ function activationLabel(tool, activeLabel = '已安装/运行中') {
   return '未安装'
 }
 
+function gortexArtifactLabel(present, complete, configuredText = '已配置') {
+  if (!present) return '未配置'
+  return complete ? configuredText : '配置残缺'
+}
+
 function agentStatusLabel(agent) {
   const labels = { codex: 'Codex', 'claude-code': 'Claude Code', cursor: 'Cursor', copilot: 'GitHub Copilot' }
   const name = labels[agent.name] || agent.name
@@ -2746,7 +2751,7 @@ onBeforeUnmount(() => {
         <div class="llmtrim-control">
           <label>
             <strong>平台接入</strong>
-            <span>注册和移除只处理名为 gortex 的 MCP 项，不会删除其他 MCP。track 需要 daemon 建图，若 daemon 已停止会按需启动；不会在后台自动深度审查所有函数。</span>
+            <span>注册和移除只处理名为 gortex 的 MCP 项与 Gortex 受管内置提示词块，不会删除其他 MCP 或自定义内容；track 需要 daemon 建图，若 daemon 已停止会按需启动。</span>
           </label>
           <p class="daemon-meta version-meta">当前版本 {{ gortex.version || '未记录' }}</p>
            <p class="daemon-meta">daemon {{ gortexDaemonDetailedText }}<span v-if="gortex.processId"> · PID {{ gortex.processId }}</span> · Gortex 进程 {{ gortexProcessSummary }}<span v-if="gortex.mcpClientCount > 0"> · MCP 客户端 {{ gortex.mcpClientCount }} 个</span></p>
@@ -2754,74 +2759,74 @@ onBeforeUnmount(() => {
           <div class="gortex-platform-rows">
             <div class="gortex-platform-item">
               <div class="gortex-platform-item-info">
-                <p class="daemon-meta">Codex {{ gortex.codexAvailable ? (gortex.codexConfigured ? (gortex.codexComplete ? '全局 MCP 已注册' : '全局 MCP 配置残缺') : '全局 MCP 未注册') : '未检测到全局' }}</p>
+                <p class="daemon-meta">Codex {{ gortex.codexAvailable ? (gortex.codexConfigured ? (gortex.codexComplete ? '全局 MCP 已注册' : '全局 MCP 配置残缺') : '全局 MCP 未注册') : '未检测到全局' }} · 提示词 {{ gortexArtifactLabel(gortex.codexPrompt, gortex.codexPromptComplete, '已写入') }}</p>
               </div>
               <div class="gortex-platform-item-actions">
                 <button type="button" :disabled="gortexBusy || !gortex.managedInstalled || !gortex.codexAvailable" @click="registerGortex('codex')">注册 MCP</button>
-                <button type="button" :disabled="gortexBusy || !gortex.codexConfigured" @click="removeGortex('codex')">移除 MCP</button>
+                <button type="button" :disabled="gortexBusy || !(gortex.codexConfigured || gortex.codexPrompt)" @click="removeGortex('codex')">移除 MCP</button>
               </div>
             </div>
             <div class="gortex-platform-item">
               <div class="gortex-platform-item-info">
-                <p class="daemon-meta">Claude Code {{ gortex.claudeAvailable ? (gortex.claudeConfigured ? (gortex.claudeComplete ? '全局 MCP 已注册' : '全局 MCP 配置残缺') : '全局 MCP 未注册') : '未检测到全局' }}</p>
+                <p class="daemon-meta">Claude Code {{ gortex.claudeAvailable ? (gortex.claudeConfigured ? (gortex.claudeComplete ? '全局 MCP 已注册' : '全局 MCP 配置残缺') : '全局 MCP 未注册') : '未检测到全局' }} · 提示词 {{ gortexArtifactLabel(gortex.claudePrompt, gortex.claudePromptComplete, '已写入') }}</p>
               </div>
               <div class="gortex-platform-item-actions">
                 <button type="button" :disabled="gortexBusy || !gortex.managedInstalled || !gortex.claudeAvailable" @click="registerGortex('claude')">注册 MCP</button>
-                <button type="button" :disabled="gortexBusy || !gortex.claudeConfigured" @click="removeGortex('claude')">移除 MCP</button>
+                <button type="button" :disabled="gortexBusy || !(gortex.claudeConfigured || gortex.claudePrompt)" @click="removeGortex('claude')">移除 MCP</button>
               </div>
             </div>
             <div class="gortex-platform-item">
               <div class="gortex-platform-item-info">
-                <p class="daemon-meta">Cursor {{ gortex.cursorAvailable ? (gortex.cursorConfigured ? (gortex.cursorComplete ? '全局 MCP 已注册' : '全局 MCP 配置残缺') : '全局 MCP 未注册') : '未检测到全局' }}</p>
+                <p class="daemon-meta">Cursor {{ gortex.cursorAvailable ? (gortex.cursorConfigured ? (gortex.cursorComplete ? '全局 MCP 已注册' : '全局 MCP 配置残缺') : '全局 MCP 未注册') : '未检测到全局' }} · 规则 {{ gortexArtifactLabel(gortex.cursorPrompt, gortex.cursorPromptComplete, '已写入') }}</p>
               </div>
               <div class="gortex-platform-item-actions">
                 <button type="button" :disabled="gortexBusy || !gortex.managedInstalled || !gortex.cursorAvailable" @click="registerGortex('cursor')">注册 MCP</button>
-                <button type="button" :disabled="gortexBusy || !gortex.cursorConfigured" @click="removeGortex('cursor')">移除 MCP</button>
+                <button type="button" :disabled="gortexBusy || !(gortex.cursorConfigured || gortex.cursorPrompt)" @click="removeGortex('cursor')">移除 MCP</button>
               </div>
             </div>
             <div class="gortex-platform-item">
               <div class="gortex-platform-item-info">
-                <p class="daemon-meta">GitHub Copilot {{ gortex.copilotAvailable ? (gortex.copilotConfigured ? (gortex.copilotComplete ? '全局 MCP 已注册' : '全局 MCP 配置残缺') : '全局 MCP 未注册') : '未检测到全局' }}</p>
+                <p class="daemon-meta">GitHub Copilot {{ gortex.copilotAvailable ? (gortex.copilotConfigured ? (gortex.copilotComplete ? '全局 MCP 已注册' : '全局 MCP 配置残缺') : '全局 MCP 未注册') : '未检测到全局' }} · 提示词 {{ gortexArtifactLabel(gortex.copilotPrompt, gortex.copilotPromptComplete, '已写入') }}</p>
               </div>
               <div class="gortex-platform-item-actions">
                 <button type="button" :disabled="gortexBusy || !gortex.managedInstalled || !gortex.copilotAvailable" @click="registerGortex('copilot')">注册 MCP</button>
-                <button type="button" :disabled="gortexBusy || !gortex.copilotConfigured" @click="removeGortex('copilot')">移除 MCP</button>
+                <button type="button" :disabled="gortexBusy || !(gortex.copilotConfigured || gortex.copilotPrompt)" @click="removeGortex('copilot')">移除 MCP</button>
               </div>
             </div>
             <div class="gortex-platform-item">
               <div class="gortex-platform-item-info">
-                <p class="daemon-meta">OpenCode {{ gortex.openCodeAvailable ? (gortex.openCodeConfigured ? (gortex.openCodeComplete ? '全局 MCP 已注册' : '全局 MCP 配置残缺') : '全局 MCP 未注册') : '未检测到全局' }}</p>
+                <p class="daemon-meta">OpenCode {{ gortex.openCodeAvailable ? (gortex.openCodeConfigured ? (gortex.openCodeComplete ? '全局 MCP 已注册' : '全局 MCP 配置残缺') : '全局 MCP 未注册') : '未检测到全局' }} · 提示词 {{ gortexArtifactLabel(gortex.openCodePrompt, gortex.openCodePromptComplete, '已写入') }}</p>
               </div>
               <div class="gortex-platform-item-actions">
                 <button type="button" :disabled="gortexBusy || !gortex.managedInstalled || !gortex.openCodeAvailable" @click="registerGortex('opencode')">注册 MCP</button>
-                <button type="button" :disabled="gortexBusy || !gortex.openCodeConfigured" @click="removeGortex('opencode')">移除 MCP</button>
+                <button type="button" :disabled="gortexBusy || !(gortex.openCodeConfigured || gortex.openCodePrompt)" @click="removeGortex('opencode')">移除 MCP</button>
               </div>
             </div>
             <div class="gortex-platform-item">
               <div class="gortex-platform-item-info">
-                <p class="daemon-meta">Google Antigravity {{ gortex.antigravityAvailable ? (gortex.antigravityConfigured ? (gortex.antigravityComplete ? '全局 MCP 已注册' : '全局 MCP 配置残缺') : '全局 MCP 未注册') : '未检测到' }}</p>
+                <p class="daemon-meta">Google Antigravity {{ gortex.antigravityAvailable ? (gortex.antigravityConfigured ? (gortex.antigravityComplete ? '全局 MCP 已注册' : '全局 MCP 配置残缺') : '全局 MCP 未注册') : '未检测到' }} · 提示词 {{ (gortex.geminiConfigured && gortex.geminiPrompt && !gortex.antigravityConfigured) ? '已由 Gemini CLI 共享' : gortexArtifactLabel(gortex.antigravityPrompt, gortex.antigravityPromptComplete, '已写入') }}</p>
               </div>
               <div class="gortex-platform-item-actions">
                 <button type="button" :disabled="gortexBusy || !gortex.managedInstalled || !gortex.antigravityAvailable" @click="registerGortex('antigravity')">注册 MCP</button>
-                <button type="button" :disabled="gortexBusy || !gortex.antigravityConfigured" @click="removeGortex('antigravity')">移除 MCP</button>
+                <button type="button" :disabled="gortexBusy || !(gortex.antigravityConfigured || gortex.antigravityPrompt)" @click="removeGortex('antigravity')">移除 MCP</button>
               </div>
             </div>
             <div class="gortex-platform-item">
               <div class="gortex-platform-item-info">
-                <p class="daemon-meta">Gemini CLI {{ gortex.geminiAvailable ? (gortex.geminiConfigured ? (gortex.geminiComplete ? '全局 MCP 已注册' : '全局 MCP 配置残缺') : '全局 MCP 未注册') : '未检测到全局' }}</p>
+                <p class="daemon-meta">Gemini CLI {{ gortex.geminiAvailable ? (gortex.geminiConfigured ? (gortex.geminiComplete ? '全局 MCP 已注册' : '全局 MCP 配置残缺') : '全局 MCP 未注册') : '未检测到全局' }} · 提示词 {{ (gortex.antigravityConfigured && gortex.antigravityPrompt && !gortex.geminiConfigured) ? '已由 Antigravity 共享' : gortexArtifactLabel(gortex.geminiPrompt, gortex.geminiPromptComplete, '已写入') }}</p>
               </div>
               <div class="gortex-platform-item-actions">
                 <button type="button" :disabled="gortexBusy || !gortex.managedInstalled || !gortex.geminiAvailable" @click="registerGortex('gemini')">注册 MCP</button>
-                <button type="button" :disabled="gortexBusy || !gortex.geminiConfigured" @click="removeGortex('gemini')">移除 MCP</button>
+                <button type="button" :disabled="gortexBusy || !(gortex.geminiConfigured || gortex.geminiPrompt)" @click="removeGortex('gemini')">移除 MCP</button>
               </div>
             </div>
           </div>
-          <p class="daemon-meta">项目级 MCP {{ gortex.projectMCPEnabled ? '已启用' : '未启用' }} · 已绑定 {{ gortex.projectMCPProjects.length }} 个项目 · .gortex 目录 {{ gortex.gortexDirReadyCount }}/{{ gortex.projectPromptTotalCount }} · 项目提示词 {{ gortex.projectPromptReadyCount }}/{{ gortex.projectPromptTotalCount }}<span v-if="gortex.legacyGlobalPromptPresent"> · 检测到旧版全局提示词残留</span></p>
+          <p class="daemon-meta">项目级 MCP {{ gortex.projectMCPEnabled ? '已启用' : (gortex.projectMCPProjects.length > 0 ? '已按单平台启用' : '未启用') }} · 已绑定 {{ gortex.projectMCPProjects.length }} 个项目 · .gortex 目录 {{ gortex.gortexDirReadyCount }}/{{ gortex.projectPromptTotalCount }} · .gortex 提示词就绪 {{ gortex.projectPromptReadyCount }}/{{ gortex.projectPromptTotalCount }}<span v-if="gortex.legacyGlobalPromptPresent"> · 检测到旧版单文件提示词残留</span></p>
         </div>
         <div class="llmtrim-install-control">
           <label for="gortex-project-path">
             <strong>项目代码图谱</strong>
-            <span>输入项目绝对路径后执行 track；若已启用注册 MCP，会自动创建项目级 .gortex 提示词目录、各平台项目级 MCP 及 .git/info/exclude；点击 untrack 会彻底解除索引关联并删除该项目注册的 .gortex 目录与项目级 MCP，不删除项目本身。</span>
+            <span>输入项目绝对路径后执行 track；会自动在项目内创建 .gortex 分层提示词目录与 .git/info/exclude，若已启用注册 MCP 也会同步为已检测平台创建项目级 MCP；点击 untrack 会彻底解除索引关联并删除该项目注册的 .gortex 目录与项目级 MCP，不删除项目本身。</span>
           </label>
           <div class="setting-control">
             <input id="gortex-project-path" v-model="gortexProjectPath" spellcheck="false" autocomplete="off" placeholder="D:\\你的项目所在的目录" :disabled="gortexBusy" />

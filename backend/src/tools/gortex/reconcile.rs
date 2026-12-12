@@ -18,11 +18,17 @@ pub const GORTEX_PROJECT_EXCLUDE_PATTERNS: &[&str] = &[
     "/.cursor/mcp.json",
     "/.cursor/rules/gortex-workflow.mdc",
     "/.github/mcp.json",
-    "/.github/copilot-instructions.md",
-    "/.vscode/mcp.json",
     "/.codex/config.toml",
     "/.gemini/settings.json",
     "/opencode.json",
+];
+
+const GORTEX_LEGACY_PROJECT_EXCLUDE_PATTERNS: &[&str] = &[
+    "/.github/copilot-instructions.md",
+    "/.vscode/mcp.json",
+    "/AGENTS.md",
+    "/CLAUDE.md",
+    "/GEMINI.md",
 ];
 
 fn exclude_pattern_matches(existing: &str, target: &str) -> bool {
@@ -165,6 +171,19 @@ pub fn ensure_gortex_watch_config(project: &str) -> Result<bool, String> {
             changed = true;
         }
         if let Some(serde_yaml::Value::Sequence(ref mut seq)) = map.get_mut(&exclude_key) {
+            let before_len = seq.len();
+            seq.retain(|v| {
+                !v.as_str()
+                    .map(|s| {
+                        GORTEX_LEGACY_PROJECT_EXCLUDE_PATTERNS
+                            .iter()
+                            .any(|&legacy| exclude_pattern_matches(s, legacy))
+                    })
+                    .unwrap_or(false)
+            });
+            if seq.len() != before_len {
+                changed = true;
+            }
             for &pattern in GORTEX_PROJECT_EXCLUDE_PATTERNS {
                 let already = seq.iter().any(|v| {
                     v.as_str()
@@ -213,6 +232,7 @@ pub fn remove_managed_gortex_yaml(project: &str) -> Result<bool, String> {
                 .map(|s| {
                     GORTEX_PROJECT_EXCLUDE_PATTERNS
                         .iter()
+                        .chain(GORTEX_LEGACY_PROJECT_EXCLUDE_PATTERNS.iter())
                         .any(|&p| s.trim() == p)
                 })
                 .unwrap_or(false)
@@ -733,7 +753,7 @@ pub fn reconcile_codex_global_limits() -> Result<bool, String> {
 }
 
 pub fn start_gortex_watch_enforcer() {
-    // 0. 启动时执行一次旧版 Hook 与全局提示词兼容清理
+    // 0. 启动时执行一次旧版 Hook 与废弃单文件提示词兼容清理
     let install_root = GortexService::get_install_dir();
     let logs = crate::tools::gortex::legacy_hook_cleaner::clean_all_legacy_gortex_hooks(&install_root);
     for log in logs {

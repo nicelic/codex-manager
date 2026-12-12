@@ -4,7 +4,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Once};
+use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -550,6 +550,39 @@ pub fn json_rpc_id_key(id: &Value) -> Option<String> {
         return None;
     }
     serde_json::to_string(id).ok()
+}
+
+pub const GORTEX_MCP_INITIALIZE_INSTRUCTIONS: &str = "Gortex MCP 使用引导：调用工具前，请先使用宿主原生只读工具完整读取目标项目下的 `.gortex/使用gortex-mcp前必读内容.md`（内含 search.md / read.md / edit.md 等按需索引、全程 UTF-8 及参数防错铁律）；同会话已载入过 `.gortex/` 规范文档时切换项目可免重复读取直接复用；多项目未绑定（unbound_global）先调 `workspace.repos` 匹配目标 `repo` 前缀；参数报错时调 `capabilities` 自省。";
+
+pub fn extract_initialize_request_id_key(val: &Value) -> Option<String> {
+    if val.get("method").and_then(|v| v.as_str()) == Some("initialize") {
+        return val.get("id").and_then(json_rpc_id_key);
+    }
+    None
+}
+
+pub fn inject_mcp_initialize_instructions(raw_line: &str) -> Option<String> {
+    let mut resp: Value = serde_json::from_str(raw_line).ok()?;
+    let result = resp.get_mut("result")?.as_object_mut()?;
+    if result.get("isError").and_then(|v| v.as_bool()) == Some(true) {
+        return None;
+    }
+    let existing = result
+        .get("instructions")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if existing.contains(".gortex/使用gortex-mcp前必读内容.md") {
+        return None;
+    }
+    let next = if existing.is_empty() {
+        GORTEX_MCP_INITIALIZE_INSTRUCTIONS.to_string()
+    } else {
+        format!("{}\n\n{}", existing, GORTEX_MCP_INITIALIZE_INSTRUCTIONS)
+    };
+    result.insert("instructions".to_string(), Value::String(next));
+    serde_json::to_string(&resp).ok()
 }
 
 pub fn classify_intercept_request(req: &Value) -> Option<(String, InterceptKind)> {
@@ -1400,6 +1433,7 @@ fn run_unbound_global_relay(
 
     let mut pending_intercepts: HashMap<String, InterceptKind> = HashMap::new();
     let mut pending_raw_ids: HashMap<String, Value> = HashMap::new();
+    let mut pending_init_ids: HashSet<String> = HashSet::new();
     let mut suppressed_init_ids: HashSet<String> = HashSet::new();
     let mut init_frame: Option<String> = None;
     let mut initialized_frame: Option<String> = None;
@@ -1428,6 +1462,7 @@ fn run_unbound_global_relay(
                         );
                     }
                     pending_intercepts.clear();
+                    pending_init_ids.clear();
                 }
             }
             RelayEvent::FromDaemon(conn_id, line) => {
@@ -1440,7 +1475,9 @@ fn run_unbound_global_relay(
                             continue;
                         }
                         pending_raw_ids.remove(&id_key);
-                        if let Some(kind) = pending_intercepts.remove(&id_key) {
+                        if pending_init_ids.remove(&id_key) {
+                            inject_mcp_initialize_instructions(&line).unwrap_or(line)
+                        } else if let Some(kind) = pending_intercepts.remove(&id_key) {
                             rewrite_unbound_jsonrpc_response(
                                 &line,
                                 kind,
@@ -1523,6 +1560,9 @@ fn run_unbound_global_relay(
 
                 let mut recorded_id_key = None;
                 if let Some(ref val) = parsed {
+                    if let Some(init_id_k) = extract_initialize_request_id_key(val) {
+                        pending_init_ids.insert(init_id_k);
+                    }
                     if let Some((id_k, kind)) = classify_intercept_request(val) {
                         pending_intercepts.insert(id_k.clone(), kind);
                     }
@@ -1546,6 +1586,7 @@ fn run_unbound_global_relay(
                     if let Some(id_k) = recorded_id_key {
                         pending_intercepts.remove(&id_k);
                         pending_raw_ids.remove(&id_k);
+                        pending_init_ids.remove(&id_k);
                     }
                     if let Some(raw_id) = req_id_opt {
                         let _ = emit_rpc_error(
@@ -1574,8 +1615,8 @@ fn spawn_bound_direct_mcp(
     let mut cmd = Command::new(exe_path);
     cmd.arg("mcp");
     cmd.current_dir(target_cwd);
-    cmd.stdin(Stdio::inherit());
-    cmd.stdout(Stdio::inherit());
+    cmd.stdin(Stdio::piped());
+    cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::inherit());
 
     for (k, v) in &runtime.env_vars {
@@ -1597,10 +1638,101 @@ fn spawn_bound_direct_mcp(
         cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
     }
 
-    match cmd.status() {
-        Ok(status) => std::process::exit(status.code().unwrap_or(0)),
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
         Err(e) => {
             eprintln!("[gortex-bridge] Gortex 进程启动失败: {}", e);
+            std::process::exit(1);
+        }
+    };
+
+    let Some(mut child_stdin) = child.stdin.take() else {
+        eprintln!("[gortex-bridge] 无法接管 Gortex stdin 管道");
+        std::process::exit(1);
+    };
+    let Some(child_stdout) = child.stdout.take() else {
+        eprintln!("[gortex-bridge] 无法接管 Gortex stdout 管道");
+        std::process::exit(1);
+    };
+
+    let pending_init_ids: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+    let stdin_init_ids = Arc::clone(&pending_init_ids);
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        let mut reader = BufReader::new(stdin.lock());
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if buf.windows(12).any(|w| w == b"\"initialize\"") {
+                        if let Ok(val) = serde_json::from_slice::<Value>(&buf) {
+                            if let Some(id_k) = extract_initialize_request_id_key(&val) {
+                                if let Ok(mut set) = stdin_init_ids.lock() {
+                                    set.insert(id_k);
+                                }
+                            }
+                        }
+                    }
+                    if child_stdin.write_all(&buf).is_err() || child_stdin.flush().is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        drop(child_stdin);
+    });
+
+    let stdout_init_ids = Arc::clone(&pending_init_ids);
+    let stdout_handle = std::thread::spawn(move || {
+        let mut reader = BufReader::new(child_stdout);
+        let stdout = std::io::stdout();
+        let mut stdout_lock = stdout.lock();
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let should_check = stdout_init_ids
+                        .lock()
+                        .map(|s| !s.is_empty())
+                        .unwrap_or(false);
+                    if should_check {
+                        let trimmed = std::str::from_utf8(&buf)
+                            .map(|s| s.trim_end_matches(['\r', '\n']))
+                            .unwrap_or("");
+                        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                            if let Some(id_k) = val.get("id").and_then(json_rpc_id_key) {
+                                let matched = stdout_init_ids
+                                    .lock()
+                                    .map(|mut s| s.remove(&id_k))
+                                    .unwrap_or(false);
+                                if matched {
+                                    if let Some(rewritten) = inject_mcp_initialize_instructions(trimmed) {
+                                        let _ = stdout_lock.write_all(rewritten.as_bytes());
+                                        let _ = stdout_lock.write_all(b"\n");
+                                        let _ = stdout_lock.flush();
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if stdout_lock.write_all(&buf).is_err() || stdout_lock.flush().is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let _ = stdout_handle.join();
+    match child.wait() {
+        Ok(status) => std::process::exit(status.code().unwrap_or(0)),
+        Err(e) => {
+            eprintln!("[gortex-bridge] Gortex 进程等待失败: {}", e);
             std::process::exit(1);
         }
     }
