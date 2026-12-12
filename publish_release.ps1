@@ -123,7 +123,7 @@ if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
     --exclude="frontend/dist" `
     --exclude="releases/*.zip" `
     --exclude="releases/*.bundle" `
-    .git backend frontend gortex releases .gitignore .gortex.yaml build.bat publish_release.ps1 vision.md
+    .git backend frontend gortex releases .gitignore .gortex.yaml build.bat publish_release.ps1 README.md vision.md
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path $zipPath)) {
     Write-Error "Failed to create source archive with .git at $zipPath"
     exit 1
