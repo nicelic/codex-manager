@@ -109,7 +109,7 @@ const selectedSnipVersion = ref('')
 const snipInstallWorking = ref(false)
 const snipDeleteWorking = ref(false)
 const snipTrustWorking = ref(false)
-const gortex = reactive({ path: '', managedInstalled: false, managedRootExists: false, version: '', installing: false, installed: false, running: false, starting: false, startupPhase: '', anyProcessRunning: false, unmanagedProcessRunning: false, integrationPresent: false, processId: 0, activationState: 'not_installed', daemonHealth: 'stopped', takeoverState: '', mcpClientCount: 0, gortexProcessCount: 0, trackedDetails: [], codexAvailable: false, codexConfigured: false, codexComplete: false, claudeAvailable: false, claudeConfigured: false, claudeComplete: false, cursorAvailable: false, cursorConfigured: false, cursorComplete: false, openCodeAvailable: false, openCodeConfigured: false, openCodeComplete: false, antigravityAvailable: false, antigravityConfigured: false, antigravityComplete: false, geminiAvailable: false, geminiConfigured: false, geminiComplete: false, codexPrompt: false, codexPromptComplete: false, claudePrompt: false, claudePromptComplete: false, cursorPrompt: false, cursorPromptComplete: false, copilotPrompt: false, copilotPromptComplete: false, openCodePrompt: false, openCodePromptComplete: false, antigravityPrompt: false, antigravityPromptComplete: false, geminiPrompt: false, geminiPromptComplete: false, codexHook: false, codexHookComplete: false, claudeHook: false, claudeHookComplete: false, copilotHook: false, copilotHookComplete: false, openCodeHook: false, openCodeHookComplete: false, antigravityHook: false, antigravityHookComplete: false, geminiHook: false, geminiHookComplete: false, userPath: false, systemPath: false, codexTrustStatus: 'not_applicable', codexTrustRequired: false, codexTrustNotice: '', codexTrustSteps: [], trackedProjects: [], projectMCPEnabled: false, projectMCPProjects: [], defaultProject: '', activeTask: null, statusKnown: false, loading: true, working: false, installWorking: false, notice: '' })
+const gortex = reactive({ path: '', managedInstalled: false, managedRootExists: false, version: '', installing: false, installed: false, running: false, starting: false, startupPhase: '', anyProcessRunning: false, unmanagedProcessRunning: false, integrationPresent: false, processId: 0, activationState: 'not_installed', daemonHealth: 'stopped', takeoverState: '', mcpClientCount: 0, gortexProcessCount: 0, trackedDetails: [], codexAvailable: false, codexConfigured: false, codexComplete: false, claudeAvailable: false, claudeConfigured: false, claudeComplete: false, cursorAvailable: false, cursorConfigured: false, cursorComplete: false, copilotAvailable: false, copilotConfigured: false, copilotComplete: false, openCodeAvailable: false, openCodeConfigured: false, openCodeComplete: false, antigravityAvailable: false, antigravityConfigured: false, antigravityComplete: false, geminiAvailable: false, geminiConfigured: false, geminiComplete: false, codexPrompt: false, codexPromptComplete: false, claudePrompt: false, claudePromptComplete: false, cursorPrompt: false, cursorPromptComplete: false, copilotPrompt: false, copilotPromptComplete: false, openCodePrompt: false, openCodePromptComplete: false, antigravityPrompt: false, antigravityPromptComplete: false, geminiPrompt: false, geminiPromptComplete: false, codexHook: false, codexHookComplete: false, claudeHook: false, claudeHookComplete: false, copilotHook: false, copilotHookComplete: false, openCodeHook: false, openCodeHookComplete: false, antigravityHook: false, antigravityHookComplete: false, geminiHook: false, geminiHookComplete: false, userPath: false, systemPath: false, codexTrustStatus: 'not_applicable', codexTrustRequired: false, codexTrustNotice: '', codexTrustSteps: [], trackedProjects: [], projectMCPEnabled: false, projectMCPProjects: [], projectPromptReadyCount: 0, projectPromptTotalCount: 0, gortexDirReadyCount: 0, legacyGlobalPromptPresent: false, defaultProject: '', activeTask: null, statusKnown: false, loading: true, working: false, installWorking: false, notice: '' })
 const gortexDiagnostics = reactive({ loading: false, doctorOk: false, doctorOutput: '', doctorError: '', statusOk: false, statusOutput: '', statusError: '' })
 const gortexProjectPath = ref('')
 const gortexUntrackingPath = ref('')
@@ -357,7 +357,15 @@ const gortexDisplayProjects = computed(() => {
     in_config: true,
     in_daemon: gortex.running,
     nodes: null,
-    files: null
+    files: null,
+    project_dir_exists: true,
+    gortex_dir_exists: false,
+    prompt_configured: false,
+    prompt_complete: false,
+    prompt_file_count: 0,
+    project_mcp_configured: false,
+    project_mcp_complete: false,
+    project_mcp_agents: []
   }))
 })
 
@@ -369,11 +377,6 @@ function activationLabel(tool, activeLabel = '已安装/运行中') {
   if (tool.running) return activeLabel
   if (tool.installed) return '已安装/已停止'
   return '未安装'
-}
-
-function gortexArtifactLabel(present, complete) {
-  if (!present) return '未写入'
-  return complete ? '已写入' : '配置残缺/已修改'
 }
 
 function agentStatusLabel(agent) {
@@ -845,6 +848,10 @@ function applyGortexStatus(data, { silent = false } = {}) {
   if (!arraysEqual(gortex.projectMCPProjects, incomingMcpProjects)) {
     gortex.projectMCPProjects = incomingMcpProjects
   }
+  gortex.projectPromptReadyCount = Number(data.project_prompt_ready_count) || 0
+  gortex.projectPromptTotalCount = Number(data.project_prompt_total_count) || 0
+  gortex.gortexDirReadyCount = Number(data.gortex_dir_ready_count) || 0
+  gortex.legacyGlobalPromptPresent = Boolean(data.legacy_global_prompt_present)
   gortex.defaultProject = cleanPathDisplay(data.default_project || '')
   if (data.active_task && data.active_task.path) {
     gortex.activeTask = { ...data.active_task, path: cleanPathDisplay(data.active_task.path) }
@@ -2747,74 +2754,74 @@ onBeforeUnmount(() => {
           <div class="gortex-platform-rows">
             <div class="gortex-platform-item">
               <div class="gortex-platform-item-info">
-                <p class="daemon-meta">Codex {{ gortex.codexAvailable ? (gortex.codexConfigured ? (gortex.codexComplete ? 'MCP 已注册' : 'MCP 配置残缺') : 'MCP 未注册') : '未检测到' }} · 提示词 {{ gortexArtifactLabel(gortex.codexPrompt, gortex.codexPromptComplete) }}</p>
+                <p class="daemon-meta">Codex {{ gortex.codexAvailable ? (gortex.codexConfigured ? (gortex.codexComplete ? '全局 MCP 已注册' : '全局 MCP 配置残缺') : '全局 MCP 未注册') : '未检测到全局' }}</p>
               </div>
               <div class="gortex-platform-item-actions">
                 <button type="button" :disabled="gortexBusy || !gortex.managedInstalled || !gortex.codexAvailable" @click="registerGortex('codex')">注册 MCP</button>
-                <button type="button" :disabled="gortexBusy || !(gortex.codexConfigured || gortex.codexPrompt)" @click="removeGortex('codex')">移除 MCP</button>
+                <button type="button" :disabled="gortexBusy || !gortex.codexConfigured" @click="removeGortex('codex')">移除 MCP</button>
               </div>
             </div>
             <div class="gortex-platform-item">
               <div class="gortex-platform-item-info">
-                <p class="daemon-meta">Claude Code {{ gortex.claudeAvailable ? (gortex.claudeConfigured ? (gortex.claudeComplete ? 'MCP 已注册' : 'MCP 配置残缺') : 'MCP 未注册') : '未检测到' }} · 提示词 {{ gortexArtifactLabel(gortex.claudePrompt, gortex.claudePromptComplete) }}</p>
+                <p class="daemon-meta">Claude Code {{ gortex.claudeAvailable ? (gortex.claudeConfigured ? (gortex.claudeComplete ? '全局 MCP 已注册' : '全局 MCP 配置残缺') : '全局 MCP 未注册') : '未检测到全局' }}</p>
               </div>
               <div class="gortex-platform-item-actions">
                 <button type="button" :disabled="gortexBusy || !gortex.managedInstalled || !gortex.claudeAvailable" @click="registerGortex('claude')">注册 MCP</button>
-                <button type="button" :disabled="gortexBusy || !(gortex.claudeConfigured || gortex.claudePrompt)" @click="removeGortex('claude')">移除 MCP</button>
+                <button type="button" :disabled="gortexBusy || !gortex.claudeConfigured" @click="removeGortex('claude')">移除 MCP</button>
               </div>
             </div>
             <div class="gortex-platform-item">
               <div class="gortex-platform-item-info">
-                <p class="daemon-meta">Cursor {{ gortex.cursorAvailable ? (gortex.cursorConfigured ? (gortex.cursorComplete ? 'MCP 已注册' : 'MCP 配置残缺') : 'MCP 未注册') : '未检测到用户配置目录' }} · 项目规则 {{ gortexArtifactLabel(gortex.cursorPrompt, gortex.cursorPromptComplete) }}</p>
+                <p class="daemon-meta">Cursor {{ gortex.cursorAvailable ? (gortex.cursorConfigured ? (gortex.cursorComplete ? '全局 MCP 已注册' : '全局 MCP 配置残缺') : '全局 MCP 未注册') : '未检测到全局' }}</p>
               </div>
               <div class="gortex-platform-item-actions">
                 <button type="button" :disabled="gortexBusy || !gortex.managedInstalled || !gortex.cursorAvailable" @click="registerGortex('cursor')">注册 MCP</button>
-                <button type="button" :disabled="gortexBusy || !(gortex.cursorConfigured || gortex.cursorPrompt)" @click="removeGortex('cursor')">移除 MCP</button>
+                <button type="button" :disabled="gortexBusy || !gortex.cursorConfigured" @click="removeGortex('cursor')">移除 MCP</button>
               </div>
             </div>
             <div class="gortex-platform-item">
               <div class="gortex-platform-item-info">
-                <p class="daemon-meta">GitHub Copilot CLI {{ gortex.copilotAvailable ? (gortex.copilotConfigured ? (gortex.copilotComplete ? 'MCP 已注册' : 'MCP 配置残缺') : 'MCP 未注册') : '未检测到用户配置目录' }} · 提示词 {{ gortexArtifactLabel(gortex.copilotPrompt, gortex.copilotPromptComplete) }}</p>
+                <p class="daemon-meta">GitHub Copilot {{ gortex.copilotAvailable ? (gortex.copilotConfigured ? (gortex.copilotComplete ? '全局 MCP 已注册' : '全局 MCP 配置残缺') : '全局 MCP 未注册') : '未检测到全局' }}</p>
               </div>
               <div class="gortex-platform-item-actions">
                 <button type="button" :disabled="gortexBusy || !gortex.managedInstalled || !gortex.copilotAvailable" @click="registerGortex('copilot')">注册 MCP</button>
-                <button type="button" :disabled="gortexBusy || !(gortex.copilotConfigured || gortex.copilotPrompt)" @click="removeGortex('copilot')">移除 MCP</button>
+                <button type="button" :disabled="gortexBusy || !gortex.copilotConfigured" @click="removeGortex('copilot')">移除 MCP</button>
               </div>
             </div>
             <div class="gortex-platform-item">
               <div class="gortex-platform-item-info">
-                <p class="daemon-meta">OpenCode {{ gortex.openCodeAvailable ? (gortex.openCodeConfigured ? (gortex.openCodeComplete ? 'MCP 已注册' : 'MCP 配置残缺') : 'MCP 未注册') : '未检测到' }} · 提示词 {{ gortexArtifactLabel(gortex.openCodePrompt, gortex.openCodePromptComplete) }}</p>
+                <p class="daemon-meta">OpenCode {{ gortex.openCodeAvailable ? (gortex.openCodeConfigured ? (gortex.openCodeComplete ? '全局 MCP 已注册' : '全局 MCP 配置残缺') : '全局 MCP 未注册') : '未检测到全局' }}</p>
               </div>
               <div class="gortex-platform-item-actions">
                 <button type="button" :disabled="gortexBusy || !gortex.managedInstalled || !gortex.openCodeAvailable" @click="registerGortex('opencode')">注册 MCP</button>
-                <button type="button" :disabled="gortexBusy || !(gortex.openCodeConfigured || gortex.openCodePrompt)" @click="removeGortex('opencode')">移除 MCP</button>
+                <button type="button" :disabled="gortexBusy || !gortex.openCodeConfigured" @click="removeGortex('opencode')">移除 MCP</button>
               </div>
             </div>
             <div class="gortex-platform-item">
               <div class="gortex-platform-item-info">
-                <p class="daemon-meta">Google Antigravity {{ gortex.antigravityAvailable ? (gortex.antigravityConfigured ? (gortex.antigravityComplete ? 'MCP 已注册' : 'MCP 配置残缺') : 'MCP 未注册') : '未检测到' }} · GEMINI.md {{ gortexArtifactLabel(gortex.antigravityPrompt, gortex.antigravityPromptComplete) }}</p>
+                <p class="daemon-meta">Google Antigravity {{ gortex.antigravityAvailable ? (gortex.antigravityConfigured ? (gortex.antigravityComplete ? '全局 MCP 已注册' : '全局 MCP 配置残缺') : '全局 MCP 未注册') : '未检测到' }}</p>
               </div>
               <div class="gortex-platform-item-actions">
                 <button type="button" :disabled="gortexBusy || !gortex.managedInstalled || !gortex.antigravityAvailable" @click="registerGortex('antigravity')">注册 MCP</button>
-                <button type="button" :disabled="gortexBusy || !(gortex.antigravityConfigured || gortex.antigravityPrompt)" @click="removeGortex('antigravity')">移除 MCP</button>
+                <button type="button" :disabled="gortexBusy || !gortex.antigravityConfigured" @click="removeGortex('antigravity')">移除 MCP</button>
               </div>
             </div>
             <div class="gortex-platform-item">
               <div class="gortex-platform-item-info">
-                <p class="daemon-meta">Gemini CLI {{ gortex.geminiAvailable ? (gortex.geminiConfigured ? (gortex.geminiComplete ? 'MCP 已注册' : 'MCP 配置残缺') : 'MCP 未注册') : '未检测到' }} · GEMINI.md {{ gortexArtifactLabel(gortex.geminiPrompt, gortex.geminiPromptComplete) }}</p>
+                <p class="daemon-meta">Gemini CLI {{ gortex.geminiAvailable ? (gortex.geminiConfigured ? (gortex.geminiComplete ? '全局 MCP 已注册' : '全局 MCP 配置残缺') : '全局 MCP 未注册') : '未检测到全局' }}</p>
               </div>
               <div class="gortex-platform-item-actions">
                 <button type="button" :disabled="gortexBusy || !gortex.managedInstalled || !gortex.geminiAvailable" @click="registerGortex('gemini')">注册 MCP</button>
-                <button type="button" :disabled="gortexBusy || !(gortex.geminiConfigured || gortex.geminiPrompt)" @click="removeGortex('gemini')">移除 MCP</button>
+                <button type="button" :disabled="gortexBusy || !gortex.geminiConfigured" @click="removeGortex('gemini')">移除 MCP</button>
               </div>
             </div>
           </div>
-          <p class="daemon-meta">项目级 MCP {{ gortex.projectMCPEnabled ? '已启用' : '未启用' }} · 已绑定 {{ gortex.projectMCPProjects.length }} 个项目</p>
+          <p class="daemon-meta">项目级 MCP {{ gortex.projectMCPEnabled ? '已启用' : '未启用' }} · 已绑定 {{ gortex.projectMCPProjects.length }} 个项目 · .gortex 目录 {{ gortex.gortexDirReadyCount }}/{{ gortex.projectPromptTotalCount }} · 项目提示词 {{ gortex.projectPromptReadyCount }}/{{ gortex.projectPromptTotalCount }}<span v-if="gortex.legacyGlobalPromptPresent"> · 检测到旧版全局提示词残留</span></p>
         </div>
         <div class="llmtrim-install-control">
           <label for="gortex-project-path">
             <strong>项目代码图谱</strong>
-            <span>输入项目绝对路径后执行 track；列表会显示项目是否已 track 及索引状态，点击 untrack 会彻底解除 Gortex 对该项目的索引关联并清理数据库残留图谱，不删除项目文件。</span>
+            <span>输入项目绝对路径后执行 track；若已启用注册 MCP，会自动创建项目级 .gortex 提示词目录、各平台项目级 MCP 及 .git/info/exclude；点击 untrack 会彻底解除索引关联并删除该项目注册的 .gortex 目录与项目级 MCP，不删除项目本身。</span>
           </label>
           <div class="setting-control">
             <input id="gortex-project-path" v-model="gortexProjectPath" spellcheck="false" autocomplete="off" placeholder="D:\\你的项目所在的目录" :disabled="gortexBusy" />
@@ -2848,6 +2855,12 @@ onBeforeUnmount(() => {
                     <span v-else-if="proj.status === 'empty'" class="project-tag warning">空图谱</span>
                     <span v-else-if="proj.status === 'unindexed'" class="project-tag warning">未索引</span>
                     <span v-else class="project-tag ready">已就绪</span>
+                    <span v-if="proj.project_mcp_complete" class="project-tag ready">项目 MCP ({{ (proj.project_mcp_agents || []).length }})</span>
+                    <span v-else-if="proj.project_mcp_configured" class="project-tag warning">项目 MCP 残缺 ({{ (proj.project_mcp_agents || []).length }})</span>
+                    <span v-else-if="proj.tracked !== false && !proj.is_external" class="project-tag untracked">项目 MCP 未注册</span>
+                    <span v-if="proj.prompt_complete" class="project-tag ready">.gortex 提示词就绪 ({{ proj.prompt_file_count || 0 }} md)</span>
+                    <span v-else-if="proj.gortex_dir_exists || proj.prompt_configured" class="project-tag warning">.gortex 提示词残缺 ({{ proj.prompt_file_count || 0 }} md)</span>
+                    <span v-else-if="proj.tracked !== false && !proj.is_external" class="project-tag untracked">缺少 .gortex</span>
                   </template>
                 </div>
               </div>

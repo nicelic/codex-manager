@@ -93,6 +93,16 @@ jobs:
           }
           Write-Host "Frontend build completed successfully."
 
+      - name: "Verify Embedded Gortex Prompts Directory"
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "gortex/使用gortex-mcp前必读内容.md")) {
+            Write-Error "gortex/ prompt directory or required file is missing from Git checkout! Make sure 'gortex/' is committed before tagging a release."
+            exit 1
+          }
+          Write-Host "Embedded Gortex prompt files:"
+          Get-ChildItem -Path "gortex" -Filter "*.md" | ForEach-Object { Write-Host " - $($_.Name) ($($_.Length) bytes)" }
+
       - name: "Build Rust Backend (code-Manager-rust.exe)"
         shell: pwsh
         run: |

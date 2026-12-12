@@ -219,152 +219,39 @@ sandbox = "elevated"
     }
 
     #[test]
-    fn test_calculate_prompt_slices() {
-        use crate::tools::gortex::integrations::calculate_prompt_slices;
-
-        // 显式指定分片大小与默认分片回退（chunk_size == 0 时回退至 200 行）
-        assert_eq!(calculate_prompt_slices(0, 200), vec!["L1-1"]);
-        assert_eq!(calculate_prompt_slices(200, 200), vec!["L1-200"]);
-        assert_eq!(calculate_prompt_slices(300, 200), vec!["L1-200", "L201-300"]);
-        assert_eq!(calculate_prompt_slices(0, 240), vec!["L1-1"]);
-        assert_eq!(calculate_prompt_slices(240, 240), vec!["L1-240"]);
-        assert_eq!(calculate_prompt_slices(300, 240), vec!["L1-240", "L241-300"]);
-        assert_eq!(calculate_prompt_slices(0, 270), vec!["L1-1"]);
-        assert_eq!(calculate_prompt_slices(270, 270), vec!["L1-270"]);
-        assert_eq!(calculate_prompt_slices(300, 270), vec!["L1-270", "L271-300"]);
-        assert_eq!(calculate_prompt_slices(256, 256), vec!["L1-256"]);
-        assert_eq!(calculate_prompt_slices(356, 256), vec!["L1-256", "L257-356"]);
-        assert_eq!(calculate_prompt_slices(500, 400), vec!["L1-400", "L401-500"]);
-        assert_eq!(
-            calculate_prompt_slices(1000, 400),
-            vec!["L1-400", "L401-800", "L801-1000"]
-        );
-        assert_eq!(
-            calculate_prompt_slices(2429, 400),
-            vec![
-                "L1-400",
-                "L401-800",
-                "L801-1200",
-                "L1201-1600",
-                "L1601-2000",
-                "L2001-2400",
-                "L2401-2429"
-            ]
-        );
-        assert_eq!(
-            calculate_prompt_slices(1000, 0),
-            vec!["L1-200", "L201-400", "L401-600", "L601-800", "L801-1000"]
-        );
-        assert_eq!(calculate_prompt_slices(500, 300), vec!["L1-300", "L301-500"]);
-    }
-
-    #[test]
-    fn test_gortex_delegated_prompt_body_generation() {
-        use crate::tools::gortex::integrations::gortex_delegated_prompt_body;
-        use std::path::Path;
-
-        let dummy_path = Path::new("C:/test/gortex提示词.md");
-        let prompt = gortex_delegated_prompt_body(dummy_path);
-        let (expected_lines, _) = crate::tools::gortex::integrations::gortex_prompt_file_stats(dummy_path);
-        let expected_slices = crate::tools::gortex::integrations::calculate_prompt_slices(
-            expected_lines,
-            crate::tools::gortex::integrations::DEFAULT_PROMPT_CHUNK_LINES,
-        );
-        let expected_line_str = if expected_slices.len() <= 1 {
-            format!("共 {} 行", expected_lines)
-        } else {
-            format!("共计 {} 行", expected_lines)
+    fn test_gortex_embedded_prompt_assets_and_builtin_body() {
+        use crate::tools::gortex::integrations::{
+            gortex_builtin_prompt_body, gortex_embedded_prompt_docs, GORTEX_DEFAULT_PROMPT_FILES,
         };
 
-        assert!(prompt.contains("为方便接下来工作的展开，你必须先全量读取"));
-        assert!(prompt.contains("- 文档路径：`C:/test/gortex提示词.md`"));
-        assert!(!prompt.contains("C:\\test\\gortex提示词.md"));
-        assert!(prompt.contains(&expected_line_str));
-        assert!(prompt.contains(&format!("- 文档规模：{}", expected_line_str)));
-
-        let escape_prone_path = Path::new(r"C:\tools\new\release\users\gortex提示词.md");
-        let escape_prone_prompt = gortex_delegated_prompt_body(escape_prone_path);
-        assert!(escape_prone_prompt.contains("- 文档路径：`C:/tools/new/release/users/gortex提示词.md`"));
-        assert!(!escape_prone_prompt.contains(r"C:\tools"));
-        let expected_last_slice = expected_slices.last().unwrap();
-        assert!(prompt.contains("初始计划为"));
-        assert!(prompt.contains(expected_last_slice));
-        assert!(prompt.contains(&expected_slices.join("、")));
-        assert!(prompt.contains("外部文档只读豁免"));
-        assert!(prompt.contains("宿主原生只读工具"));
-        assert!(prompt.contains("严禁调用 Gortex MCP 读取该文件"));
-        assert!(prompt.contains("顺序分片读取与完整性验收"));
-        assert!(prompt.contains("默认按 200 行分片"));
-        assert!(!prompt.contains("默认按 240 行分片"));
-        assert!(!prompt.contains("默认按 270 行分片"));
-        assert!(!prompt.contains("默认按 256 行分片"));
-        assert!(!prompt.contains("默认按 400 行分片"));
-        assert!(!prompt.contains("默认按 300 行分片"));
-        assert!(!prompt.contains("默认按 236 行分片"));
-        assert!(prompt.contains("必须等待当前调用返回、验收并补全后"));
-        assert!(prompt.contains("禁止并发、批量下发"));
-        assert!(prompt.contains("调用尚未返回时必须等待，不得重发"));
-        assert!(prompt.contains("仅补读未验收范围"));
-        assert!(prompt.contains("若文档在读取过程中变化"));
-        assert!(!prompt.contains("可在首轮同时发起各切片的独立读取"));
-        assert!(prompt.contains(&format!("L1 至 L{}", expected_lines)));
-        assert!(prompt.contains("后续代码闭环契约"));
-        assert!(prompt.contains("使用原生工具"));
-        assert!(prompt.contains("全程编码规范"));
-        assert!(prompt.contains("UTF-8"));
-        assert!(prompt.contains("从开始读取“gortex提示词.md”就必须使用 UTF-8"));
-        assert!(prompt.contains("Git、GitHub 与测试执行调试豁免"));
-        assert!(!prompt.contains("禁绝补偿读取"));
-        assert!(!prompt.contains("可免除预读此文档"));
-        assert!(prompt.len() <= 24 * 1024, "delegated prompt exceeds 24KB: {} bytes", prompt.len());
-
-        // 验证单切片分支同样包含完整性验收与 24KB 以内预算控制
-        let temp_small = std::env::temp_dir().join(format!(
-            "gortex_small_prompt_{}.md",
-            std::process::id()
-        ));
-        let small_content = (1..=50).map(|i| format!("line {}", i)).collect::<Vec<_>>().join("\n");
-        std::fs::write(&temp_small, small_content).expect("write temp small prompt");
-        let small_prompt = gortex_delegated_prompt_body(&temp_small);
-        let _ = std::fs::remove_file(&temp_small);
-
-        assert!(small_prompt.contains("共 50 行"));
-        assert!(small_prompt.contains("L1-50"));
-        assert!(small_prompt.contains("完整覆盖 1-50"));
-        assert!(small_prompt.contains("未达第 50 行"));
-        assert!(small_prompt.contains("核验完整载入后"));
-        assert!(small_prompt.len() <= 24 * 1024, "single-slice prompt exceeds 24KB: {} bytes", small_prompt.len());
-
-        // 验证多切片分支按 200 行分片
-        let temp_multi = std::env::temp_dir().join(format!(
-            "gortex_multi_prompt_{}.md",
-            std::process::id()
-        ));
-        let multi_content = (1..=600).map(|i| format!("line {}", i)).collect::<Vec<_>>().join("\n");
-        std::fs::write(&temp_multi, multi_content).expect("write temp multi prompt");
-        let multi_prompt = gortex_delegated_prompt_body(&temp_multi);
-        let _ = std::fs::remove_file(&temp_multi);
-
-        assert!(multi_prompt.contains("共计 600 行"));
-        assert!(multi_prompt.contains("默认按 200 行分片，初始计划为 L1-200、L201-400、L401-600。"));
-
-        for generated in [&prompt, &small_prompt] {
-            for required in [
-                "（如环境排查、外部构建与测试等）",
-                "全程从开始到结束必须使用 UTF-8",
-                "从开始读取“gortex提示词.md”就必须使用 UTF-8",
-                "所有操作仍须遵守更高优先级的系统指令和平台权限",
-                "测试进程的标准输出",
-                "无论测试与业务代码写在同一文件中",
-                "Rust 源文件内的 #[cfg(test)] 模块",
-                "pytest、npm test 等原生命令",
-                "Gortex 的 change.tests 等功能",
-                "不得仅因识别不完整而自动改用原生工具读写工程代码",
-                "若任务仅运行或调试已知测试",
-            ] {
-                assert!(generated.contains(required), "prompt missing: {}", required);
-            }
+        let docs = gortex_embedded_prompt_docs();
+        for required in GORTEX_DEFAULT_PROMPT_FILES {
+            assert!(
+                docs.iter().any(|(name, _)| name == required),
+                "missing embedded prompt doc: {}",
+                required
+            );
         }
+
+        let body = gortex_builtin_prompt_body();
+        assert!(body.contains(".gortex/使用gortex-mcp前必读内容.md"));
+        assert!(body.contains(".gortex/search.md"));
+        assert!(body.contains(".gortex/read.md"));
+        assert!(body.contains(".gortex/edit.md"));
+        assert!(body.contains(".gortex/refactor.md"));
+        assert!(body.contains(".gortex/change.md"));
+        assert!(body.contains(".gortex/analyze.md"));
+        assert!(body.contains(".gortex/relations.md"));
+        assert!(body.contains(".gortex/trace.md"));
+        assert!(body.contains(".gortex/其他.md"));
+        assert!(body.contains("无需逐项目重复读取"));
+        assert!(body.contains("不禁用宿主原生工具"));
+        assert!(body.contains("落盘文件"));
+        assert!(body.contains("### 4."));
+        assert!(body.contains("UTF-8"));
+        assert!(body.contains("明确准许"));
+        assert!(!body.contains("code-Manager-rust"));
+        assert!(!body.contains("gortex提示词.md"));
     }
 
     #[test]
@@ -482,6 +369,10 @@ sandbox = "elevated"
             daemon_health: Some("serving".to_string()),
             project_mcp_enabled: true,
             project_mcp_projects: None,
+            project_prompt_ready_count: 1,
+            project_prompt_total_count: 1,
+            gortex_dir_ready_count: 1,
+            legacy_global_prompt_present: false,
             default_project: "C:\\EXEXX\\edit-rust".to_string(),
             integration_present: true,
             active_task: None,
@@ -713,6 +604,7 @@ projects:
                 tracked: true,
                 in_config: false,
                 in_daemon: true,
+                ..Default::default()
             },
             GortexProjectInfo {
                 path: "C:\\repo\\ext".to_string(),
@@ -724,6 +616,7 @@ projects:
                 tracked: true,
                 in_config: false,
                 in_daemon: true,
+                ..Default::default()
             },
             GortexProjectInfo {
                 path: "C:\\repo\\residual".to_string(),
@@ -735,6 +628,7 @@ projects:
                 tracked: true,
                 in_config: false,
                 in_daemon: true,
+                ..Default::default()
             },
         ];
         let config_paths = vec![
@@ -1034,28 +928,141 @@ projects:
     }
 
     #[test]
-    fn test_ensure_prompt_document_updates_stale_file() {
-        use crate::tools::gortex::integrations::{normalize_gortex_line_endings, GORTEX_PROMPT_DOC};
-        use crate::tools::gortex::service::GortexService;
+    fn test_project_gortex_prompt_mcp_and_git_exclude_lifecycle() {
+        use crate::tools::gortex::integrations::GORTEX_REQUIRED_PROMPT_FILE;
+        use crate::tools::gortex::project_mcp::{
+            ensure_project_gortex_prompt_docs, gortex_project_dir,
+            gortex_register_project_mcp_for_project, gortex_remove_project_mcp,
+            inspect_project_gortex_status, remove_project_gortex_prompt_docs,
+            sync_project_git_exclude, GORTEX_PROJECT_MCP_AGENTS,
+        };
+        use crate::tools::gortex::reconcile::{
+            ensure_gortex_watch_config, remove_managed_gortex_yaml,
+        };
 
         let base = std::env::temp_dir().join(format!(
-            "gortex_prompt_sync_{}",
+            "gortex_project_lifecycle_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&base).unwrap();
+        let project_dir = base.join("demo_app");
+        let install_root = base.join("Gortex");
+        std::fs::create_dir_all(project_dir.join(".git").join("info")).unwrap();
+        std::fs::create_dir_all(project_dir.join("src")).unwrap();
+        std::fs::write(project_dir.join("src").join("main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(
+            project_dir.join(".git").join("info").join("exclude"),
+            "*.log\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(&install_root).unwrap();
 
-        let prompt_path = base.join("gortex提示词.md");
-        std::fs::write(&prompt_path, "stale v300 prompt content\n").unwrap();
+        let proj_str = project_dir.to_string_lossy().to_string();
+        let exe_str = r"C:\Gortex\bin\gortex.exe";
 
-        let out_path = GortexService::ensure_prompt_document(&base);
-        let updated = std::fs::read_to_string(&out_path).unwrap();
-        assert_eq!(
-            normalize_gortex_line_endings(&updated),
-            normalize_gortex_line_endings(GORTEX_PROMPT_DOC)
+        // 1. .gortex.yaml includes exclude for .gortex/ and project-level MCP configs
+        assert!(ensure_gortex_watch_config(&proj_str).unwrap());
+        let yaml_text = std::fs::read_to_string(project_dir.join(".gortex.yaml")).unwrap();
+        for pat in [
+            ".gortex/",
+            "/.mcp.json",
+            "/.cursor/mcp.json",
+            "/.cursor/rules/gortex-workflow.mdc",
+            "/.github/mcp.json",
+            "/.github/copilot-instructions.md",
+            "/.vscode/mcp.json",
+            "/.codex/config.toml",
+            "/.gemini/settings.json",
+            "/opencode.json",
+        ] {
+            assert!(yaml_text.contains(pat), ".gortex.yaml missing exclude pattern: {}", pat);
+        }
+        // Idempotent second call makes no unnecessary rewrite
+        assert!(!ensure_gortex_watch_config(&proj_str).unwrap());
+
+        // 2. Register .gortex/ prompt docs, rule files, project MCPs (unconditionally), and .git/info/exclude
+        let p_warns = ensure_project_gortex_prompt_docs(&proj_str, &install_root);
+        assert!(p_warns.is_empty(), "prompt warnings: {:?}", p_warns);
+        let m_warns = gortex_register_project_mcp_for_project(&proj_str, exe_str, &install_root, None);
+        assert!(m_warns.is_empty(), "mcp warnings: {:?}", m_warns);
+        assert!(sync_project_git_exclude(&proj_str, false).unwrap());
+
+        let gortex_dir = gortex_project_dir(&proj_str);
+        assert!(gortex_dir.join(GORTEX_REQUIRED_PROMPT_FILE).is_file());
+        assert!(gortex_dir.join("search.md").is_file());
+        assert!(project_dir.join(".mcp.json").is_file());
+        assert!(project_dir.join(".vscode").join("mcp.json").is_file());
+        assert!(project_dir.join(".codex").join("config.toml").is_file());
+        assert!(project_dir.join("AGENTS.md").is_file());
+        assert!(project_dir.join("CLAUDE.md").is_file());
+        assert!(project_dir.join("GEMINI.md").is_file());
+
+        let vscode_json: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(project_dir.join(".vscode").join("mcp.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(vscode_json["servers"]["gortex"]["type"], "stdio");
+
+        let exclude_text =
+            std::fs::read_to_string(project_dir.join(".git").join("info").join("exclude")).unwrap();
+        assert!(exclude_text.contains("*.log"));
+        assert!(exclude_text.contains(".gortex/"));
+        assert!(exclude_text.contains("/.vscode/mcp.json"));
+        assert!(exclude_text.contains("/AGENTS.md"));
+        assert!(exclude_text.contains("/opencode.json"));
+
+        // 3. Status inspector sees everything complete
+        let st = inspect_project_gortex_status(&proj_str);
+        assert!(st.project_dir_exists);
+        assert!(st.gortex_dir_exists);
+        assert!(st.prompt_configured);
+        assert!(st.prompt_complete);
+        assert!(st.prompt_file_count >= 10);
+        assert!(st.project_mcp_configured);
+        assert!(st.project_mcp_complete);
+        assert_eq!(st.project_mcp_agents.len(), GORTEX_PROJECT_MCP_AGENTS.len());
+
+        // 4. Register deletes-and-recreates managed .md files; remove_mcp deletes by filename regardless of content
+        std::fs::write(gortex_dir.join("search.md"), "user custom search notes\n").unwrap();
+        std::fs::write(gortex_dir.join("custom-notes.md"), "unrelated user file\n").unwrap();
+        let p_warns_2 = ensure_project_gortex_prompt_docs(&proj_str, &install_root);
+        assert!(p_warns_2.is_empty());
+        assert_ne!(
+            std::fs::read_to_string(gortex_dir.join("search.md")).unwrap(),
+            "user custom search notes\n"
         );
-        assert!(updated.contains("v707"));
-        assert!(updated.contains("unbound_global"));
+        assert_eq!(
+            std::fs::read_to_string(gortex_dir.join("custom-notes.md")).unwrap(),
+            "unrelated user file\n"
+        );
+
+        std::fs::write(gortex_dir.join("search.md"), "modified before remove\n").unwrap();
+        let rm_mcp_warns = gortex_remove_project_mcp(exe_str, &proj_str, &install_root);
+        assert!(rm_mcp_warns.is_empty(), "rm mcp warnings: {:?}", rm_mcp_warns);
+        // Empty JSON/TOML MCP files are deleted instead of leaving `{}` stubs
+        assert!(!project_dir.join(".mcp.json").exists());
+        assert!(!project_dir.join(".vscode").join("mcp.json").exists());
+        assert!(!project_dir.join(".codex").join("config.toml").exists());
+
+        let rm_doc_warns = remove_project_gortex_prompt_docs(&proj_str, &install_root, false);
+        assert!(rm_doc_warns.is_empty());
+        assert!(!project_dir.join("CLAUDE.md").exists());
+        // Managed file deleted by filename regardless of content, while unrelated file stays until purge
+        assert!(!gortex_dir.join("search.md").exists());
+        assert!(gortex_dir.join("custom-notes.md").is_file());
+
+        // 5. Untrack purge removes .gortex/ dir, .gortex.yaml, and git exclude block without deleting project source
+        let purge_warns = remove_project_gortex_prompt_docs(&proj_str, &install_root, true);
+        assert!(purge_warns.is_empty());
+        assert!(!gortex_dir.exists());
+        assert!(remove_managed_gortex_yaml(&proj_str).unwrap());
+        assert!(!project_dir.join(".gortex.yaml").exists());
+        assert!(sync_project_git_exclude(&proj_str, true).unwrap());
+        let exclude_after =
+            std::fs::read_to_string(project_dir.join(".git").join("info").join("exclude")).unwrap();
+        assert!(exclude_after.contains("*.log"));
+        assert!(!exclude_after.contains(".gortex/"));
+        assert!(project_dir.join("src").join("main.rs").is_file());
 
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -1373,6 +1380,365 @@ projects:
         }
 
         let _ = std::fs::remove_file(&sock_path);
+    }
+
+    #[test]
+    fn test_jsonc_safety_and_opencode_project_schema() {
+        use crate::tools::gortex::integrations::parse_jsonc_value;
+        use crate::tools::gortex::project_mcp::{
+            gortex_project_mcp_entry, update_project_json_mcp_config_owned,
+            update_project_opencode_mcp_config_owned,
+        };
+
+        let base = std::env::temp_dir().join(format!("gortex_jsonc_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let project_dir = base.join("proj");
+        let install_root = base.join("Gortex");
+        std::fs::create_dir_all(project_dir.join(".vscode")).unwrap();
+        std::fs::create_dir_all(&install_root).unwrap();
+
+        let proj_str = project_dir.to_string_lossy().to_string();
+        let exe_str = r"C:\Gortex\bin\gortex.exe";
+
+        // 1. OpenCode entry directly includes `cwd` per latest schema
+        let oc_entry = gortex_project_mcp_entry("opencode", exe_str, &proj_str, &install_root);
+        assert_eq!(oc_entry["type"], "local");
+        assert_eq!(oc_entry["cwd"], proj_str);
+        assert!(oc_entry["environment"].is_object());
+
+        // 2. JSONC comments, trailing commas, and URLs in `.vscode/mcp.json` are preserved without wiping
+        let vscode_cfg = project_dir.join(".vscode").join("mcp.json");
+        std::fs::write(
+            &vscode_cfg,
+            "{\n  // VS Code local servers\n  \"servers\": {\n    \"custom\": {\n      \"type\": \"http\",\n      \"url\": \"https://example.com/mcp//v1\",\n    },\n  },\n}\n",
+        )
+        .unwrap();
+        assert!(update_project_json_mcp_config_owned(
+            "vscode",
+            &proj_str,
+            exe_str,
+            &install_root,
+            false
+        )
+        .unwrap());
+        let after_reg =
+            parse_jsonc_value(&std::fs::read_to_string(&vscode_cfg).unwrap()).unwrap();
+        assert_eq!(
+            after_reg["servers"]["custom"]["url"],
+            "https://example.com/mcp//v1"
+        );
+        assert!(after_reg["servers"]["gortex"].is_object());
+
+        assert!(update_project_json_mcp_config_owned(
+            "vscode",
+            &proj_str,
+            exe_str,
+            &install_root,
+            true
+        )
+        .unwrap());
+        let after_rm =
+            parse_jsonc_value(&std::fs::read_to_string(&vscode_cfg).unwrap()).unwrap();
+        assert!(after_rm["servers"].get("gortex").is_none());
+        assert!(after_rm["servers"]["custom"].is_object());
+
+        // 3. Corrupted `opencode.json` MUST return Err instead of wiping file
+        let oc_cfg = project_dir.join("opencode.json");
+        let broken = "{ \"mcp\": { \"user-server\": { broken json";
+        std::fs::write(&oc_cfg, broken).unwrap();
+        let err = update_project_opencode_mcp_config_owned(&proj_str, exe_str, &install_root, false)
+            .unwrap_err();
+        assert!(err.contains("解析 OpenCode 项目配置失败"));
+        assert_eq!(std::fs::read_to_string(&oc_cfg).unwrap(), broken);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_codex_project_toml_ownership_guard_and_runtime_check() {
+        use crate::tools::gortex::project_mcp::{
+            inspect_project_gortex_status_for_root, update_project_codex_mcp_config_owned,
+        };
+
+        let base = std::env::temp_dir().join(format!("gortex_codex_guard_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let project_dir = base.join("proj");
+        let install_root = base.join("Gortex");
+        let other_root = base.join("OtherGortex");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::create_dir_all(&install_root).unwrap();
+        std::fs::create_dir_all(&other_root).unwrap();
+
+        let proj_str = project_dir.to_string_lossy().to_string();
+        let exe_str = r"C:\Gortex\bin\gortex.exe";
+
+        assert!(update_project_codex_mcp_config_owned(&proj_str, exe_str, &install_root, false).unwrap());
+        let cfg_path = project_dir.join(".codex").join("config.toml");
+        let content = std::fs::read_to_string(&cfg_path).unwrap();
+        assert!(content.starts_with("[mcp_servers.gortex]"));
+        let parsed: toml::Value = toml::from_str(&content).expect("valid codex project toml");
+        assert_eq!(
+            parsed["mcp_servers"]["gortex"]["cwd"].as_str(),
+            Some(proj_str.as_str())
+        );
+
+        let st_match = inspect_project_gortex_status_for_root(&proj_str, Some(&install_root), Some(exe_str));
+        assert!(st_match.project_mcp_configured);
+        // Other install root detects stale GORTEX_DAEMON_SOCKET
+        let st_stale = inspect_project_gortex_status_for_root(&proj_str, Some(&other_root), Some(exe_str));
+        assert!(st_stale.project_mcp_configured);
+        assert!(!st_stale.project_mcp_complete);
+
+        // User replaces [mcp_servers.gortex] with a custom server -> ownership guard blocks overwrite & remove
+        std::fs::write(
+            &cfg_path,
+            "[mcp_servers.gortex]\r\ncommand = \"npx\"\r\nargs = [\"-y\", \"custom-server\"]\r\n",
+        )
+        .unwrap();
+        assert!(update_project_codex_mcp_config_owned(&proj_str, exe_str, &install_root, false).is_err());
+        assert!(update_project_codex_mcp_config_owned(&proj_str, exe_str, &install_root, true).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_bridge_load_tracked_inventory_merges_projects_json() {
+        use crate::tools::gortex::bridge::load_tracked_inventory;
+
+        let base = std::env::temp_dir().join(format!("gortex_inv_merge_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let cfg_root = base.join("config");
+        std::fs::create_dir_all(cfg_root.join("gortex")).unwrap();
+
+        let cfg_yaml = cfg_root.join("gortex").join("config.yaml");
+        std::fs::write(
+            &cfg_yaml,
+            "repos:\n  - path: D:\\repo\\alpha\n    name: alpha\n    workspace: default\n",
+        )
+        .unwrap();
+        std::fs::write(
+            cfg_root.join("projects.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "projects": [r"D:\repo\alpha", r"D:\repo\beta"]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let inv = load_tracked_inventory(None, &cfg_yaml, true);
+        let paths: Vec<String> = inv.repos.into_iter().map(|r| r.path).collect();
+        assert!(paths.iter().any(|p| p.eq_ignore_ascii_case(r"D:\repo\alpha")));
+        assert!(paths.iter().any(|p| p.eq_ignore_ascii_case(r"D:\repo\beta")));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_codex_global_limits_skips_when_config_missing() {
+        use crate::tools::gortex::integrations::ensure_codex_global_limits_at_path;
+
+        let base = std::env::temp_dir().join(format!(
+            "gortex_codex_missing_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let missing_cfg = base.join(".codex").join("config.toml");
+
+        let changed = ensure_codex_global_limits_at_path(&missing_cfg).expect("missing skips cleanly");
+        assert!(!changed);
+        assert!(!missing_cfg.exists());
+        assert!(!base.join(".codex").exists());
+    }
+
+    #[test]
+    fn test_codex_global_limits_inserts_before_first_table_and_is_idempotent() {
+        use crate::tools::gortex::integrations::{
+            CODEX_GLOBAL_PROJECT_DOC_MAX_BYTES, CODEX_GLOBAL_TOOL_OUTPUT_TOKEN_LIMIT,
+            ensure_codex_global_limits_at_path,
+        };
+
+        let base = std::env::temp_dir().join(format!(
+            "gortex_codex_insert_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let cfg = base.join("config.toml");
+
+        let initial = concat!(
+            "# Existing comment\n",
+            "[mcp_servers.gortex]\n",
+            "command = \"gortex.exe\"\n",
+            "\n",
+            "[projects.'C:\\repo']\n",
+            "trust_level = \"trusted\"\n"
+        );
+        std::fs::write(&cfg, initial).unwrap();
+
+        let changed = ensure_codex_global_limits_at_path(&cfg).expect("insert limits");
+        assert!(changed);
+
+        let updated = std::fs::read_to_string(&cfg).unwrap();
+        let parsed: toml::Value = toml::from_str(&updated).expect("valid TOML after insert");
+        assert_eq!(
+            parsed
+                .get("tool_output_token_limit")
+                .and_then(|v| v.as_integer()),
+            Some(CODEX_GLOBAL_TOOL_OUTPUT_TOKEN_LIMIT as i64)
+        );
+        assert_eq!(
+            parsed
+                .get("project_doc_max_bytes")
+                .and_then(|v| v.as_integer()),
+            Some(CODEX_GLOBAL_PROJECT_DOC_MAX_BYTES as i64)
+        );
+        assert_eq!(
+            parsed
+                .get("mcp_servers")
+                .and_then(|m| m.get("gortex"))
+                .and_then(|g| g.get("command"))
+                .and_then(|c| c.as_str()),
+            Some("gortex.exe")
+        );
+        assert!(updated.contains("# Existing comment"));
+
+        // Second run must be a no-op
+        let changed_again = ensure_codex_global_limits_at_path(&cfg).expect("idempotent");
+        assert!(!changed_again);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_codex_global_limits_updates_mismatched_values_preserves_bom_crlf_and_comments() {
+        use crate::tools::gortex::integrations::{
+            CODEX_GLOBAL_PROJECT_DOC_MAX_BYTES, CODEX_GLOBAL_TOOL_OUTPUT_TOKEN_LIMIT,
+            ensure_codex_global_limits_at_path,
+        };
+
+        let base = std::env::temp_dir().join(format!(
+            "gortex_codex_update_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let cfg = base.join("config.toml");
+
+        let initial = concat!(
+            "\u{feff}# User header comment\r\n",
+            "# tool_output_token_limit = 1\r\n",
+            "model = \"gpt-5-codex\"\r\n",
+            "tool_output_token_limit = 50000 # inline comment\r\n",
+            "tool_output_token_limit = 12345\r\n",
+            "project_doc_max_bytes = 32768\r\n",
+            "approval_policies = [\r\n",
+            "  \"on-request\",\r\n",
+            "]\r\n",
+            "\r\n",
+            "[mcp_servers.other]\r\n",
+            "tool_output_token_limit = 999\r\n"
+        );
+        std::fs::write(&cfg, initial).unwrap();
+
+        let changed = ensure_codex_global_limits_at_path(&cfg).expect("update mismatched");
+        assert!(changed);
+
+        let updated = std::fs::read_to_string(&cfg).unwrap();
+        assert!(updated.starts_with('\u{feff}'), "BOM should be preserved");
+        assert!(
+            updated.contains("\r\n") && !updated.replace("\r\n", "").contains('\n'),
+            "CRLF line endings should be preserved"
+        );
+        assert!(updated.contains("# User header comment"));
+        assert!(updated.contains("# tool_output_token_limit = 1"));
+        assert!(updated.contains("# inline comment"));
+
+        let parsed: toml::Value =
+            toml::from_str(updated.trim_start_matches('\u{feff}')).expect("valid TOML after update");
+        assert_eq!(
+            parsed
+                .get("tool_output_token_limit")
+                .and_then(|v| v.as_integer()),
+            Some(CODEX_GLOBAL_TOOL_OUTPUT_TOKEN_LIMIT as i64)
+        );
+        assert_eq!(
+            parsed
+                .get("project_doc_max_bytes")
+                .and_then(|v| v.as_integer()),
+            Some(CODEX_GLOBAL_PROJECT_DOC_MAX_BYTES as i64)
+        );
+        assert_eq!(
+            parsed
+                .get("mcp_servers")
+                .and_then(|m| m.get("other"))
+                .and_then(|o| o.get("tool_output_token_limit"))
+                .and_then(|v| v.as_integer()),
+            Some(999),
+            "Scoped section keys must not be touched"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_reconcile_codex_global_limits_monitors_and_restores_with_snapshot() {
+        use crate::tools::gortex::integrations::{
+            CODEX_GLOBAL_PROJECT_DOC_MAX_BYTES, CODEX_GLOBAL_TOOL_OUTPUT_TOKEN_LIMIT,
+        };
+        use std::sync::Mutex;
+        use std::time::SystemTime;
+
+        let base = std::env::temp_dir().join(format!(
+            "gortex_codex_reconcile_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let cfg = base.join("config.toml");
+        let snapshot: Mutex<Option<(SystemTime, u64)>> = Mutex::new(None);
+
+        // 1. Missing file -> skips cleanly, snapshot stays None
+        assert!(!reconcile_codex_global_limits_at_path(&cfg, &snapshot).unwrap());
+        assert!(snapshot.lock().unwrap().is_none());
+        assert!(!cfg.exists());
+
+        // 2. File appears without limits -> populated and snapshot cached
+        std::fs::write(&cfg, "model = \"gpt-5-codex\"\n").unwrap();
+        assert!(reconcile_codex_global_limits_at_path(&cfg, &snapshot).unwrap());
+        assert!(snapshot.lock().unwrap().is_some());
+
+        // 3. Unchanged -> short-circuits cleanly
+        assert!(!reconcile_codex_global_limits_at_path(&cfg, &snapshot).unwrap());
+
+        // 4. External modification changes value & size -> restored automatically
+        std::fs::write(&cfg, "model = \"gpt-5-codex\"\ntool_output_token_limit = 999\n").unwrap();
+        assert!(reconcile_codex_global_limits_at_path(&cfg, &snapshot).unwrap());
+        let restored: toml::Value =
+            toml::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(
+            restored
+                .get("tool_output_token_limit")
+                .and_then(|v| v.as_integer()),
+            Some(CODEX_GLOBAL_TOOL_OUTPUT_TOKEN_LIMIT as i64)
+        );
+        assert_eq!(
+            restored
+                .get("project_doc_max_bytes")
+                .and_then(|v| v.as_integer()),
+            Some(CODEX_GLOBAL_PROJECT_DOC_MAX_BYTES as i64)
+        );
+
+        // 5. External deletion -> does not recreate, clears snapshot
+        std::fs::remove_file(&cfg).unwrap();
+        assert!(!reconcile_codex_global_limits_at_path(&cfg, &snapshot).unwrap());
+        assert!(!cfg.exists());
+        assert!(snapshot.lock().unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
 

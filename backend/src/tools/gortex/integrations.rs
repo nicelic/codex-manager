@@ -2,6 +2,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use super::ownership::{
     gortex_artifact_fingerprint, gortex_json_artifact_fingerprint, gortex_mcp_entry_looks_managed,
@@ -23,11 +24,42 @@ pub const GORTEX_OPENCODE_PLUGIN_BIN_KEY: &str = "{{GORTEX_BIN}}";
 pub const GORTEX_OPENCODE_PLUGIN_ARGV_KEY: &str = "{{GORTEX_HOOK_ARGV}}";
 pub const GORTEX_OPENCODE_PLUGIN_ENFORCE_KEY: &str = "{{GORTEX_ENFORCE}}";
 pub const GORTEX_CURSOR_FRONTMATTER: &str = "---\ndescription: Gortex code intelligence - prefer graph tools over file reads\nalwaysApply: true\n---\n\n";
-/// 默认提示词外挂文档顺序分片行数（确保单片体积远低于宿主单次读取字节上限，并贴合文档自然分段）
-pub const DEFAULT_PROMPT_CHUNK_LINES: usize = 200;
+pub const GORTEX_REQUIRED_PROMPT_FILE: &str = "使用gortex-mcp前必读内容.md";
+pub const GORTEX_DEFAULT_PROMPT_FILES: &[&str] = &[
+    "使用gortex-mcp前必读内容.md",
+    "search.md",
+    "read.md",
+    "edit.md",
+    "refactor.md",
+    "change.md",
+    "analyze.md",
+    "relations.md",
+    "trace.md",
+    "其他.md",
+];
 
-pub const GORTEX_PROMPT_DOC: &str = include_str!("../../../assets/gortex提示词.md");
+#[derive(rust_embed::RustEmbed)]
+#[folder = "../gortex"]
+pub struct GortexPromptAssets;
+
 pub const GORTEX_OPENCODE_PLUGIN_DOC: &str = include_str!("../../../assets/gortex-opencode-plugin.js");
+
+pub fn gortex_embedded_prompt_docs() -> Vec<(String, Vec<u8>)> {
+    let mut map: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    for file in GortexPromptAssets::iter() {
+        let name = file.as_ref().trim().to_string();
+        if name.is_empty() {
+            continue;
+        }
+        if let Some(asset) = GortexPromptAssets::get(&name) {
+            map.insert(name, asset.data.into_owned());
+        }
+    }
+    for &required in GORTEX_DEFAULT_PROMPT_FILES {
+        map.entry(required.to_string()).or_insert_with(Vec::new);
+    }
+    map.into_iter().collect()
+}
 
 pub const GORTEX_AGENTS: &[&str] = &[
     "codex",
@@ -115,6 +147,31 @@ pub fn gortex_prompt_paths(agent: &str) -> Vec<PathBuf> {
     }
 }
 
+pub fn gortex_project_rule_paths(agent: &str, project: &str) -> Vec<PathBuf> {
+    let clean = clean_path_str(project);
+    let p = Path::new(&clean);
+    match agent {
+        "codex" | "opencode" => vec![p.join("AGENTS.md")],
+        "claude" => vec![p.join("CLAUDE.md")],
+        "cursor" => vec![gortex_cursor_rule_path(&clean)],
+        "copilot" | "vscode" => vec![p.join(".github").join("copilot-instructions.md")],
+        "antigravity" | "gemini" => vec![p.join("GEMINI.md")],
+        _ => Vec::new(),
+    }
+}
+
+pub fn gortex_all_project_rule_files(project: &str) -> Vec<(&'static str, PathBuf)> {
+    let clean = clean_path_str(project);
+    let p = Path::new(&clean);
+    vec![
+        ("codex", p.join("AGENTS.md")),
+        ("claude", p.join("CLAUDE.md")),
+        ("cursor", gortex_cursor_rule_path(&clean)),
+        ("copilot", p.join(".github").join("copilot-instructions.md")),
+        ("gemini", p.join("GEMINI.md")),
+    ]
+}
+
 pub fn gortex_cursor_rule_path(project: &str) -> PathBuf {
     Path::new(project).join(".cursor").join("rules").join("gortex-workflow.mdc")
 }
@@ -180,6 +237,120 @@ pub fn gortex_antigravity_installed() -> bool {
     false
 }
 
+fn strip_jsonc_comments_and_trailing_commas(input: &str) -> String {
+    let trimmed = input.strip_prefix('\u{feff}').unwrap_or(input);
+    let chars: Vec<char> = trimmed.chars().collect();
+    let len = chars.len();
+    let mut no_comments = String::with_capacity(trimmed.len());
+    let mut i = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+
+    while i < len {
+        let c = chars[i];
+        if in_string {
+            no_comments.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        if c == '"' {
+            in_string = true;
+            no_comments.push(c);
+            i += 1;
+            continue;
+        }
+
+        if c == '/' && i + 1 < len && chars[i + 1] == '/' {
+            i += 2;
+            while i < len && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+
+        if c == '/' && i + 1 < len && chars[i + 1] == '*' {
+            i += 2;
+            while i + 1 < len && !(chars[i] == '*' && chars[i + 1] == '/') {
+                if chars[i] == '\n' {
+                    no_comments.push('\n');
+                }
+                i += 1;
+            }
+            if i + 1 < len {
+                i += 2;
+            } else {
+                i = len;
+            }
+            continue;
+        }
+
+        no_comments.push(c);
+        i += 1;
+    }
+
+    let c2: Vec<char> = no_comments.chars().collect();
+    let len2 = c2.len();
+    let mut out = String::with_capacity(no_comments.len());
+    let mut j = 0;
+    in_string = false;
+    escaped = false;
+
+    while j < len2 {
+        let c = c2[j];
+        if in_string {
+            out.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+            j += 1;
+            continue;
+        }
+
+        if c == '"' {
+            in_string = true;
+            out.push(c);
+            j += 1;
+            continue;
+        }
+
+        if c == ',' {
+            let mut k = j + 1;
+            while k < len2 && c2[k].is_whitespace() {
+                k += 1;
+            }
+            if k < len2 && (c2[k] == '}' || c2[k] == ']') {
+                j += 1;
+                continue;
+            }
+        }
+
+        out.push(c);
+        j += 1;
+    }
+
+    out
+}
+
+pub fn parse_jsonc_value(content: &str) -> Result<Value, String> {
+    let cleaned = strip_jsonc_comments_and_trailing_commas(content);
+    if cleaned.trim().is_empty() {
+        return Ok(json!({}));
+    }
+    serde_json::from_str::<Value>(&cleaned).map_err(|e| format!("JSON/JSONC 解析失败: {}", e))
+}
+
 fn json_config_has_platform_evidence(path: &Path, server_key: &str) -> bool {
     if !path.is_file() {
         return false;
@@ -188,7 +359,7 @@ fn json_config_has_platform_evidence(path: &Path, server_key: &str) -> bool {
         Ok(d) => d,
         Err(_) => return false,
     };
-    let root: Value = match serde_json::from_str(&data) {
+    let root = match parse_jsonc_value(&data) {
         Ok(v) => v,
         Err(_) => return false,
     };
@@ -222,7 +393,7 @@ fn gemini_config_has_platform_evidence(path: &Path) -> bool {
         Ok(d) => d,
         Err(_) => return false,
     };
-    let root: Value = match serde_json::from_str(&data) {
+    let root = match parse_jsonc_value(&data) {
         Ok(v) => v,
         Err(_) => return false,
     };
@@ -489,109 +660,69 @@ pub fn upsert_gortex_prompt(path: &Path, body: &str) -> Result<(bool, String), S
     Ok((true, fp))
 }
 
-/// 计算文件分片区间（以 chunk_size 行为单位，首尾闭合）
-pub fn calculate_prompt_slices(total_lines: usize, chunk_size: usize) -> Vec<String> {
-    if total_lines == 0 {
-        return vec!["L1-1".to_string()];
-    }
-    let chunk = if chunk_size == 0 { DEFAULT_PROMPT_CHUNK_LINES } else { chunk_size };
-    let mut slices = Vec::new();
-    let mut start = 1;
-    while start <= total_lines {
-        let end = (start + chunk - 1).min(total_lines);
-        slices.push(format!("L{}-{}", start, end));
-        start = end + 1;
-    }
-    slices
+/// 生成注入各平台项目级规则入口的精简内置引导提示词（指向项目内 `.gortex/` 分层文档）
+pub fn gortex_builtin_prompt_body() -> &'static str {
+    r#"## Gortex MCP 协作与分层按需规范
+
+在当前项目中进行代码探测、检索、阅读、分析与编辑时，**全程优先使用 Gortex MCP** 完成；不禁用宿主原生工具（如读取规范文档、处理超长落盘结果、Git 操作及运行测试/调试均可按需使用原生工具）。
+
+### 1. 前置必读与免重复读取规则
+- **首次必读**：调用 Gortex MCP 前，请先使用宿主原生只读工具完整读取当前项目下的 `.gortex/使用gortex-mcp前必读内容.md`。
+- **同会话免重复读取**：所有已 `track` 的项目均包含同源的项目级 `.gortex/` 提示词规范。**同一会话中只要已在上下文中完整载入过必读文档或对应模块文档，后续切换至其他已 `track` 项目分析时无需逐项目重复读取**，直接复用已掌握的规范即可。
+
+### 2. 分层按需读取索引（日常仅需高频文档）
+完成必读文档后，**不要一次性全量加载所有模块文档**，按当前任务阶段按需读取 `.gortex/` 下的对应文档即可（日常一般只需 `search.md`、`read.md`、`edit.md`）：
+- **日常核心（高频必看）**：
+  - `.gortex/search.md`、`.gortex/read.md`：代码检索、文件与符号读取（分析/阅读阶段优先读取）
+  - `.gortex/edit.md`：代码编辑与文件修改（准备改码时再读取）
+- **专项进阶（按需读取）**：
+  - `.gortex/refactor.md`：语义级重构与 LSP 自动修复
+  - `.gortex/change.md`：改前影响预判与写回执辅助（`change`）
+  - `.gortex/analyze.md`：静态图谱分析、安全审计与架构度量
+  - `.gortex/relations.md`：关系网络中枢（`relations`）
+  - `.gortex/trace.md`：链路追踪中枢（`trace`）
+  - `.gortex/其他.md`：会话解锁（`session`）与门面自省（`capabilities`）
+
+### 3. 截断落盘与原生工具协同
+- 读取 `.gortex/` 下的规范文档本身，直接使用宿主原生只读工具。
+- 若调用 Gortex MCP 触发结果截断或超长输出落盘（生成临时输出文件），**直接使用宿主原生工具读取落盘文件**。
+- 日常工程代码优先保持在 Gortex MCP 闭环内完成；如使用原生工具完成了辅助排查、落盘读取或测试运行，后续代码修改与分析优先回到 Gortex MCP。
+
+### 4. 全程强制 UTF-8 编码规范
+- **从第一次调用工具开始全程使用 UTF-8**：自本会话**第一次调用任何工具**（含读取 `.gortex/` 规范文档、执行终端/脚本命令、读写文件及工具输入输出）起，必须**全程使用 UTF-8 编码**。
+- **其他操作或编码须获明确准许**：除上述规范外，任何使用非 UTF-8 编码或其他例外处理，**必须事先得到用户的明确准许**，严禁擅自更改或回退为其他编码。"#
 }
 
-/// 获取提示词文件的行数与字节体积（优先从物理文件读取，若物理文件未就绪则回退至编译期内置文本）
-pub fn gortex_prompt_file_stats(prompt_file: &Path) -> (usize, u64) {
-    if prompt_file.is_file() {
-        if let Ok(content) = fs::read_to_string(prompt_file) {
-            let lines = content.lines().count();
-            let bytes = content.len() as u64;
-            return (lines, bytes);
+pub fn cleanup_legacy_global_prompts(install_root: &Path) {
+    for agent in GORTEX_AGENTS {
+        for p in gortex_prompt_paths(agent) {
+            let _ = remove_gortex_prompt(&p, "");
         }
     }
-    let lines = GORTEX_PROMPT_DOC.lines().count();
-    let bytes = GORTEX_PROMPT_DOC.len() as u64;
-    (lines, bytes)
+    let legacy_doc = install_root.join("gortex提示词.md");
+    if legacy_doc.is_file() {
+        let _ = fs::remove_file(&legacy_doc);
+    }
 }
 
-/// 生成指向实际物理文件的外挂引导提示词（包含动态统计的行数、体积及顺序分片指引）
-pub fn gortex_delegated_prompt_body(prompt_file: &Path) -> String {
-    // 统一输出正斜杠路径，避免大模型在 JS / Shell / JSON 嵌套调用时丢失反斜杠或触发转义错误
-    let clean_path = strip_windows_verbatim_prefix(prompt_file)
-        .to_string_lossy()
-        .replace('\\', "/");
-    let (total_lines, total_bytes) = gortex_prompt_file_stats(prompt_file);
-    let size_kb = (total_bytes as f64 / 1024.0).ceil() as u64;
-    let default_chunk_lines = DEFAULT_PROMPT_CHUNK_LINES;
-    let slices = calculate_prompt_slices(total_lines, default_chunk_lines);
-    let slices_str = slices.join("、");
-    let (line_summary, single_slice_guidance) = if slices.len() <= 1 {
-        (
-            format!("共 {} 行", total_lines),
-            format!(
-                " 文档体积适中，请在第 1 轮单次读取（L1-{}）；返回后须核对实际首末行号是否完整覆盖 1-{}。若报错、偏移错误或被宿主截断未达第 {} 行，严禁跳过，必须立即补齐缺失区间。若确认已完整覆盖全文件，不得重复重读。",
-                total_lines, total_lines, total_lines
-            ),
-        )
-    } else {
-        (format!("共计 {} 行", total_lines), String::new())
-    };
-
-    format!(r#"为方便接下来工作的展开，你必须先全量读取以下外部规范文档，并首先严格遵循文档的规范：
-
-- 文档路径：`{clean_path}`
-- 文档规模：{line_summary}，约 {size_kb} KB
-
-【前置预读与工具权责铁律】：
-
-1. 外部文档只读豁免：“gortex提示词.md”位于代码仓库外部系统目录，属于初始环境法定豁免文件。必须且仅能使用当前平台的【宿主原生只读工具】（如 read_file、view_file、cat 或终端只读命令）读取；严禁调用 Gortex MCP 读取该文件。Gortex MCP 仅索引仓库内文件，访问外部绝对路径会触发安全沙箱拦截。
-
-2. 顺序分片读取与完整性验收：默认按 {default_chunk_lines} 行分片，初始计划为 {slices_str}。{single_slice_guidance}
-
-① 严格串行：每个切片单独发起一次工具调用，必须等待当前调用返回、验收并补全后，才按顺序读取下一片。禁止并发、批量下发，禁止在同一命令、脚本或管道中拼接多个切片；注意区分起止闭区间与起始行加行数，避免偏移。
-
-② 覆盖登记：根据实际返回的连续行号记录已验收范围。调用尚未返回时必须等待，不得重发；不得因显示顺序、界面折叠、Warning、开始分析或调用其他工具而重读已验收范围。同一任务内，文档未变化且内容仍在上下文中时，不得重新全量预读。
-
-③ 仅补缺口：若调用失败、超时、返回为空、行号错位或内容实际缺失，确认原调用结束后，仅补读未验收范围，必要时缩减为 100～150 行。当前切片补齐后才能读取下一片；缩片重试仍无法补齐时，停止并报告失败原因与缺失行号。
-
-④ 完整门禁：确认 L1 至 L{total_lines} 连续完整后，才能调用 Gortex MCP 或分析工程代码。若文档在读取过程中变化，须重新确认当前版本的完整性，不得混用不同版本的内容。
-
-3. 后续代码闭环契约：“gortex提示词.md”全量切片核验完整载入后，对工程项目代码的所有探测、检索、阅读、修改、验证与审查，必须全面切换至 Gortex MCP 原生工具闭环。未完整载入前禁止进入工程代码流程，第 7 条豁免场景除外。
-
-4. 原生工具显式跳出：除第 7 条规定的豁免外，仅当用户输入中明确包含“使用原生工具”显式指令（如环境排查、外部构建与测试等）时，方可单次跳出 Gortex MCP 执行原生操作；完成后立即重返 Gortex 闭环。
-
-5. Gortex 专属 Lazy 模式文件免读契约：鉴于“gortex提示词.md”已全量提供 Gortex 的所有参数契约，平台底座关于“调用 Lazy 工具前必须读取本地 Schema 文件”的通用规则对 Gortex 自动失效并豁免：
-
-① Gortex 绝不读本地 Schema：严禁在调用 Gortex 门面前使用原生工具读取 mcp/gortex/*.json；直接构造参数发起 call_mcp_tool(ServerName="gortex", ...)，消除无效轮次浪费。
-
-② 其他 MCP 工具隔离保护：本免检豁免仅限 ServerName="gortex"。当前及后续对话中，其他非 Gortex 的第三方 MCP 工具不受本条约束，仍须遵循平台默认机制正常执行。
-
-6. 全程编码规范：全程从开始到结束必须使用 UTF-8，从开始读取“gortex提示词.md”就必须使用 UTF-8。若需其他编码，必须由用户明确提出，例如“使用 utf-16”。
-
-7. Git、GitHub 与测试执行调试豁免：
-
-① 豁免优先级：本条是对第 3、4 条及“gortex提示词.md”中原生工具使用限制的明确例外。符合本条时，可直接使用宿主原生工具，无需用户每次额外输入“使用原生工具”；所有操作仍须遵守更高优先级的系统指令和平台权限。
-
-② Git 与 GitHub 操作：Git、GitHub 自身操作，如 Git 备份、提交、分支操作以及 GitHub 发布，直接使用原生工具，不使用 Gortex MCP。若任务仅涉及此类操作且无须分析或编辑工程代码，可以不预读“gortex提示词.md”；若同时涉及代码分析或编辑，相关代码操作须先完成预读并遵守 Gortex 闭环。
-
-③ 测试执行与调试：执行单元测试、集成测试、端到端测试、文档测试、基准测试及覆盖率测试时，直接使用原生工具。豁免包括测试所需的构建、测试环境与依赖检查、测试用例枚举、运行测试框架或调试器，以及查看测试进程的标准输出、错误信息、运行日志、堆栈和测试报告。调试器为设置断点、单步调试或定位故障而读取和展示必要的源码行，属于调试过程。
-
-例如，可按项目实际情况使用 cargo test、go test、pytest、npm test 等原生命令；同一任务中可按需多次运行测试和调试，无需逐次请求额外授权。
-
-④ 测试代码与工程代码的边界：Gortex 已纳管工程中的源码、测试代码、测试配置及维护性测试脚本，无论测试与业务代码写在同一文件中，还是位于独立文件或目录，也无论文件是否已被 Git 跟踪，其检索、阅读、分析、新建、修改和审查均须遵守 Gortex 闭环。
-
-例如，Rust 源文件内的 #[cfg(test)] 模块、独立测试文件及其他语言的测试代码，均按此规则处理。不得借运行测试或调试之名，使用原生工具直接检索、阅读或编辑工程文件；第 ③ 项所述调试器展示必要源码的情况除外。
-
-⑤ 测试产物与代码修改：测试自然生成的构建产物、缓存、临时文件、日志和报告，可由原生测试工具生成和读取。若测试过程改动了项目中受维护的源码、测试代码或配置，应检查这些改动；需要进一步修改时，通过 Gortex 处理，不得借测试命令或脚本变相修改工程代码。
-
-⑥ Gortex 测试分析：Gortex 的 change.tests 等功能用于定位或分析受影响的测试，仍按既有 Gortex 闭环要求使用；静态分析结果不能代替实际执行测试。若某语言、文件或测试符号未被识别，应按 Gortex 实际能力尝试文件级操作并如实报告限制，不得仅因识别不完整而自动改用原生工具读写工程代码；测试运行和调试仍可按第 ③ 项使用原生工具。
-
-⑦ 预读与切换：若任务仅运行或调试已知测试，且无须检索、阅读或修改工程文件，可以不预读“gortex提示词.md”，也不调用 Gortex MCP。若需通过工程文件确定测试对象、测试命令或故障原因，或者需要修改代码、测试及配置，应先完成文档预读，再通过 Gortex 处理相应工程文件。每次完成原生测试或调试操作后，涉及代码的后续工作立即返回 Gortex 闭环。"#)
+pub fn has_legacy_global_prompt_artifacts(install_root: &Path) -> bool {
+    if install_root.join("gortex提示词.md").is_file() {
+        return true;
+    }
+    for agent in GORTEX_AGENTS {
+        for p in gortex_prompt_paths(agent) {
+            if p.is_file() {
+                if let Ok(data) = fs::read(&p) {
+                    if gortex_marked_block(&data).is_some()
+                        || legacy_prompt_compat::is_legacy_prompt_content(&String::from_utf8_lossy(&data))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 // =========================================================================
@@ -698,12 +829,13 @@ pub fn remove_gortex_prompt(path: &Path, _fingerprint: &str) -> Result<bool, Str
                 next.push('\n');
             }
 
-            if path.extension().map(|e| e.eq_ignore_ascii_case("mdc")).unwrap_or(false)
-                && (next.trim().is_empty()
-                    || normalize_gortex_line_endings(&next).trim()
+            if next.trim().is_empty()
+                || (path.extension().map(|e| e.eq_ignore_ascii_case("mdc")).unwrap_or(false)
+                    && normalize_gortex_line_endings(&next).trim()
                         == normalize_gortex_line_endings(GORTEX_CURSOR_FRONTMATTER).trim())
             {
                 let _ = fs::remove_file(path);
+                cleanup_empty_prompt_parent_dirs(path);
                 return Ok(true);
             }
 
@@ -713,7 +845,26 @@ pub fn remove_gortex_prompt(path: &Path, _fingerprint: &str) -> Result<bool, Str
     }
 
     // [LEGACY-COMPAT] 若未能按标准双标记块剥离，调用旧版兼容清理模块进行破损标记与孤立旧文兜底
-    legacy_prompt_compat::cleanup_legacy_prompt_fallback(path, &text)
+    let cleaned = legacy_prompt_compat::cleanup_legacy_prompt_fallback(path, &text)?;
+    if cleaned && !path.exists() {
+        cleanup_empty_prompt_parent_dirs(path);
+    }
+    Ok(cleaned)
+}
+
+fn cleanup_empty_prompt_parent_dirs(path: &Path) {
+    if let Some(parent) = path.parent() {
+        let name = parent.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if matches!(name, "rules" | ".cursor" | ".github") {
+            if fs::remove_dir(parent).is_ok() && name == "rules" {
+                if let Some(grand) = parent.parent() {
+                    if grand.file_name().and_then(|s| s.to_str()) == Some(".cursor") {
+                        let _ = fs::remove_dir(grand);
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub fn gortex_cursor_frontmatter_info(value: &str) -> (usize, bool, bool) {
@@ -851,7 +1002,7 @@ pub fn update_json_mcp_config_owned(
 
     let mut root: Value = if path.is_file() {
         let content = fs::read_to_string(&path).map_err(|e| format!("读取 {} 配置失败: {}", agent, e))?;
-        serde_json::from_str(&content).unwrap_or_else(|_| json!({}))
+        parse_jsonc_value(&content).map_err(|e| format!("解析 {} 配置失败（已中止写入以保护原有配置）: {}", agent, e))?
     } else {
         json!({})
     };
@@ -933,7 +1084,7 @@ pub fn update_opencode_mcp_config_owned(
 
     let mut root: Value = if path.is_file() {
         let content = fs::read_to_string(&path).map_err(|e| format!("读取 OpenCode 配置失败: {}", e))?;
-        serde_json::from_str(&content).unwrap_or_else(|_| json!({}))
+        parse_jsonc_value(&content).map_err(|e| format!("解析 OpenCode 配置失败（已中止写入以保护原有配置）: {}", e))?
     } else {
         json!({})
     };
@@ -1003,6 +1154,295 @@ pub fn update_opencode_mcp_config_owned(
     Ok(true)
 }
 
+fn toml_strip_comment_outside_strings(line: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_double = true,
+            '\'' => in_single = true,
+            '#' => return &line[..idx],
+            _ => {}
+        }
+    }
+    line
+}
+
+fn toml_header_name(trimmed_line: &str) -> Option<&str> {
+    let no_comment = toml_strip_comment_outside_strings(trimmed_line).trim();
+    if no_comment.starts_with('[') && no_comment.ends_with(']') {
+        Some(no_comment)
+    } else {
+        None
+    }
+}
+
+fn is_codex_gortex_section_header(trimmed_line: &str) -> bool {
+    let Some(hdr) = toml_header_name(trimmed_line) else {
+        return false;
+    };
+    let inner = hdr.trim_start_matches('[').trim_end_matches(']').trim();
+    inner == "mcp_servers.gortex" || inner.starts_with("mcp_servers.gortex.")
+}
+
+pub fn extract_codex_gortex_section(content: &str) -> (Option<String>, Vec<String>) {
+    let mut extracted = Vec::new();
+    let mut remaining = Vec::new();
+    let mut skipping = false;
+
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if is_codex_gortex_section_header(trimmed) {
+            skipping = true;
+            extracted.push(line.to_string());
+            continue;
+        }
+        if skipping && trimmed.starts_with('[') && toml_header_name(trimmed).is_some() {
+            skipping = false;
+        }
+        if skipping {
+            extracted.push(line.to_string());
+        } else {
+            remaining.push(line.to_string());
+        }
+    }
+
+    let block = if extracted.is_empty() {
+        None
+    } else {
+        Some(extracted.join("\n"))
+    };
+    (block, remaining)
+}
+
+fn toml_parse_basic_or_literal_str(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.starts_with('"') && s.ends_with('"') && s.len() >= 2 {
+        return serde_json::from_str::<String>(s).ok();
+    }
+    if s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2 {
+        return Some(s[1..s.len() - 1].to_string());
+    }
+    None
+}
+
+fn toml_parse_string_array(raw: &str) -> Option<Vec<Value>> {
+    let s = raw.trim();
+    if !(s.starts_with('[') && s.ends_with(']')) {
+        return None;
+    }
+    let cleaned = strip_jsonc_comments_and_trailing_commas(s);
+    if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&cleaned) {
+        return Some(arr);
+    }
+    None
+}
+
+pub fn parse_codex_gortex_section_to_json(block: &str) -> Option<Value> {
+    let mut root = serde_json::Map::new();
+    let mut env = serde_json::Map::new();
+    let mut current_subtable = "";
+    let mut in_array_key: Option<String> = None;
+    let mut array_acc = String::new();
+
+    for raw_line in block.lines() {
+        let no_comment = toml_strip_comment_outside_strings(raw_line).trim();
+        if no_comment.is_empty() {
+            continue;
+        }
+        if let Some(ref key_name) = in_array_key {
+            array_acc.push(' ');
+            array_acc.push_str(no_comment);
+            if no_comment.ends_with(']') {
+                if let Some(arr) = toml_parse_string_array(&array_acc) {
+                    root.insert(key_name.clone(), Value::Array(arr));
+                }
+                in_array_key = None;
+                array_acc.clear();
+            }
+            continue;
+        }
+        if let Some(hdr) = toml_header_name(no_comment) {
+            let inner = hdr.trim_start_matches('[').trim_end_matches(']').trim();
+            if inner == "mcp_servers.gortex" {
+                current_subtable = "";
+            } else if inner == "mcp_servers.gortex.env" {
+                current_subtable = "env";
+            } else {
+                current_subtable = "other";
+            }
+            continue;
+        }
+        let Some((k_raw, v_raw)) = no_comment.split_once('=') else {
+            continue;
+        };
+        let key = k_raw.trim().trim_matches(['"', '\'']).to_string();
+        let val_raw = v_raw.trim();
+
+        let val = if val_raw.starts_with('[') && !val_raw.ends_with(']') {
+            in_array_key = Some(key.clone());
+            array_acc = val_raw.to_string();
+            continue;
+        } else if let Some(arr) = toml_parse_string_array(val_raw) {
+            Value::Array(arr)
+        } else if let Some(s) = toml_parse_basic_or_literal_str(val_raw) {
+            Value::String(s)
+        } else if val_raw == "true" {
+            Value::Bool(true)
+        } else if val_raw == "false" {
+            Value::Bool(false)
+        } else if let Ok(num) = val_raw.parse::<i64>() {
+            Value::Number(num.into())
+        } else {
+            Value::String(val_raw.to_string())
+        };
+
+        match current_subtable {
+            "" => {
+                root.insert(key, val);
+            }
+            "env" => {
+                env.insert(key, val);
+            }
+            _ => {}
+        }
+    }
+
+    if !env.is_empty() {
+        root.insert("env".to_string(), Value::Object(env));
+    }
+    if root.is_empty() {
+        None
+    } else {
+        Some(Value::Object(root))
+    }
+}
+
+pub fn render_codex_toml_block(entry: &Value) -> Result<String, String> {
+    let obj = entry
+        .as_object()
+        .ok_or_else(|| "Codex MCP 配置项不是对象".to_string())?;
+    let mut lines = Vec::new();
+    lines.push("[mcp_servers.gortex]".to_string());
+
+    if let Some(cmd) = obj.get("command").and_then(|v| v.as_str()) {
+        lines.push(format!(
+            "command = \"{}\"",
+            cmd.replace('\\', "\\\\").replace('"', "\\\"")
+        ));
+    }
+    if let Some(args) = obj.get("args").and_then(|v| v.as_array()) {
+        let args_toml = args
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(|a| format!("\"{}\"", a.replace('\\', "\\\\").replace('"', "\\\"")))
+            .collect::<Vec<_>>()
+            .join(", ");
+        lines.push(format!("args = [{}]", args_toml));
+    }
+    if let Some(cwd) = obj.get("cwd").and_then(|v| v.as_str()) {
+        lines.push(format!(
+            "cwd = \"{}\"",
+            cwd.replace('\\', "\\\\").replace('"', "\\\"")
+        ));
+    }
+    if let Some(timeout) = obj.get("startup_timeout_sec").and_then(|v| v.as_i64()) {
+        lines.push(format!("startup_timeout_sec = {}", timeout));
+    }
+    if let Some(env_map) = obj.get("env").and_then(|v| v.as_object()) {
+        if !env_map.is_empty() {
+            lines.push("[mcp_servers.gortex.env]".to_string());
+            let mut env_keys: Vec<&String> = env_map.keys().collect();
+            env_keys.sort();
+            for k in env_keys {
+                if let Some(v) = env_map[k].as_str() {
+                    lines.push(format!(
+                        "{} = \"{}\"",
+                        k,
+                        v.replace('\\', "\\\\").replace('"', "\\\"")
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(format!("{}\r\n", lines.join("\r\n")))
+}
+
+pub fn join_codex_toml_with_block(remaining: &[String], toml_block: Option<&str>) -> String {
+    let mut end = remaining.len();
+    while end > 0 && remaining[end - 1].trim().is_empty() {
+        end -= 1;
+    }
+    let mut start = 0;
+    while start < end && remaining[start].trim().is_empty() {
+        start += 1;
+    }
+    let prefix = if start < end {
+        remaining[start..end].join("\r\n")
+    } else {
+        String::new()
+    };
+
+    match (prefix.is_empty(), toml_block) {
+        (true, None) => String::new(),
+        (false, None) => format!("{}\r\n", prefix),
+        (true, Some(block)) => block.to_string(),
+        (false, Some(block)) => format!("{}\r\n\r\n{}", prefix, block),
+    }
+}
+
+pub fn codex_toml_entry_matches_expected(
+    existing_block: Option<&str>,
+    owned_fp: &str,
+    remove: bool,
+    desired_entry: &Value,
+) -> Result<(), Option<Value>> {
+    let Some(block) = existing_block else {
+        return Ok(());
+    };
+    let parsed = parse_codex_gortex_section_to_json(block);
+    let parsed_fp = parsed
+        .as_ref()
+        .map(gortex_json_artifact_fingerprint)
+        .unwrap_or_default();
+    let looks_managed = parsed
+        .as_ref()
+        .map(gortex_mcp_entry_looks_managed)
+        .unwrap_or(false);
+
+    if remove {
+        let ownership_ok = !owned_fp.is_empty() && owned_fp == parsed_fp;
+        if !ownership_ok && !looks_managed {
+            return Err(parsed);
+        }
+    } else {
+        let desired_fp = gortex_json_artifact_fingerprint(desired_entry);
+        let ownership_ok = parsed_fp == desired_fp || (!owned_fp.is_empty() && owned_fp == parsed_fp);
+        if !ownership_ok && !looks_managed {
+            return Err(parsed);
+        }
+    }
+    Ok(())
+}
+
 pub fn update_codex_mcp_config_owned(
     executable: &str,
     install_root: &Path,
@@ -1013,6 +1453,10 @@ pub fn update_codex_mcp_config_owned(
         None => return Ok(false),
     };
 
+    let _codex_write_guard = CODEX_GLOBAL_CONFIG_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
     let content = if path.is_file() {
         fs::read_to_string(&path).map_err(|e| format!("读取 Codex config.toml 失败: {}", e))?
     } else {
@@ -1021,77 +1465,37 @@ pub fn update_codex_mcp_config_owned(
 
     let mut ownership = read_gortex_ownership(install_root)?;
     let key = gortex_ownership_key("codex", &path);
+    let owned_fp = ownership
+        .platforms
+        .get(&key)
+        .map(|o| o.fingerprint.clone())
+        .unwrap_or_default();
 
     let entry = gortex_codex_mcp_entry(executable, install_root);
     let entry_fp = gortex_json_artifact_fingerprint(&entry);
+    let (existing_block, remaining) = extract_codex_gortex_section(&content);
 
     if remove {
-        if !content.contains("[mcp_servers.gortex") {
+        if existing_block.is_none() {
             ownership.platforms.remove(&key);
             let _ = write_gortex_ownership(install_root, &ownership);
             return Ok(false);
         }
-
-        let mut lines = Vec::new();
-        let mut skipping = false;
-        for line in content.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with("[mcp_servers.gortex]") || trimmed.starts_with("[mcp_servers.gortex.") {
-                skipping = true;
-                continue;
-            }
-            if skipping && trimmed.starts_with('[') && !trimmed.starts_with("[mcp_servers.gortex") {
-                skipping = false;
-            }
-            if !skipping {
-                lines.push(line);
-            }
+        if codex_toml_entry_matches_expected(existing_block.as_deref(), &owned_fp, true, &entry).is_err() {
+            return Err("Codex 的 gortex MCP 已被用户修改，已保留".to_string());
         }
-        let new_content = lines.join("\r\n");
+        let new_content = join_codex_toml_with_block(&remaining, None);
         if let Some(p) = path.parent() {
             let _ = fs::create_dir_all(p);
         }
         fs::write(&path, new_content).map_err(|e| format!("写入 Codex config.toml 失败: {}", e))?;
         ownership.platforms.remove(&key);
     } else {
-        let (bridge_exe, bridge_args) = gortex_bridge_command_args("codex", executable);
-        let bridge_esc = bridge_exe.replace('\\', "\\\\");
-        let args_toml = bridge_args
-            .iter()
-            .map(|a| format!("\"{}\"", a.replace('\\', "\\\\").replace('"', "\\\"")))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let toml_block = format!(
-            "\r\n[mcp_servers.gortex]\r\ncommand = \"{}\"\r\nargs = [{}]\r\nstartup_timeout_sec = 90\r\n[mcp_servers.gortex.env]\r\nXDG_CONFIG_HOME = \"{}\"\r\nXDG_DATA_HOME = \"{}\"\r\nXDG_CACHE_HOME = \"{}\"\r\nGORTEX_DAEMON_SOCKET = \"{}\"\r\nGORTEX_DAEMON_PIDFILE = \"{}\"\r\nGORTEX_DAEMON_LOGFILE = \"{}\"\r\nGORTEX_DAEMON_STATEFILE = \"{}\"\r\nGORTEX_INDEX_WORKERS = \"8\"\r\nGORTEX_RECONCILE_INTERVAL = \"1h\"\r\nGORTEX_DAEMON_IDLE_TIMEOUT = \"0\"\r\n",
-            bridge_esc,
-            args_toml,
-            install_root.join("config").to_string_lossy().replace('\\', "\\\\"),
-            install_root.join("data").to_string_lossy().replace('\\', "\\\\"),
-            install_root.join("cache").to_string_lossy().replace('\\', "\\\\"),
-            install_root.join("run").join("daemon.sock").to_string_lossy().replace('\\', "\\\\"),
-            install_root.join("run").join("daemon.pid").to_string_lossy().replace('\\', "\\\\"),
-            install_root.join("run").join("daemon.log").to_string_lossy().replace('\\', "\\\\"),
-            install_root.join("run").join("daemon.state.json").to_string_lossy().replace('\\', "\\\\")
-        );
-
-        let mut lines = Vec::new();
-        let mut skipping = false;
-        for line in content.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with("[mcp_servers.gortex]") || trimmed.starts_with("[mcp_servers.gortex.") {
-                skipping = true;
-                continue;
-            }
-            if skipping && trimmed.starts_with('[') && !trimmed.starts_with("[mcp_servers.gortex") {
-                skipping = false;
-            }
-            if !skipping {
-                lines.push(line);
-            }
+        if codex_toml_entry_matches_expected(existing_block.as_deref(), &owned_fp, false, &entry).is_err() {
+            return Err("Codex 已存在用户配置的 gortex MCP，已保留".to_string());
         }
-        let mut res = lines.join("\r\n");
-        res.push_str(&toml_block);
-        let new_content = res;
+        let toml_block = render_codex_toml_block(&entry)?;
+        let new_content = join_codex_toml_with_block(&remaining, Some(&toml_block));
 
         if let Some(p) = path.parent() {
             let _ = fs::create_dir_all(p);
@@ -1115,11 +1519,13 @@ pub fn remove_legacy_antigravity_mcp(install_root: &Path) -> Result<bool, String
         return Ok(false);
     }
     let content = fs::read_to_string(&path).unwrap_or_default();
-    if let Ok(mut root) = serde_json::from_str::<Value>(&content) {
+    if let Ok(mut root) = parse_jsonc_value(&content) {
         if let Some(servers) = root.get_mut("mcpServers").and_then(|s| s.as_object_mut()) {
             servers.remove("gortex");
         }
-        let _ = fs::write(&path, serde_json::to_string_pretty(&root).unwrap_or_default());
+        if let Ok(out) = serde_json::to_string_pretty(&root) {
+            let _ = fs::write(&path, format!("{}\n", out));
+        }
     }
     ownership.platforms.remove(&key);
     let _ = write_gortex_ownership(install_root, &ownership);
@@ -1423,6 +1829,10 @@ pub fn upsert_codex_hooks(
     path: &Path,
     executable: &str,
 ) -> Result<(bool, Vec<GortexOwnedArtifact>), String> {
+    let _codex_write_guard = CODEX_GLOBAL_CONFIG_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
     let content = if path.is_file() {
         fs::read_to_string(path).map_err(|e| format!("读取 Codex config.toml 失败: {}", e))?
     } else {
@@ -1537,4 +1947,273 @@ pub fn open_gortex_codex_trust_shell() -> Result<(), String> {
     let cmd = "codex";
     let _ = launch_visible_powershell(cmd, None)?;
     Ok(())
+}
+
+pub const CODEX_GLOBAL_TOOL_OUTPUT_TOKEN_LIMIT: usize = 25_600;
+pub const CODEX_GLOBAL_PROJECT_DOC_MAX_BYTES: usize = 102_400;
+
+const CODEX_GLOBAL_LIMIT_ENTRIES: &[(&str, &str)] = &[
+    ("tool_output_token_limit", "25600"),
+    ("project_doc_max_bytes", "102400"),
+];
+
+static CODEX_GLOBAL_CONFIG_WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+#[derive(Default)]
+struct TomlTopScanState {
+    in_ml_double: bool,
+    in_ml_single: bool,
+    bracket_depth: usize,
+    brace_depth: usize,
+}
+
+impl TomlTopScanState {
+    fn is_neutral(&self) -> bool {
+        !self.in_ml_double
+            && !self.in_ml_single
+            && self.bracket_depth == 0
+            && self.brace_depth == 0
+    }
+
+    fn scan_line(&mut self, line: &str) {
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        let mut in_double = false;
+        let mut in_single = false;
+        let mut escaped = false;
+
+        while i < bytes.len() {
+            if self.in_ml_double {
+                if escaped {
+                    escaped = false;
+                    i += 1;
+                    continue;
+                }
+                if bytes[i] == b'\\' {
+                    escaped = true;
+                    i += 1;
+                    continue;
+                }
+                if bytes[i..].starts_with(b"\"\"\"") {
+                    self.in_ml_double = false;
+                    i += 3;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            if self.in_ml_single {
+                if bytes[i..].starts_with(b"'''") {
+                    self.in_ml_single = false;
+                    i += 3;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            if in_double {
+                if escaped {
+                    escaped = false;
+                } else if bytes[i] == b'\\' {
+                    escaped = true;
+                } else if bytes[i] == b'"' {
+                    in_double = false;
+                }
+                i += 1;
+                continue;
+            }
+            if in_single {
+                if bytes[i] == b'\'' {
+                    in_single = false;
+                }
+                i += 1;
+                continue;
+            }
+            if bytes[i] == b'#' {
+                break;
+            }
+            if bytes[i..].starts_with(b"\"\"\"") {
+                self.in_ml_double = true;
+                i += 3;
+                continue;
+            }
+            if bytes[i..].starts_with(b"'''") {
+                self.in_ml_single = true;
+                i += 3;
+                continue;
+            }
+            match bytes[i] {
+                b'"' => in_double = true,
+                b'\'' => in_single = true,
+                b'[' => self.bracket_depth += 1,
+                b']' => self.bracket_depth = self.bracket_depth.saturating_sub(1),
+                b'{' => self.brace_depth += 1,
+                b'}' => self.brace_depth = self.brace_depth.saturating_sub(1),
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+}
+
+fn unquote_toml_simple_key(raw: &str) -> &str {
+    let s = raw.trim();
+    if s.len() >= 2
+        && ((s.starts_with('"') && s.ends_with('"'))
+            || (s.starts_with('\'') && s.ends_with('\'')))
+    {
+        &s[1..s.len() - 1]
+    } else {
+        s
+    }
+}
+
+/// Ensures Codex top-level limits exist and match the configured values in `path`
+/// only when the file already exists; preserves comments and all other sections.
+pub fn ensure_codex_global_limits_at_path(path: &Path) -> Result<bool, String> {
+    let Ok(meta) = fs::metadata(path) else {
+        return Ok(false);
+    };
+    if !meta.is_file() {
+        return Ok(false);
+    }
+
+    let _codex_write_guard = CODEX_GLOBAL_CONFIG_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
+    // Re-check inside lock in case the file was deleted concurrently.
+    let Ok(locked_meta) = fs::metadata(path) else {
+        return Ok(false);
+    };
+    if !locked_meta.is_file() {
+        return Ok(false);
+    }
+
+    let raw_content =
+        fs::read_to_string(path).map_err(|e| format!("读取 Codex config.toml 失败: {}", e))?;
+    let has_bom = raw_content.starts_with('\u{feff}');
+    let body = if has_bom {
+        &raw_content['\u{feff}'.len_utf8()..]
+    } else {
+        raw_content.as_str()
+    };
+
+    let line_ending = if body.contains("\r\n") { "\r\n" } else { "\n" };
+    let had_trailing_newline = body.ends_with('\n');
+    let source_lines: Vec<String> = body.lines().map(|l| l.to_string()).collect();
+
+    let mut top_lines: Vec<String> = Vec::new();
+    let mut section_start_idx: Option<usize> = None;
+    let mut seen = [false; CODEX_GLOBAL_LIMIT_ENTRIES.len()];
+    let mut changed = false;
+    let mut scan_state = TomlTopScanState::default();
+
+    for (idx, line) in source_lines.iter().enumerate() {
+        if scan_state.is_neutral() {
+            let trimmed = line.trim();
+            if toml_header_name(trimmed).is_some() {
+                section_start_idx = Some(idx);
+                break;
+            }
+            let no_comment_raw = toml_strip_comment_outside_strings(line);
+            let no_comment = no_comment_raw.trim();
+            if let Some((k_raw, v_raw)) = no_comment.split_once('=') {
+                let key = unquote_toml_simple_key(k_raw);
+                if let Some((entry_idx, &(name, expected))) = CODEX_GLOBAL_LIMIT_ENTRIES
+                    .iter()
+                    .enumerate()
+                    .find(|(_, &(name, _))| key == name)
+                {
+                    if !seen[entry_idx] {
+                        seen[entry_idx] = true;
+                        if v_raw.trim() == expected {
+                            top_lines.push(line.clone());
+                        } else {
+                            let leading_ws_len =
+                                no_comment_raw.len() - no_comment_raw.trim_start().len();
+                            let leading_ws = &no_comment_raw[..leading_ws_len];
+                            let comment_suffix = &line[no_comment_raw.len()..];
+                            let replacement = if comment_suffix.is_empty() {
+                                format!("{}{} = {}", leading_ws, name, expected)
+                            } else {
+                                let trailing_ws = &no_comment_raw[no_comment_raw.trim_end().len()..];
+                                let sep = if trailing_ws.is_empty() {
+                                    " "
+                                } else {
+                                    trailing_ws
+                                };
+                                format!(
+                                    "{}{} = {}{}{}",
+                                    leading_ws, name, expected, sep, comment_suffix
+                                )
+                            };
+                            top_lines.push(replacement);
+                            changed = true;
+                        }
+                    } else {
+                        // Drop duplicate top-level key so Codex TOML remains valid.
+                        changed = true;
+                    }
+                    continue;
+                }
+            }
+        }
+
+        scan_state.scan_line(line);
+        top_lines.push(line.clone());
+    }
+
+    let missing_lines: Vec<String> = CODEX_GLOBAL_LIMIT_ENTRIES
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !seen[*i])
+        .map(|(_, &(name, expected))| format!("{} = {}", name, expected))
+        .collect();
+
+    let inserted_missing = !missing_lines.is_empty();
+    if inserted_missing {
+        let insert_pos = top_lines
+            .iter()
+            .rposition(|l| !l.trim().is_empty())
+            .map(|idx| idx + 1)
+            .unwrap_or(0);
+        let at_top_end = insert_pos == top_lines.len();
+        top_lines.splice(insert_pos..insert_pos, missing_lines);
+        if section_start_idx.is_some() && at_top_end {
+            top_lines.push(String::new());
+        }
+        changed = true;
+    }
+
+    if !changed {
+        return Ok(false);
+    }
+
+    let mut out_lines = top_lines;
+    if let Some(rest_idx) = section_start_idx {
+        out_lines.extend(source_lines[rest_idx..].iter().cloned());
+    }
+
+    let mut new_body = out_lines.join(line_ending);
+    if !out_lines.is_empty() && (had_trailing_newline || inserted_missing) {
+        new_body.push_str(line_ending);
+    }
+    let final_content = if has_bom {
+        format!("\u{feff}{}", new_body)
+    } else {
+        new_body
+    };
+
+    fs::write(path, final_content)
+        .map_err(|e| format!("写入 Codex config.toml 全局上限失败: {}", e))?;
+    Ok(true)
+}
+
+/// Checks and enforces Codex global size limits on `%USERPROFILE%\.codex\config.toml` when present.
+pub fn ensure_codex_global_limits() -> Result<bool, String> {
+    let Some(path) = gortex_config_path("codex") else {
+        return Ok(false);
+    };
+    ensure_codex_global_limits_at_path(&path)
 }

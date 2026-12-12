@@ -1,8 +1,26 @@
-# publish_release.ps1 - Local GitHub Release publisher for code-Manager-rust
+﻿# publish_release.ps1 - Local GitHub Release publisher for code-Manager-rust
 $ErrorActionPreference = "Stop"
 
 $root = $PSScriptRoot
 if (-not $root) { $root = Get-Location }
+
+# 0. Verify gortex/ prompt assets exist and are committed in Git before publishing
+$gortexDir = Join-Path $root "gortex"
+$requiredPrompt = Join-Path $gortexDir "使用gortex-mcp前必读内容.md"
+if (-not (Test-Path $requiredPrompt)) {
+    Write-Error "Missing embedded prompt assets at $requiredPrompt! Ensure gortex/ exists before publishing."
+    exit 1
+}
+$gitTrackedGortex = & git -C $root ls-files -- gortex
+if ($LASTEXITCODE -ne 0 -or -not $gitTrackedGortex) {
+    Write-Error "The 'gortex/' directory is not committed in Git! Commit 'gortex/' before running publish_release.ps1 so Git bundle and GitHub Actions never omit prompt assets."
+    exit 1
+}
+$untrackedOrDirtyGortex = & git -C $root status --porcelain -- gortex
+if ($untrackedOrDirtyGortex) {
+    Write-Error "The 'gortex/' directory has uncommitted changes:`n$($untrackedOrDirtyGortex -join "`n")`nCommit 'gortex/' before publishing so exe and GitHub bundle match."
+    exit 1
+}
 
 Write-Host "=================================================="
 Write-Host "code-Manager-rust Release Publisher"
@@ -105,7 +123,7 @@ if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
     --exclude="frontend/dist" `
     --exclude="releases/*.zip" `
     --exclude="releases/*.bundle" `
-    .git backend frontend releases .gitignore .gortex.yaml build.bat publish_release.ps1 README.md RELEASE.md RELEASE_NOTES.md vision.md
+    .git backend frontend gortex releases .gitignore .gortex.yaml build.bat publish_release.ps1 vision.md
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path $zipPath)) {
     Write-Error "Failed to create source archive with .git at $zipPath"
     exit 1

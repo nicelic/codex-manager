@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::service::GortexService;
+use crate::common::process::{is_pid_alive, is_process_running};
 use crate::common::windows::{
     canonicalize_clean, canonicalize_or_clean, clean_path_str, get_user_profile_dir,
     strip_windows_verbatim_prefix,
@@ -436,7 +437,7 @@ fn resolve_bridge_runtime_paths(exe_path: &Path) -> BridgeRuntimePaths {
     }
 }
 
-fn load_tracked_inventory(
+pub(crate) fn load_tracked_inventory(
     socket_path: Option<&Path>,
     config_yaml_path: &Path,
     use_projects_json_fallback: bool,
@@ -494,11 +495,12 @@ fn load_tracked_inventory(
         }
     }
 
-    if by_norm.is_empty() && use_projects_json_fallback {
+    if use_projects_json_fallback {
         let local_projects_json = config_yaml_path
             .parent()
             .and_then(|p| p.parent())
             .map(|cfg| cfg.join("projects.json"));
+        let local_exists = local_projects_json.as_ref().map(|p| p.is_file()).unwrap_or(false);
         let mut fallback_paths: Vec<String> = local_projects_json
             .as_ref()
             .filter(|p| p.is_file())
@@ -512,7 +514,7 @@ fn load_tracked_inventory(
                     .collect()
             })
             .unwrap_or_default();
-        if fallback_paths.is_empty() {
+        if !local_exists && by_norm.is_empty() {
             fallback_paths = GortexService::get_tracked_projects();
         }
         for clean in fallback_paths {
@@ -1086,23 +1088,181 @@ fn dial_mcp_session(
     Ok((sock, reader))
 }
 
-fn spawn_gortex_daemon_detached(exe_path: &Path, env_vars: &[(String, String)]) -> Result<(), String> {
-    let mut cmd = Command::new(exe_path);
-    cmd.args(["daemon", "start", "--detach"]);
-    for (k, v) in env_vars {
-        cmd.env(k, v);
+fn bridge_env_path(runtime: &BridgeRuntimePaths, key: &str) -> Option<PathBuf> {
+    runtime
+        .env_vars
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.trim())
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+fn bridge_daemon_is_actively_initializing(runtime: &BridgeRuntimePaths) -> bool {
+    let Some(state_path) = bridge_env_path(runtime, "GORTEX_DAEMON_STATEFILE") else {
+        return false;
+    };
+    let Ok(content) = fs::read_to_string(state_path) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&content) else {
+        return false;
+    };
+    let phase = val
+        .get("startup_phase")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let pid = val.get("pid").and_then(|v| v.as_u64()).map(|n| n as u32);
+    matches!(phase, "migrating" | "opening_store" | "starting")
+        && pid.map(is_pid_alive).unwrap_or(false)
+}
+
+fn cleanup_stale_bridge_daemon_runtime_files(runtime: &BridgeRuntimePaths) {
+    if is_process_running("gortex.exe") {
+        return;
     }
-    cmd.stdin(Stdio::null());
-    cmd.stdout(Stdio::null());
-    cmd.stderr(Stdio::null());
-    #[cfg(target_os = "windows")]
+    if !runtime.socket_path.as_os_str().is_empty() && runtime.socket_path.exists() {
+        let _ = fs::remove_file(&runtime.socket_path);
+    }
+    for key in ["GORTEX_DAEMON_PIDFILE", "GORTEX_DAEMON_STATEFILE"] {
+        if let Some(p) = bridge_env_path(runtime, key) {
+            if p.exists() {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
+}
+
+struct BridgeStartLockGuard(PathBuf);
+
+impl Drop for BridgeStartLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn acquire_bridge_start_lock(run_dir: &Path) -> Option<BridgeStartLockGuard> {
+    let _ = fs::create_dir_all(run_dir);
+    let lock_path = run_dir.join(".bridge-daemon-start.lock");
+    let wait_deadline = Instant::now() + Duration::from_secs(10);
+
+    loop {
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
+            Ok(_) => return Some(BridgeStartLockGuard(lock_path)),
+            Err(_) => {
+                if let Ok(meta) = fs::metadata(&lock_path) {
+                    if let Ok(modified) = meta.modified() {
+                        if modified.elapsed().unwrap_or_default() > Duration::from_secs(30) {
+                            let _ = fs::remove_file(&lock_path);
+                            continue;
+                        }
+                    }
+                }
+                if Instant::now() >= wait_deadline {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(80));
+            }
+        }
+    }
+}
+
+fn spawn_gortex_daemon_detached(
+    exe_path: &Path,
+    install_root: &Path,
+    env_vars: &[(String, String)],
+) -> Result<(), String> {
+    let spawn_with_flags = |flags: u32| -> std::io::Result<std::process::Child> {
+        let mut cmd = Command::new(exe_path);
+        cmd.args(["daemon", "start", "--detach"]);
+        if install_root.is_dir() {
+            cmd.current_dir(install_root);
+        }
+        for (k, v) in env_vars {
+            cmd.env(k, v);
+        }
+        cmd.stdin(Stdio::null());
+        cmd.stdout(Stdio::null());
+        cmd.stderr(Stdio::null());
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(flags);
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = flags;
+        cmd.spawn()
+    };
+
+    // CREATE_NO_WINDOW (0x08000000) | CREATE_NEW_PROCESS_GROUP (0x00000200) | CREATE_BREAKAWAY_FROM_JOB (0x01000000)
+    let breakaway_flags = 0x08000000 | 0x00000200 | 0x01000000;
+    let fallback_flags = 0x08000000 | 0x00000200;
+
+    match spawn_with_flags(breakaway_flags) {
+        Ok(_) => Ok(()),
+        Err(_) => spawn_with_flags(fallback_flags)
+            .map(|_| ())
+            .map_err(|e| format!("后台拉起 gortex daemon 失败: {}", e)),
+    }
+}
+
+fn ensure_daemon_ready_for_bridge(
+    exe_path: &Path,
+    runtime: &BridgeRuntimePaths,
+    max_wait: Duration,
+) -> Result<(), String> {
+    if !runtime.socket_path.as_os_str().is_empty()
+        && query_daemon_probe(&runtime.socket_path).is_ok()
     {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        return Ok(());
     }
-    cmd.spawn()
-        .map_err(|e| format!("后台拉起 gortex daemon 失败: {}", e))?;
-    Ok(())
+
+    for sub in ["config", "data", "cache", "run"] {
+        let _ = fs::create_dir_all(runtime.install_root.join(sub));
+    }
+
+    let run_dir = runtime
+        .socket_path
+        .parent()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| runtime.install_root.join("run"));
+
+    {
+        let _lock = acquire_bridge_start_lock(&run_dir);
+        if !runtime.socket_path.as_os_str().is_empty()
+            && query_daemon_probe(&runtime.socket_path).is_ok()
+        {
+            return Ok(());
+        }
+
+        if !bridge_daemon_is_actively_initializing(runtime) {
+            cleanup_stale_bridge_daemon_runtime_files(runtime);
+            spawn_gortex_daemon_detached(exe_path, &runtime.install_root, &runtime.env_vars)?;
+        }
+    }
+
+    let base_deadline = Instant::now() + max_wait;
+    let hard_deadline = Instant::now() + Duration::from_secs(90);
+    let mut last_err = String::from("daemon socket not ready");
+
+    loop {
+        if !runtime.socket_path.as_os_str().is_empty() {
+            match query_daemon_probe(&runtime.socket_path) {
+                Ok(_) => return Ok(()),
+                Err(e) => last_err = e,
+            }
+        }
+        let now = Instant::now();
+        let active_init = bridge_daemon_is_actively_initializing(runtime);
+        if now >= hard_deadline || (!active_init && now >= base_deadline) {
+            return Err(format!("等待 Gortex daemon 就绪超时: {}", last_err));
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
 }
 
 fn ensure_daemon_and_dial_mcp(
@@ -1115,22 +1275,19 @@ fn ensure_daemon_and_dial_mcp(
         return Ok(conn);
     }
 
-    if let Some(run_dir) = runtime.socket_path.parent() {
-        let _ = fs::create_dir_all(run_dir);
-    }
-    spawn_gortex_daemon_detached(exe_path, &runtime.env_vars)?;
+    ensure_daemon_ready_for_bridge(exe_path, runtime, Duration::from_secs(45))?;
 
-    let deadline = Instant::now() + Duration::from_secs(25);
+    let deadline = Instant::now() + Duration::from_secs(10);
     let mut last_err = String::new();
     while Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(150));
         match dial_mcp_session(&runtime.socket_path, client_name, logical_session_id) {
             Ok(conn) => return Ok(conn),
             Err(e) => last_err = e,
         }
+        std::thread::sleep(Duration::from_millis(150));
     }
 
-    Err(format!("等待 Gortex daemon 就绪超时: {}", last_err))
+    Err(format!("连接 Gortex daemon MCP 超时: {}", last_err))
 }
 
 fn spawn_socket_reader_thread(
@@ -1411,6 +1568,9 @@ fn spawn_bound_direct_mcp(
     target_cwd: &Path,
     runtime: &BridgeRuntimePaths,
 ) -> ! {
+    if let Err(e) = ensure_daemon_ready_for_bridge(exe_path, runtime, Duration::from_secs(45)) {
+        eprintln!("[gortex-bridge] 自动启动或等待 Gortex daemon 失败: {}", e);
+    }
     let mut cmd = Command::new(exe_path);
     cmd.arg("mcp");
     cmd.current_dir(target_cwd);

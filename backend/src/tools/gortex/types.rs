@@ -89,6 +89,14 @@ pub struct GortexStatusResponse {
     pub project_mcp_enabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project_mcp_projects: Option<Vec<String>>,
+    #[serde(default)]
+    pub project_prompt_ready_count: usize,
+    #[serde(default)]
+    pub project_prompt_total_count: usize,
+    #[serde(default)]
+    pub gortex_dir_ready_count: usize,
+    #[serde(default)]
+    pub legacy_global_prompt_present: bool,
     pub default_project: String,
     pub integration_present: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -119,6 +127,22 @@ pub struct GortexProjectInfo {
     pub in_config: bool,
     #[serde(default)]
     pub in_daemon: bool,
+    #[serde(default)]
+    pub project_dir_exists: bool,
+    #[serde(default)]
+    pub gortex_dir_exists: bool,
+    #[serde(default)]
+    pub prompt_configured: bool,
+    #[serde(default)]
+    pub prompt_complete: bool,
+    #[serde(default)]
+    pub prompt_file_count: usize,
+    #[serde(default)]
+    pub project_mcp_configured: bool,
+    #[serde(default)]
+    pub project_mcp_complete: bool,
+    #[serde(default)]
+    pub project_mcp_agents: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -275,6 +299,14 @@ pub struct GortexOwnedProjectMCP {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct GortexOwnedProjectPrompt {
+    pub project: String,
+    pub agent: String,
+    pub path: String,
+    pub fingerprint: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct GortexOwnedArtifact {
     pub kind: String,
     pub agent: String,
@@ -296,6 +328,8 @@ pub struct GortexMCPOwnership {
     pub platforms: BTreeMap<String, GortexOwnedMCP>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty", default)]
     pub project_mcp: BTreeMap<String, GortexOwnedProjectMCP>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty", default)]
+    pub project_prompts: BTreeMap<String, GortexOwnedProjectPrompt>,
     #[serde(default)]
     pub project_mcp_enabled: bool,
     #[serde(skip_serializing_if = "BTreeMap::is_empty", default)]

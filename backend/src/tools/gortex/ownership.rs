@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use serde_json::Value;
 
-use super::types::{GortexMCPOwnership, GortexOwnedMCP, GortexOwnedProjectMCP};
+use super::types::{GortexMCPOwnership, GortexOwnedMCP, GortexOwnedProjectMCP, GortexOwnedProjectPrompt};
 
 const GORTEX_OWNERSHIP_FILE: &str = "mcp-ownership.json";
 
@@ -53,6 +53,12 @@ pub fn gortex_project_mcp_key(agent: &str, project: &str) -> String {
     format!("{}|{}", agent, norm)
 }
 
+pub fn gortex_project_prompt_key(kind: &str, project: &str, path: &str) -> String {
+    let norm_proj = project.replace('/', "\\").to_ascii_lowercase();
+    let norm_path = path.replace('/', "\\").to_ascii_lowercase();
+    format!("{}|{}|{}", kind, norm_proj, norm_path)
+}
+
 pub fn read_gortex_ownership(install_root: &Path) -> Result<GortexMCPOwnership, String> {
     let path = gortex_ownership_path(install_root);
     if !path.exists() {
@@ -72,6 +78,7 @@ pub fn write_gortex_ownership(install_root: &Path, ownership: &GortexMCPOwnershi
     let path = gortex_ownership_path(install_root);
     if ownership.platforms.is_empty()
         && ownership.project_mcp.is_empty()
+        && ownership.project_prompts.is_empty()
         && !ownership.project_mcp_enabled
         && ownership.artifacts.is_empty()
         && !ownership.user_path
@@ -206,4 +213,30 @@ pub fn gortex_delete_project_mcp_record(
 ) {
     let key = gortex_project_mcp_key(agent, project);
     ownership.project_mcp.remove(&key);
+}
+
+pub fn gortex_project_prompt_record(
+    ownership: &mut GortexMCPOwnership,
+    kind: &str,
+    project: &str,
+    path: &str,
+    fingerprint: &str,
+) {
+    let key = gortex_project_prompt_key(kind, project, path);
+    ownership.project_prompts.insert(
+        key,
+        GortexOwnedProjectPrompt {
+            project: project.to_string(),
+            agent: kind.to_string(),
+            path: path.to_string(),
+            fingerprint: fingerprint.to_string(),
+        },
+    );
+}
+
+pub fn gortex_delete_project_prompt_records(ownership: &mut GortexMCPOwnership, project: &str) {
+    let norm_proj = project.replace('/', "\\").to_ascii_lowercase();
+    ownership.project_prompts.retain(|_, v| {
+        v.project.replace('/', "\\").to_ascii_lowercase() != norm_proj
+    });
 }

@@ -6,10 +6,36 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 use tracing::{info, warn};
 
+use super::integrations::{ensure_codex_global_limits_at_path, gortex_config_path};
 use super::service::GortexService;
 use crate::common::windows::clean_path_str;
 
 const GORTEX_WATCH_DEBOUNCE_MS: u64 = 100;
+
+pub const GORTEX_PROJECT_EXCLUDE_PATTERNS: &[&str] = &[
+    ".gortex/",
+    "/.mcp.json",
+    "/.cursor/mcp.json",
+    "/.cursor/rules/gortex-workflow.mdc",
+    "/.github/mcp.json",
+    "/.github/copilot-instructions.md",
+    "/.vscode/mcp.json",
+    "/.codex/config.toml",
+    "/.gemini/settings.json",
+    "/opencode.json",
+];
+
+fn exclude_pattern_matches(existing: &str, target: &str) -> bool {
+    let norm_e = existing.trim().trim_start_matches('/');
+    let norm_t = target.trim().trim_start_matches('/');
+    if norm_e == norm_t {
+        return true;
+    }
+    if norm_t == ".gortex/" && (norm_e == ".gortex" || norm_e == ".gortex/**") {
+        return true;
+    }
+    false
+}
 
 static RECONCILE_PAUSE_COUNT: AtomicUsize = AtomicUsize::new(0);
 static RECONCILE_MUTEX: Mutex<()> = Mutex::new(());
@@ -131,6 +157,26 @@ pub fn ensure_gortex_watch_config(project: &str) -> Result<bool, String> {
             map.insert(ws_key, ws_val);
             changed = true;
         }
+
+        // 4. exclude sequence (prevent .gortex/ prompts and project-level MCP configs from polluting graph index)
+        let exclude_key = serde_yaml::Value::String("exclude".to_string());
+        if !map.get(&exclude_key).map(|v| v.is_sequence()).unwrap_or(false) {
+            map.insert(exclude_key.clone(), serde_yaml::Value::Sequence(Vec::new()));
+            changed = true;
+        }
+        if let Some(serde_yaml::Value::Sequence(ref mut seq)) = map.get_mut(&exclude_key) {
+            for &pattern in GORTEX_PROJECT_EXCLUDE_PATTERNS {
+                let already = seq.iter().any(|v| {
+                    v.as_str()
+                        .map(|s| exclude_pattern_matches(s, pattern))
+                        .unwrap_or(false)
+                });
+                if !already {
+                    seq.push(serde_yaml::Value::String(pattern.to_string()));
+                    changed = true;
+                }
+            }
+        }
     }
 
     if changed || !yaml_path.is_file() {
@@ -140,6 +186,54 @@ pub fn ensure_gortex_watch_config(project: &str) -> Result<bool, String> {
     }
 
     Ok(false)
+}
+
+pub fn remove_managed_gortex_yaml(project: &str) -> Result<bool, String> {
+    let clean = clean_path_str(project);
+    let yaml_path = Path::new(&clean).join(".gortex.yaml");
+    if !yaml_path.is_file() {
+        return Ok(false);
+    }
+    let content = fs::read_to_string(&yaml_path).unwrap_or_default();
+    let Ok(mut doc) = serde_yaml::from_str::<serde_yaml::Value>(&content) else {
+        return Ok(false);
+    };
+    let Some(map) = doc.as_mapping_mut() else {
+        return Ok(false);
+    };
+
+    let watch_key = serde_yaml::Value::String("watch".to_string());
+    let search_key = serde_yaml::Value::String("search".to_string());
+    let ws_key = serde_yaml::Value::String("workspace".to_string());
+    let exclude_key = serde_yaml::Value::String("exclude".to_string());
+
+    if let Some(serde_yaml::Value::Sequence(ref mut seq)) = map.get_mut(&exclude_key) {
+        seq.retain(|v| {
+            !v.as_str()
+                .map(|s| {
+                    GORTEX_PROJECT_EXCLUDE_PATTERNS
+                        .iter()
+                        .any(|&p| s.trim() == p)
+                })
+                .unwrap_or(false)
+        });
+        if seq.is_empty() {
+            map.remove(&exclude_key);
+        }
+    }
+    map.remove(&watch_key);
+    map.remove(&search_key);
+    if map.get(&ws_key) == Some(&serde_yaml::Value::String("default".to_string())) {
+        map.remove(&ws_key);
+    }
+
+    if map.is_empty() {
+        let _ = fs::remove_file(&yaml_path);
+        return Ok(true);
+    }
+    let serialized = serde_yaml::to_string(&doc).map_err(|e| format!("序列化 .gortex.yaml 失败: {}", e))?;
+    fs::write(&yaml_path, serialized).map_err(|e| format!("写入 .gortex.yaml 失败: {}", e))?;
+    Ok(true)
 }
 
 pub fn ensure_gortex_global_config_workspaces_at_path(
@@ -582,19 +676,82 @@ pub fn reconcile_gortex_workspaces(default_workspace: &str) -> Result<(), String
     Ok(())
 }
 
+static LAST_CODEX_CONFIG_MOD: Mutex<Option<(SystemTime, u64)>> = Mutex::new(None);
+
+/// Low-overhead check and enforcement for Codex global config limits (`config.toml`).
+/// Short-circuits on unchanged `(mtime, len)` or absent file with zero file reads/writes.
+pub fn reconcile_codex_global_limits_at_path(
+    path: &Path,
+    snapshot: &Mutex<Option<(SystemTime, u64)>>,
+) -> Result<bool, String> {
+    let meta = match fs::metadata(path) {
+        Ok(m) if m.is_file() => m,
+        Ok(_) => {
+            *snapshot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            return Ok(false);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            *snapshot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            return Ok(false);
+        }
+        Err(e) => {
+            return Err(format!(
+                "Failed to stat Codex config {}: {}",
+                path.display(),
+                e
+            ));
+        }
+    };
+
+    let current_mtime = meta.modified().ok();
+    let current_len = meta.len();
+
+    if let Some(mtime) = current_mtime {
+        let guard = snapshot.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard == Some((mtime, current_len)) {
+            return Ok(false);
+        }
+    }
+
+    let changed = ensure_codex_global_limits_at_path(path)?;
+
+    if let Ok(after_meta) = fs::metadata(path) {
+        if let Ok(after_mtime) = after_meta.modified() {
+            *snapshot.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((after_mtime, after_meta.len()));
+        }
+    }
+
+    Ok(changed)
+}
+
+pub fn reconcile_codex_global_limits() -> Result<bool, String> {
+    let Some(path) = gortex_config_path("codex") else {
+        return Ok(false);
+    };
+    reconcile_codex_global_limits_at_path(&path, &LAST_CODEX_CONFIG_MOD)
+}
+
 pub fn start_gortex_watch_enforcer() {
-    // 0. 启动时执行一次旧版 Hook 兼容清理（外科手术式剔除遗留的 Gortex Hook，完好保留用户自定义 Hook）
+    // 0. 启动时执行一次旧版 Hook 与全局提示词兼容清理
     let install_root = GortexService::get_install_dir();
     let logs = crate::tools::gortex::legacy_hook_cleaner::clean_all_legacy_gortex_hooks(&install_root);
     for log in logs {
         info!("[Gortex Legacy Hook Cleaner] {}", log);
     }
+    crate::tools::gortex::integrations::cleanup_legacy_global_prompts(&install_root);
 
     // 1. Initial reconciliation on startup
     if let Err(e) = reconcile_gortex_workspaces("default") {
         warn!("Gortex 工作区初始自愈失败: {}", e);
     } else {
         info!("Gortex 工作区初始自愈完成。");
+    }
+
+    match reconcile_codex_global_limits() {
+        Ok(true) => info!("Codex 全局配置文件启动检测：已补充或更新大小限制为 100 KiB。"),
+        Ok(false) => {}
+        Err(e) => warn!("Codex 全局配置文件启动检测失败: {}", e),
     }
 
     // 2. Track 1: Fast file-stat check (every 2 seconds)
@@ -661,6 +818,11 @@ pub fn start_gortex_watch_enforcer() {
                 continue;
             }
             let _ = reconcile_gortex_workspaces("default");
+            match reconcile_codex_global_limits() {
+                Ok(true) => info!("Codex 全局配置文件大小限制已自动恢复或补齐 (100 KiB)。"),
+                Ok(false) => {}
+                Err(e) => warn!("Codex 全局配置文件监测修复失败: {}", e),
+            }
         }
     });
 }

@@ -1,5 +1,6 @@
 fn main() {
     println!("cargo:rerun-if-changed=assets/tray.ico");
+    println!("cargo:rerun-if-changed=../gortex");
     println!("cargo:rerun-if-changed=build.rs");
 
     #[cfg(target_os = "windows")]
