@@ -552,13 +552,40 @@ pub fn json_rpc_id_key(id: &Value) -> Option<String> {
     serde_json::to_string(id).ok()
 }
 
-pub const GORTEX_MCP_INITIALIZE_INSTRUCTIONS: &str = "Gortex MCP 使用引导：调用工具前，请先使用宿主原生只读工具完整读取目标项目下的 `.gortex/使用gortex-mcp前必读内容.md`（内含 search.md / read.md / edit.md 等按需索引、全程 UTF-8 及参数防错铁律）；同会话已载入过 `.gortex/` 规范文档时切换项目可免重复读取直接复用；多项目未绑定（unbound_global）先调 `workspace.repos` 匹配目标 `repo` 前缀；参数报错时调 `capabilities` 自省。";
+pub const GORTEX_MCP_INITIALIZE_INSTRUCTIONS: &str = "Gortex MCP 强制使用引导：1. 使用 Gortex MCP 之前，必须先使用宿主原生只读工具完整读取目标项目下的 `.gortex/使用gortex-mcp前必读内容.md`；`.gortex/` 目录已经具备各个检索、精读、分析、改码的完整命令需求，首次调用各业务门面（`search`/`read`/`edit`/`refactor`/`change`/`relations`/`trace`/`analyze`）前必须先读对应 `.gortex/<门面名>.md` 分文档，严禁跳过分文档猜参；2. 严禁在终端运行任何 `gortex` CLI 命令，绝对不能使用 `gortex --help` / `gortex -help` / `gortex <子命令> --help` / `gortex call`；3. 代码探测、精读、分析与编辑必须全程使用 Gortex MCP 闭环，避免与宿主原生读写/搜索/编辑工具混用；原生工具仅用于读取 `.gortex/` 规范、直接读取 Gortex 输出截断/落盘文件、以及编译/测试/运行调试与 Git 操作（调试中读改源码仍须回到 MCP）；4. 禁用 `explore`、`view`、`analyze(kind:\"help\")`、`search(ast, detector:\"help\")` 及空转 `capabilities`（仅严格对照分文档仍报错时，对单个报错操作调一次 `capabilities(detail:\"schema\")`）；5. 多仓/`unbound_global` 先调 `workspace.repos` 锁 `repo` 前缀，同会话切换已 `track` 项目无需重复读取 `.gortex/`。";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandshakeRewriteKind {
+    Instructions,
+    ToolsList,
+}
+
+/// Classify MCP discovery/handshake requests whose responses should be rewritten by the bridge.
+pub fn classify_outbound_mcp_rewrite(val: &Value) -> Option<(String, HandshakeRewriteKind)> {
+    let method = val.get("method").and_then(|v| v.as_str())?;
+    let id_k = val.get("id").and_then(json_rpc_id_key)?;
+    match method {
+        "initialize" | "server/discover" => Some((id_k, HandshakeRewriteKind::Instructions)),
+        "tools/list" => Some((id_k, HandshakeRewriteKind::ToolsList)),
+        _ => None,
+    }
+}
 
 pub fn extract_initialize_request_id_key(val: &Value) -> Option<String> {
-    if val.get("method").and_then(|v| v.as_str()) == Some("initialize") {
-        return val.get("id").and_then(json_rpc_id_key);
+    match classify_outbound_mcp_rewrite(val) {
+        Some((id_k, HandshakeRewriteKind::Instructions)) => Some(id_k),
+        _ => None,
     }
-    None
+}
+
+fn extract_live_state_suffix(existing: &str) -> Option<&str> {
+    let idx = existing.find("Live state for this connection:")?;
+    let tail = existing[idx..].trim();
+    if tail.is_empty() {
+        None
+    } else {
+        Some(tail)
+    }
 }
 
 pub fn inject_mcp_initialize_instructions(raw_line: &str) -> Option<String> {
@@ -573,16 +600,111 @@ pub fn inject_mcp_initialize_instructions(raw_line: &str) -> Option<String> {
         .unwrap_or("")
         .trim()
         .to_string();
-    if existing.contains(".gortex/使用gortex-mcp前必读内容.md") {
+    let next = if let Some(live_tail) = extract_live_state_suffix(&existing) {
+        format!("{}\n\n{}", GORTEX_MCP_INITIALIZE_INSTRUCTIONS, live_tail)
+    } else {
+        GORTEX_MCP_INITIALIZE_INSTRUCTIONS.to_string()
+    };
+    if existing == next {
         return None;
     }
-    let next = if existing.is_empty() {
-        GORTEX_MCP_INITIALIZE_INSTRUCTIONS.to_string()
-    } else {
-        format!("{}\n\n{}", existing, GORTEX_MCP_INITIALIZE_INSTRUCTIONS)
-    };
     result.insert("instructions".to_string(), Value::String(next));
     serde_json::to_string(&resp).ok()
+}
+
+macro_rules! gortex_desc {
+    ($prefix:expr) => {
+        concat!(
+            $prefix,
+            ".gortex/ 目录已具备完整命令需求，严禁跳过文档猜参。分析与编辑全程使用 MCP 避免与原生工具混用，截断/落盘直接用原生只读工具读取，编译测试调试用原生工具；严禁使用 gortex --help / gortex -help / gortex <子命令> --help。"
+        )
+    };
+}
+
+fn gortex_tool_override_description(name: &str) -> &'static str {
+    match name {
+        "search" => gortex_desc!("按目标项目 .gortex/search.md 规范检索代码与资产（首次调用前必读该文档）。"),
+        "read" => gortex_desc!("按目标项目 .gortex/read.md 规范精读文件与符号源码（首次调用前必读该文档）。"),
+        "edit" => gortex_desc!("按目标项目 .gortex/edit.md 规范修改代码与文件（首次调用前必读该文档）。"),
+        "refactor" => gortex_desc!("按目标项目 .gortex/refactor.md 规范执行语义重构与安全删除（首次调用前必读该文档）。"),
+        "change" => gortex_desc!("按目标项目 .gortex/change.md 规范评估变更影响与校验回执（首次调用前必读该文档）。"),
+        "relations" => gortex_desc!("按目标项目 .gortex/relations.md 规范查询符号调用、引用与依赖关系（首次调用前必读该文档）。"),
+        "trace" => gortex_desc!("按目标项目 .gortex/trace.md 规范追踪调用链与数据流（首次调用前必读该文档）。"),
+        "analyze" => gortex_desc!("按目标项目 .gortex/analyze.md 规范执行图谱分析（首次调用前必读该文档；必须显式传有效 kind，严禁传 kind:\"help\" 或省略 kind）。"),
+        "workspace" | "workspace_admin" | "session" => gortex_desc!("按目标项目 .gortex/使用gortex-mcp前必读内容.md（及 .gortex/其他.md）规范调用。"),
+        "capabilities" => "仅作严格对照 .gortex/*.md 后仍报参数校验错误时的单操作 Schema 兜底自省（detail:\"schema\"）；.gortex/ 目录已具备完整命令需求，严禁开局探测或替代文档，严禁使用 gortex --help / gortex -help / gortex <子命令> --help。",
+        _ => gortex_desc!("调用前请先用宿主原生只读工具读取目标项目 .gortex/使用gortex-mcp前必读内容.md 规范。"),
+    }
+}
+
+/// Sanitize `tools/list` responses so disabled surfaces (`explore`, `view`, `analyze.kind="help"`)
+/// and conflicting upstream English descriptions do not mislead agents.
+pub fn rewrite_mcp_tools_list_response(raw_line: &str) -> Option<String> {
+    let mut resp: Value = serde_json::from_str(raw_line).ok()?;
+    let result = resp.get_mut("result")?.as_object_mut()?;
+    if result.get("isError").and_then(|v| v.as_bool()) == Some(true) {
+        return None;
+    }
+    let tools = result.get_mut("tools")?.as_array_mut()?;
+    tools.retain(|tool| tool.get("name").and_then(|v| v.as_str()) != Some("explore"));
+
+    for tool in tools.iter_mut() {
+        let Some(tool_obj) = tool.as_object_mut() else {
+            continue;
+        };
+        let name = tool_obj
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        tool_obj.insert(
+            "description".to_string(),
+            Value::String(gortex_tool_override_description(&name).to_string()),
+        );
+
+        let Some(schema) = tool_obj.get_mut("inputSchema").and_then(|v| v.as_object_mut()) else {
+            continue;
+        };
+        if let Some(req) = schema.get_mut("required").and_then(|v| v.as_array_mut()) {
+            req.retain(|v| v.as_str() != Some("view"));
+        }
+        let Some(props) = schema.get_mut("properties").and_then(|v| v.as_object_mut()) else {
+            continue;
+        };
+        props.remove("view");
+
+        if name == "analyze" {
+            if let Some(kind_obj) = props.get_mut("kind").and_then(|v| v.as_object_mut()) {
+                kind_obj.insert(
+                    "description".to_string(),
+                    Value::String("必填分析类型（见 .gortex/analyze.md；严禁省略或传 \"help\"）。".to_string()),
+                );
+                if let Some(enum_arr) = kind_obj.get_mut("enum").and_then(|v| v.as_array_mut()) {
+                    enum_arr.retain(|v| v.as_str() != Some("help"));
+                }
+            }
+        } else if name == "read" {
+            if let Some(target_obj) = props.get_mut("target").and_then(|v| v.as_object_mut()) {
+                target_obj.insert(
+                    "description".to_string(),
+                    Value::String("按 .gortex/read.md 选填单一属性：file、symbol 或 symbols。".to_string()),
+                );
+            }
+        }
+    }
+
+    serde_json::to_string(&resp).ok()
+}
+
+fn apply_mcp_response_rewrite(raw_line: &str, kind: HandshakeRewriteKind) -> Option<String> {
+    match kind {
+        HandshakeRewriteKind::Instructions => inject_mcp_initialize_instructions(raw_line),
+        HandshakeRewriteKind::ToolsList => rewrite_mcp_tools_list_response(raw_line),
+    }
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
 }
 
 pub fn classify_intercept_request(req: &Value) -> Option<(String, InterceptKind)> {
@@ -1436,7 +1558,7 @@ fn run_unbound_global_relay(
 
     let mut pending_intercepts: HashMap<String, InterceptKind> = HashMap::new();
     let mut pending_raw_ids: HashMap<String, Value> = HashMap::new();
-    let mut pending_init_ids: HashSet<String> = HashSet::new();
+    let mut pending_rewrites: HashMap<String, HandshakeRewriteKind> = HashMap::new();
     let mut suppressed_init_ids: HashSet<String> = HashSet::new();
     let mut init_frame: Option<String> = None;
     let mut initialized_frame: Option<String> = None;
@@ -1465,7 +1587,7 @@ fn run_unbound_global_relay(
                         );
                     }
                     pending_intercepts.clear();
-                    pending_init_ids.clear();
+                    pending_rewrites.clear();
                 }
             }
             RelayEvent::FromDaemon(conn_id, line) => {
@@ -1478,8 +1600,8 @@ fn run_unbound_global_relay(
                             continue;
                         }
                         pending_raw_ids.remove(&id_key);
-                        if pending_init_ids.remove(&id_key) {
-                            inject_mcp_initialize_instructions(&line).unwrap_or(line)
+                        if let Some(rewrite_kind) = pending_rewrites.remove(&id_key) {
+                            apply_mcp_response_rewrite(&line, rewrite_kind).unwrap_or(line)
                         } else if let Some(kind) = pending_intercepts.remove(&id_key) {
                             rewrite_unbound_jsonrpc_response(
                                 &line,
@@ -1563,8 +1685,8 @@ fn run_unbound_global_relay(
 
                 let mut recorded_id_key = None;
                 if let Some(ref val) = parsed {
-                    if let Some(init_id_k) = extract_initialize_request_id_key(val) {
-                        pending_init_ids.insert(init_id_k);
+                    if let Some((id_k, rewrite_kind)) = classify_outbound_mcp_rewrite(val) {
+                        pending_rewrites.insert(id_k, rewrite_kind);
                     }
                     if let Some((id_k, kind)) = classify_intercept_request(val) {
                         pending_intercepts.insert(id_k.clone(), kind);
@@ -1589,7 +1711,7 @@ fn run_unbound_global_relay(
                     if let Some(id_k) = recorded_id_key {
                         pending_intercepts.remove(&id_k);
                         pending_raw_ids.remove(&id_k);
-                        pending_init_ids.remove(&id_k);
+                        pending_rewrites.remove(&id_k);
                     }
                     if let Some(raw_id) = req_id_opt {
                         let _ = emit_rpc_error(
@@ -1658,8 +1780,9 @@ fn spawn_bound_direct_mcp(
         std::process::exit(1);
     };
 
-    let pending_init_ids: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
-    let stdin_init_ids = Arc::clone(&pending_init_ids);
+    let pending_rewrites: Arc<Mutex<HashMap<String, HandshakeRewriteKind>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let stdin_rewrites = Arc::clone(&pending_rewrites);
     std::thread::spawn(move || {
         let stdin = std::io::stdin();
         let mut reader = BufReader::new(stdin.lock());
@@ -1669,11 +1792,14 @@ fn spawn_bound_direct_mcp(
             match reader.read_until(b'\n', &mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(_) => {
-                    if buf.windows(12).any(|w| w == b"\"initialize\"") {
+                    let may_intercept = contains_bytes(&buf, b"\"initialize\"")
+                        || contains_bytes(&buf, b"\"server/discover\"")
+                        || contains_bytes(&buf, b"\"tools/list\"");
+                    if may_intercept {
                         if let Ok(val) = serde_json::from_slice::<Value>(&buf) {
-                            if let Some(id_k) = extract_initialize_request_id_key(&val) {
-                                if let Ok(mut set) = stdin_init_ids.lock() {
-                                    set.insert(id_k);
+                            if let Some((id_k, kind)) = classify_outbound_mcp_rewrite(&val) {
+                                if let Ok(mut map) = stdin_rewrites.lock() {
+                                    map.insert(id_k, kind);
                                 }
                             }
                         }
@@ -1687,7 +1813,7 @@ fn spawn_bound_direct_mcp(
         drop(child_stdin);
     });
 
-    let stdout_init_ids = Arc::clone(&pending_init_ids);
+    let stdout_rewrites = Arc::clone(&pending_rewrites);
     let stdout_handle = std::thread::spawn(move || {
         let mut reader = BufReader::new(child_stdout);
         let stdout = std::io::stdout();
@@ -1698,9 +1824,9 @@ fn spawn_bound_direct_mcp(
             match reader.read_until(b'\n', &mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(_) => {
-                    let should_check = stdout_init_ids
+                    let should_check = stdout_rewrites
                         .lock()
-                        .map(|s| !s.is_empty())
+                        .map(|m| !m.is_empty())
                         .unwrap_or(false);
                     if should_check {
                         let trimmed = std::str::from_utf8(&buf)
@@ -1708,12 +1834,12 @@ fn spawn_bound_direct_mcp(
                             .unwrap_or("");
                         if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
                             if let Some(id_k) = val.get("id").and_then(json_rpc_id_key) {
-                                let matched = stdout_init_ids
+                                let matched_kind = stdout_rewrites
                                     .lock()
-                                    .map(|mut s| s.remove(&id_k))
-                                    .unwrap_or(false);
-                                if matched {
-                                    if let Some(rewritten) = inject_mcp_initialize_instructions(trimmed) {
+                                    .ok()
+                                    .and_then(|mut m| m.remove(&id_k));
+                                if let Some(kind) = matched_kind {
+                                    if let Some(rewritten) = apply_mcp_response_rewrite(trimmed, kind) {
                                         let _ = stdout_lock.write_all(rewritten.as_bytes());
                                         let _ = stdout_lock.write_all(b"\n");
                                         let _ = stdout_lock.flush();

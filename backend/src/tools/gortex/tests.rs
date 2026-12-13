@@ -245,6 +245,12 @@ sandbox = "elevated"
         assert!(body.contains("无需重复读取"));
         assert!(body.contains("不禁用宿主原生工具"));
         assert!(body.contains("UTF-8"));
+        assert!(body.contains("严禁在终端运行任何 `gortex` CLI 命令"));
+        assert!(body.contains("严禁跳过分文档"));
+        assert!(body.contains("目录已经具备各个检索、精读、分析、改码的完整命令需求"));
+        assert!(body.contains("严禁与宿主原生读写/搜索/编辑工具混用"));
+        assert!(body.contains("直接读取 Gortex 输出截断/落盘文件"));
+        assert!(body.contains("编译/测试/运行调试"));
         assert!(!body.contains(".gortex/search.md"));
         assert!(!body.contains("code-Manager-rust"));
         assert!(!body.contains("gortex提示词.md"));
@@ -1209,8 +1215,9 @@ projects:
     #[test]
     fn test_bridge_initialize_instructions_injection() {
         use crate::tools::gortex::bridge::{
-            extract_initialize_request_id_key, inject_mcp_initialize_instructions,
-            GORTEX_MCP_INITIALIZE_INSTRUCTIONS,
+            classify_outbound_mcp_rewrite, extract_initialize_request_id_key,
+            inject_mcp_initialize_instructions, rewrite_mcp_tools_list_response,
+            HandshakeRewriteKind, GORTEX_MCP_INITIALIZE_INSTRUCTIONS,
         };
 
         let init_req = serde_json::json!({
@@ -1223,12 +1230,26 @@ projects:
             extract_initialize_request_id_key(&init_req),
             Some("1".to_string())
         );
-        let non_init = serde_json::json!({
+        let discover_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": "disc-1",
+            "method": "server/discover",
+            "params": {}
+        });
+        assert_eq!(
+            classify_outbound_mcp_rewrite(&discover_req),
+            Some(("\"disc-1\"".to_string(), HandshakeRewriteKind::Instructions))
+        );
+        let list_req = serde_json::json!({
             "jsonrpc": "2.0",
             "id": 2,
             "method": "tools/list"
         });
-        assert_eq!(extract_initialize_request_id_key(&non_init), None);
+        assert_eq!(extract_initialize_request_id_key(&list_req), None);
+        assert_eq!(
+            classify_outbound_mcp_rewrite(&list_req),
+            Some(("2".to_string(), HandshakeRewriteKind::ToolsList))
+        );
 
         // Injects when instructions absent
         let resp_empty = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{}}}"#;
@@ -1236,22 +1257,60 @@ projects:
         let v: serde_json::Value = serde_json::from_str(&rewritten).unwrap();
         let inst = v["result"]["instructions"].as_str().unwrap();
         assert!(inst.contains(".gortex/使用gortex-mcp前必读内容.md"));
+        assert!(inst.contains("目录已经具备各个检索、精读、分析、改码的完整命令需求"));
+        assert!(inst.contains("gortex --help"));
+        assert!(inst.contains("避免与宿主原生读写/搜索/编辑工具混用"));
+        assert!(inst.contains("编译/测试/运行调试"));
+        assert!(inst.contains("直接读取 Gortex 输出截断/落盘文件"));
         assert_eq!(inst, GORTEX_MCP_INITIALIZE_INSTRUCTIONS);
 
-        // Appends when upstream instructions exist
-        let resp_existing = r#"{"jsonrpc":"2.0","id":1,"result":{"instructions":"Upstream server ready."}}"#;
+        // Replaces conflicting upstream English instructions while preserving live state tail
+        let resp_existing = r#"{"jsonrpc":"2.0","id":1,"result":{"instructions":"When Gortex can serve the step: MUST use Gortex MCP. explore(operation:\"localize\").\n\nLive state for this connection:\n- Tracked repositories (1): `edit-rust`.\n- Index status: ready."}}"#;
         let rewritten2 = inject_mcp_initialize_instructions(resp_existing).unwrap();
         let v2: serde_json::Value = serde_json::from_str(&rewritten2).unwrap();
         let inst2 = v2["result"]["instructions"].as_str().unwrap();
-        assert!(inst2.starts_with("Upstream server ready."));
-        assert!(inst2.contains(".gortex/使用gortex-mcp前必读内容.md"));
+        assert!(!inst2.contains("When Gortex can serve the step"));
+        assert!(inst2.starts_with(GORTEX_MCP_INITIALIZE_INSTRUCTIONS));
+        assert!(inst2.contains("Live state for this connection:"));
 
-        // Idempotent when already present
+        // Idempotent when already replaced
         assert!(inject_mcp_initialize_instructions(&rewritten2).is_none());
 
         // Skips error responses
         let resp_err = r#"{"jsonrpc":"2.0","id":1,"result":{"isError":true}}"#;
         assert!(inject_mcp_initialize_instructions(resp_err).is_none());
+
+        // Sanitizes tools/list: drops explore, strips view & analyze kind="help", rewrites descriptions
+        let resp_tools = r#"{
+            "jsonrpc":"2.0",
+            "id":2,
+            "result":{
+                "tools":[
+                    {"name":"explore","description":"Localize indexed code.","inputSchema":{"type":"object","properties":{"view":{"type":"object"}}}},
+                    {"name":"search","description":"Search code.","inputSchema":{"type":"object","properties":{"operation":{"type":"string"},"view":{"type":"object"}}}},
+                    {"name":"analyze","description":"Analyze graph.","inputSchema":{"type":"object","properties":{"kind":{"type":"string","description":"Kind; omit to list kinds.","enum":["cycles","help"]},"view":{"type":"object"}}}}
+                ]
+            }
+        }"#;
+        let rewritten_tools = rewrite_mcp_tools_list_response(resp_tools).unwrap();
+        let vt: serde_json::Value = serde_json::from_str(&rewritten_tools).unwrap();
+        let tools_arr = vt["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools_arr.len(), 2);
+        assert!(tools_arr.iter().all(|t| t["name"] != "explore"));
+        let search_tool = tools_arr.iter().find(|t| t["name"] == "search").unwrap();
+        let search_desc = search_tool["description"].as_str().unwrap();
+        assert!(search_desc.contains(".gortex/search.md"));
+        assert!(search_desc.contains("避免与原生工具混用"));
+        assert!(search_desc.contains("编译测试调试用原生工具"));
+        assert!(search_desc.contains("gortex --help"));
+        assert!(search_tool["inputSchema"]["properties"].get("view").is_none());
+        let analyze_tool = tools_arr.iter().find(|t| t["name"] == "analyze").unwrap();
+        let kind_enum = analyze_tool["inputSchema"]["properties"]["kind"]["enum"].as_array().unwrap();
+        assert!(!kind_enum.iter().any(|k| k == "help"));
+        assert!(!analyze_tool["inputSchema"]["properties"]["kind"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("omit to list kinds"));
     }
 
     #[test]
