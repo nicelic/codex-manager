@@ -1,6 +1,7 @@
+## 三（续）、 语义级重构与 LSP 修复 (`refactor` [6])
 ### 6. `refactor` — 语义级重构与 LSP 自动修复（平铺门面，共 6 个操作；省略 `operation` 默认 `"rename"` 写盘，务必显式传 `operation`！）
 > 分层与高危纠偏提醒：
-> 1. **主力跨语言重构（`rename`、`delete`）**：**`refactor.delete` 的 `dry_run` 服务端默认是 `true`**（与 `rename`/`move`/`inline` 默认 `false` 不同！），真正删除必须显式传 `"dry_run": false`！
+> 1. **主力跨语言重构（`rename`、`delete`）**：改前先用 `relations.callers`/`usages` 核对范围；**`refactor.delete` 的 `dry_run` 服务端默认是 `true`**（与 `rename`/`move`/`inline` 默认 `false` 不同！），高扇入符号删除建议先 `dry_run: true` 或 `cascade: "preview"` 预览，真正删除必须显式传 `"dry_run": false`！
 > 2. **受限操作（按环境与语种准入，不满足禁盲调）**：
 >    - `fix_all` 与 `apply_code_action` 强依赖对应语言 LSP 就绪且**直接写盘无 `dry_run`**（行列号均为 **0-based**）；**一旦遇 `no_lsp_for`，同会话对同语言立即熔断**、改走原生编译检查 + `edit.file`，禁止重试！（且 `apply_code_action` 依赖 `change.code_actions` 提供的 `index`）。
 >    - `move` 与 `inline` 当前**仅支持 Go 语言**（非 Go 仓库严禁调用，必报错）。
@@ -30,7 +31,7 @@
     域选择器：仅 `fix_all` 与 `apply_code_action` 允许 `options.repo`；`rename`、`delete`、`move`、`inline` 严禁传 `repo`/`project`/`workspace`/`scope` 等仓选键！
     `rename` 专属：`allow_parse_errors`（布尔，默认 `false`）。
     `delete` 专属：`cascade`（单选，可选值：`"off"` 默认、`"preview"`、`"apply"`，计算/删除传递孤儿闭包）、`cascade_into_tests`（布尔，默认 `false`）、`force`（布尔，默认 `false`，绕过引用检查）、`propagate`（布尔，默认 `false`，生成/执行调用点自动清理补丁）。
-    `fix_all` 专属：`kinds`（默认 `"quickfix,source.organizeImports"`）、`diagnostic_timeout_ms`（默认 `5000`）、`max_actions_per_iter`（默认 `50`）、`max_iterations`（默认 `5`）。
+    `fix_all` 专属：`kinds`（默认 `"quickfix,source.organizeImports"`）、`diagnostic_timeout_ms`（默认 `5000`）、`max_actions_per_iter`（默认 `50`，常规 `20~50`，禁填过大值或 `0`）、`max_iterations`（默认 `5`，常规 `3~5`，禁传 `0`）。
     `apply_code_action` 专属：必填 `index`（整数，来自 `change.code_actions`）、可选 `start_line`/`start_char`/`end_line`/`end_char`（均 0-based）、`only`（逗号分隔 CodeAction 种类）。
     `move` 专属：`target_package`（字符串，目标目录为空新包时覆写包名）。
     `inline` 专属：`delete_after`（布尔，默认 `true`，内联后是否删除原定义）。

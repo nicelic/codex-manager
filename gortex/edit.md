@@ -7,6 +7,7 @@
 > 2. 批量 `edit.batch`：`changes[]` 内须显式写 `op` 并用 `old_string`/`new_string`（`edit_file`）或 `old_source`/`new_source`（`edit_symbol`）；省略 `op` 仅按字段自动推断 `edit_file`/`edit_symbol`，`move_file`/`delete_file` 省略必报错；严禁写 `match`/`replacement`/`target`/`null`！
 > 3. **Schema 键位修正**：`guard` 仅在 `edit.file` 声明 `expected_occurrences`；`base_sha` 在 `edit.file`/`edit.write`/`edit.symbol` 的严格 Schema 中位于 `options`（非 `guard`；`edit.write` Schema 无 `guard` 容器）。
 > 4. 遇 `tool_blocked_by_mode` 先调用 `session`，入参 {"operation":"planning_mode","arguments":{"mode":"editing"}} 解锁（若遇工作流阶段锁 `tool_out_of_phase` 则调 `session.workflow` 推进或停止），禁连闪重试；UTF-16 源码文件拒改（涵盖 `edit.file`/`symbol`/`write` 覆写/`batch`）。
+> 5. **改前原文与熔断红线**：未读原文禁盲改 · 已读未变禁重读（读配置文件带 `allow_secrets: true`）；`match` 取 `3~8` 行唯一锚点（多处匹配扩至 `8~12` 行，严禁整文件贴入 `edit.file`）。`edit.batch` 同子任务连续失败第 1 次查参数/重读对齐，第 2 次 `>=4` 项拆 `2~3` 项（原本 `2~3` 项或 `invalid_argument` 直切 `edit.file`/`symbol`），第 3 次永久转单发收口；流式超时按 `transaction_id` + `status_only: true` 或 `read.file`/`git diff` 核实（查 `graph_status` 用 `change.receipt`）。
 完整基准调用模板（工具：`edit`）：
   单文件单点替换（含跨文件并发首选）：
     {"operation":"file","target":{"file":"my-app/src/a.rs"},"match":"old_call()","replacement":"new_call()","guard":{"expected_occurrences":1},"dry_run":false}

@@ -13,6 +13,7 @@
 3. 禁盲信报错里的 `data.accepted_by` 重试：服务端 `facadeSelectorReaches` 对 `tests` 等操作存在 `target.file` 宽泛误报，收到 `unsupported_target` 时直接按本表纠偏，严禁照 `accepted_by` 盲目换操作重试。
 4. 禁乱塞 `options.repo` 与 `output.format`：仅 `detect`/`diagnostics`/`code_actions` 允许 `options.repo`（`impact`/`verify` 连 `options` 容器都没有，`tests`/`receipt` 严禁传 `repo`）；仅 `impact` 接受 `output.format` 与 `output.max_bytes`（且 `limit`/`offset`/`summary_only` 在 `output` 内），`tests`/`verify`/`receipt`/`diagnostics`/`code_actions` 直接省略 `output`，`detect` 的 `output` 仅允许 `{"summary_only": false}`。
 5. 环境前置失败立即熔断：`diagnostics`/`code_actions` 遇 `no_lsp_for` 时，同会话对同语言立即熔断、改走原生编译检查，禁止再调；`impact` 对无代码符号文件（如 `.toml`/`.json`/`.yaml`/`.md`）报 `file_not_indexed` 时立即止损，勿重试或重索引。
+6. **52 KB 控量与禁 0 红线**：`impact` 的 `output` 显式传 `"max_bytes": 52000` 且 `limit` 常规 `30~50`（52 KB 上限 `<=120`，**严禁传 `0`，服务端 `<=0` 直接关闭分页**）；`detect` 的 `limit` 常规 `30~50`（52 KB 上限 `<=120`，禁 `0`）；`tests` 的 `depth` 常规 `2~3`（`<=4`）。
 
 7. `change` — 改前影响分析、局部选测与写回执（平铺门面，共 7 个操作，严禁外包 `"arguments"`）
 
@@ -20,20 +21,20 @@
 
 | operation | 层级 | 寻址容器（互斥） | options 容器与 repo | output 容器 |
 | :--- | :--- | :--- | :--- | :--- |
-| `"impact"` | 主力 | `target`（三选一：`{"file":"<repo>/..."}`、`{"symbol":"<repo>/...::Sym"}` 或 `{"symbols":["..."]}`；优先符号，`file` 限源码） | 无 `options`（禁传） | `{"format":"json","limit":100,"summary_only":false}` |
+| `"impact"` | 主力 | `target`（三选一：`{"file":"<repo>/..."}`、`{"symbol":"<repo>/...::Sym"}` 或 `{"symbols":["..."]}`；优先符号，`file` 限源码） | 无 `options`（禁传） | `{"format":"json","max_bytes":52000,"limit":40,"summary_only":false}` |
 | `"verify"` | 主力 | `source: {"changes":[{"symbol_id":"<repo>/...::Sym","new_signature":"..."}]}` | 无 `options`（禁传） | 省略（禁传 `format`/`max_bytes`） |
-| `"tests"` | 主力 | `target`（二选一：`{"symbol":"<repo>/...::Sym"}` 或 `{"symbols":["..."]}`；禁 `file`） | `{"depth": 3}`（禁 `repo`） | 省略（禁传 `format`/`max_bytes`） |
+| `"tests"` | 主力 | `target`（二选一：`{"symbol":"<repo>/...::Sym"}` 或 `{"symbols":["..."]}`；禁 `file`） | `{"depth": 3}`（常规 `2~3`、`<=4`；禁 `repo`） | 省略（禁传 `format`/`max_bytes`） |
 | `"receipt"` | 应急 | `source: {"path":"<repo>/..."}` 或省去改用 `options` | `options` 可选键：`mutation_id`、`receipt`（禁 `repo`） | 无 `output`（禁传） |
-| `"detect"` | 次选 | `source: {"scope":"unstaged"}`（`scope` 单选：`"unstaged"` 默认、`"staged"`、`"all"`、`"compare"`；**禁传 `target`**） | `options` 可选键：`repo`、`base_ref`、`limit`、`offset` | `{"summary_only": false}`（禁 `format`/`max_bytes`） |
+| `"detect"` | 次选 | `source: {"scope":"unstaged"}`（`scope` 单选：`"unstaged"` 默认、`"staged"`、`"all"`、`"compare"`；**禁传 `target`**） | `options` 可选键：`repo`、`base_ref`、`limit`（常规 `30~50`、`<=120`，禁 `0`）、`offset` | `{"summary_only": false}`（禁 `format`/`max_bytes`） |
 | `"diagnostics"` | 次选 | `source: {"file":"<repo>/..."}` | `options` 可选键：`repo`、`project`、`wait`、`timeout_ms` | 无 `output`（禁传） |
 | `"code_actions"` | 次选 | `source: {"file":"<repo>/..."}` | `options` 可选键：`repo`、`project`、`start_line`、`start_char`、`end_line`、`end_char`、`only`（均 0-based） | 无 `output`（禁传） |
 
 完整基准调用模板（工具：`change`，直接照抄防错）：
-- 主力（改前查爆炸半径）：{"operation":"impact","target":{"symbol":"my-app/src/main.rs::main"},"output":{"format":"json","limit":100,"summary_only":false}}
+- 主力（改前查爆炸半径）：{"operation":"impact","target":{"symbol":"my-app/src/main.rs::main"},"output":{"format":"json","max_bytes":52000,"limit":40,"summary_only":false}}
 - 主力（改前查签名破坏）：{"operation":"verify","source":{"changes":[{"symbol_id":"my-app/src/main.rs::main","new_signature":"fn main(ctx: Ctx)"}]}}
 - 主力（大仓按符号选测）：{"operation":"tests","target":{"symbols":["my-app/src/main.rs::main"]},"options":{"depth":3}}
 - 应急（写超时查落盘与图谱回执）：{"operation":"receipt","source":{"path":"my-app/src/main.rs"}} 或 {"operation":"receipt","options":{"mutation_id":"mut-01"}}
-- 次选（仅需整仓 Git 变更符号映射，日常优先原生 `git diff`）：{"operation":"detect","source":{"scope":"unstaged"},"options":{"repo":"my-app","limit":100},"output":{"summary_only":false}}
+- 次选（仅需整仓 Git 变更符号映射，日常优先原生 `git diff`）：{"operation":"detect","source":{"scope":"unstaged"},"options":{"repo":"my-app","limit":40},"output":{"summary_only":false}}
 - 次选（仅确认已配 LSP 时用，日常优先原生编译检查）：{"operation":"diagnostics","source":{"file":"my-app/src/main.rs"},"options":{"repo":"my-app","wait":false}}
 - 次选（获取 LSP 修复动作 `index`，配合 `refactor.apply_code_action`）：{"operation":"code_actions","source":{"file":"my-app/src/main.rs"},"options":{"repo":"my-app","start_line":10,"start_char":0,"end_line":11,"end_char":0}}
 

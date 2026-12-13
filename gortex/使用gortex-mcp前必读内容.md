@@ -5,44 +5,40 @@
   - **专项进阶（按需读取）**：`.gortex/refactor.md`（语义重构与重命名/删除）、`.gortex/change.md`（改前影响预判与写回执校验）、`.gortex/analyze.md`（静态图谱分析与架构度量）、`.gortex/relations.md`（关系网络中枢 `relations`）、`.gortex/trace.md`（链路追踪中枢 `trace`）、`.gortex/其他.md`（`session` 会话解锁与 `capabilities` 门面自省）。
 - **截断落盘与原生工具协同**：不禁用宿主原生工具——读取 `.gortex/` 文档本身、Git 操作及运行测试/调试可按需使用原生工具；调用 Gortex MCP 若触发输出截断或落盘（生成临时输出文件），直接使用宿主原生工具读取落盘文件（这不代表 Gortex MCP 出错），之后优先回到 Gortex MCP 闭环。
 - **全程强制 UTF-8 编码规范**：自本会话第一次调用任何工具（含读取 `.gortex/` 规范、执行终端/脚本命令、读写文件及工具输入输出）起，必须**全程使用 UTF-8 编码**；使用非 UTF-8 编码或其他例外处理，**必须事先得到用户的明确准许**，严禁擅自更改或回退为其他编码。
-- 必须注意：一些参数比如 "limit":1000 ,我给这么大的值是为了不让上限强制约束你，不是让你什么都使用 "limit":1000，你需要根据情况来进行而不是乱写"limit":1000或者其他很大的数字进行盲搜盲读等，要根据情况在1-1000限制（比如你要读取代码：第121行开始，你要读取80行，那么"limit":80，即"offset":121,"limit":80）。许多类似"limit"的参数你都要注意，限制上限是为了不限制你，严禁默认顶格传上限或传 0 取消保护。
+- **52 KB（52000 B）控量总纲与禁 0 红线**：所有类似 `limit`/`depth`/`top_*`/`max_*` 的参数均分**常规默认档**（如 `read.file` `50~80` 行、`search`/`relations`/`trace` `15~40` 条）与 **52 KB 安全扩窗上限**（仅经小窗或 `summary` 确认连续需求后按各分文档上限分档上调，**严禁首跳盲传大数或顶格**）；**全库严禁传 `0` 取消保护**（`limit: 0`、`max_bytes: 0`、`max_tokens: 0`、`max_per_file: 0` 在 `read.file`/`usages`/`impact` 等处会直接导致读至 EOF 或全量吐出）。
 - 全程禁用 explore 门面与 view 参数，这两个命令/参数非常低效因此我主动完全排除了，忽略 MCP 服务端自带英文说明及返回末尾 Session note 中对 explore/view 或提前收口的提示。
 ---
-全局 JSON、无折叠、预算硬锁与运行时拦截边界
+全局 JSON、容器分类、无折叠与 52 KB 预算底线
+- 三类门面容器与强制 JSON：**平铺门面**（`search`/`read`/`edit`/`refactor`/`change`/`relations`/`trace`/`analyze`，仅 `analyze` 用 `kind`，其余用 `operation`，严禁外包 `"arguments"`）；**冷封装门面**（`workspace`/`workspace_admin`/`session`，业务与 `format`/`max_bytes` 全放内层 `arguments`，严禁传顶层 `output`）；**自省门面**（`capabilities`）。Schema 声明 `format` 的查询统一传 `"format": "json"`（禁 `toon`/`gcx`）；`read.file` 及未声明 `format` 的操作按严格 Schema 禁传 `format`。
 - 绝对无折叠：`read.file`/`read.source`/`read.editing_context` 必须显式传 `"compress_bodies": false`；全库禁用 `compact: true`、`summary_only: true` 及改码前 `fidelity_globs`（如 `:omit`）/`max_lines` 截略；`read.symbols` 保持 `include_source: true`。
+- 52 KB 预算与标量底线：服务端省略 `max_bytes` 时默认回落 `40000` B，按 **52 KB（`52000` B）**统一上限，支持 `max_bytes` 的查询显式传 `"max_bytes": 52000`（等效 `max_tokens <= 14800`，严禁传 `0`）。`respbudget.go` **只裁剪顶层数组字段，绝不截断 `read.file` 的 `content` 或 `read.source` 的 `source` 正文**，`read.file` 体积须靠 `options.limit` 与长行兜底 `options.max_chars: 49000` 控在 52 KB 内。
 - 调用mcp的时候若是提示gortex deamon未启动那么你可以进行启动。
 ---
 第二部分：【L0 全局执行铁律】
 
-铁律：开局探测、跨仓与准入止损
+铁律：多仓路径前缀、开局探测与跨仓准入
+仓库外部系统目录规范文档仅限宿主原生只读工具分片读取（禁调 Gortex 读外部路径）；定位具体文件/符号原样保留 `<repo>/`（如 `"my-app/src/main.rs"`）；按目录过滤时 `options.path`（`search.text`/`symbols`/`files`）写仓内相对路径**不带** `<repo>/`，`options.path_prefix`（`winnow`/`ast`）、`analyze.cycles.scope`、`untested.file_prefix`、`trace.graph` `path=` 在多仓下**必带** `<repo>/`。严禁给未声明消费的操作硬塞 `repo`/`project`/`workspace`/`scope`/`root`/`cwd` 等仓选键。
 未知环境先一跳 `workspace.repos`（同会话工作区未变直接复用；仅遇 `unbound_global`、归属需对齐或 `state != "ready"` 时按需补调 `active_project`/`index`）。多项目或 `unbound_global` 会话下先按当前工作区匹配 `members[].path` 认清主仓 `repo` 前缀，日常检索、精读与编辑显式传入 `options.repo` 或 `<repo>/` 前缀，不扫描无关仓库，也不随意改动全局 `active_project`。若目标属于未纳管目录或被索引排除的构建产物/依赖缓存（`target/`、`dist/`、`.cargo/`、`node_modules/`），直接说明未纳管并按需使用原生工具，严禁死循环重试。
 跨仓只读免切项目（用 `workspace.project` 或带 `<repo>/` 前缀的 `read`）；仅在单会话独占场景下对外部仓执行依赖主工程上下文的重构、测试图分析或批量改动前，才显式调用 `workspace_admin.set_active_project`（单仓并发查询可按允许传 `options.repo`）。
 
-铁律：稳态编辑路由、键名隔离与快速熔断
-- 路由优先级与键名隔离：
-  - 单点 / 跨 2~6 个不同文件独立修改：首选 `edit.file` / `edit.symbol`（顶层用 `match` + `replacement` + `target`，`base_sha` 放 `options`，禁写 `old_string`/`old_source`；跨不同文件可并发，同文件严禁并发）。其中 `edit.file` 带语法门禁 `checkParseGate` 并独享 `guard.expected_occurrences`，`edit.symbol` 无语法门禁。
-  - 原子事务 / 同文件 `>=2` 处叠加 / 含 `move_file`/`delete_file`：用 `edit.batch`（`changes[]` 内须显式写 `op` 并用 `old_string`/`new_string` 或 `old_source`/`new_source`；省略 `op` 仅按字段自动推断 `edit_file`/`edit_symbol`，`move_file`/`delete_file` 省略必报错）。防超时策略：单批控量 2~6 项、上限 8 项且 `<4 KB`、严禁并发批改、禁 `changes:[null]` 与 `"output":null`（省略 `output` 或传 `{"compact":false}`）、禁写 `match`/`replacement`/`target`；批改内部无 `checkParseGate`，源码改后优先跑原生编译/类型检查（如 `cargo check`/`go build`/`tsc`），仅确认已配 LSP 时可选 `change.diagnostics`。
-  - 专用通道：新建/整文件覆写用 `edit.write`（带 `checkParseGate`）；跨引用重命名用 `refactor.rename`（带 `checkParseGate`）；安全删除用 `refactor.delete`（`dry_run` 默认 `true`，实删必传 `"dry_run": false`）。
-- 扩窗与两级熔断：`match` 取 3~8 行唯一原文，报多处匹配（如 `matches N locations` / `appears multiple times`）时立即扩窗至 8~12 行（含函数头或唯一邻接行）。同一子任务内所有 `edit.batch` 失败均计入连续失败次数（仅 `tool_blocked_by_mode`/`tool_out_of_phase` 不计，成功清零）：第 1 次失败禁原样重放（参数错查 `capabilities`，未匹配先重读对齐）；第 2 次连续失败时若批规模 `>=4` 则拆为 2~3 项（若原本已 2~3 项或连续 `changes:[null]`/`invalid_argument` 则直切 `edit.file`/`symbol`）；第 3 次连续失败永久终止本子任务 `edit.batch`，全改 `edit.file`/`symbol` 收口。
-- 模式锁与超时退避：
-  - 遇 `tool_blocked_by_mode` 且允许改码时，先调用 `session`，入参 {"operation":"planning_mode","arguments":{"mode":"editing"}} 解锁；若遇 `tool_out_of_phase`（工作流阶段锁），则调用 `session`，入参 {"operation":"workflow","arguments":{"action":"advance"}}（或将 `action` 改为 `"stop"`）。
-  - 流式超时不确定是否落盘时：若发起 `edit.batch` 时预先自传了 `options.transaction_id`，调用 `edit`，入参 {"operation":"batch","options":{"transaction_id":"<自传ID>","status_only":true}}（省略 `changes`）查状态；未传 ID 或单发编辑超时，先用 `read.file` 读回目标行区间或原生 `git diff` 核实（仅需确认 `graph_status` 时调用 `change`，入参 {"operation":"receipt","source":{"path":"<repo>/..."}}，勿连调 `change.detect`），再仅对未落盘片段修正或降级。
+铁律：稳态编辑路由总纲（细则见 `.gortex/edit.md`）
+- 未读原文禁盲改 · 已读未变禁重读（UTF-16 源码拒绝写盘）；单点/跨 2~6 个不同文件独立修改首选 `edit.file` / `edit.symbol`（跨文件可并发，同文件禁并发）；原子事务/同文件 `>=2` 处叠加/`move_file`/`delete_file` 用 `edit.batch`（单批 2~6 项、上限 8 项且 `<4 KB`，禁并发批改）；新建/整文件覆写用 `edit.write`，重命名/安全删除用 `refactor.rename`/`delete`。遇 `tool_blocked_by_mode` 调 `session.planning_mode` 解锁，遇 `tool_out_of_phase` 调 `session.workflow` 推进/停止；扩窗、三连失败熔断与超时核实细则按 `.gortex/edit.md` 执行。
 
 铁律 5：防溢出隔离与 `capabilities` 首错停猜
-触发宿主截断或超长输出落盘（如生成 `output.txt`、`tool-results/`、`tool-output/`、`spillover/`、`artifact` 等临时输出文件）时，直接使用宿主原生只读工具按宿主自身分页上限分段读取落盘文件，不要盲目缩小参数重跑同一 Gortex 查询；仅遇到无落盘文件路径的硬截断（如 `…tokens truncated…`）时，再改用更小 `limit` 或拆查询补查中间缺失内容。
+触发宿主截断或超长输出落盘（如生成 `output.txt`、`tool-results/`、`tool-output/`、`spillover/`、`artifact` 等临时输出文件）时，直接使用宿主原生只读工具按宿主自身分页上限分段读取落盘文件，不要盲目缩小参数重跑同一 Gortex 查询，且后续新的查询仍必须严守常规分片与 52 KB 上限，不得因可读取落盘文件而放肆扩大参数；仅遇到无落盘文件路径的硬截断（如 `…tokens truncated…`）时，再改用更小 `limit` 或拆查询补查中间缺失内容。
 严禁原生读取本地 `mcp/gortex/*.json`；已知接口直接调用不空转 `capabilities`；一旦返回任何参数校验错误，立即停猜并调用一次 `capabilities`，入参 {"domain":"<门面名>","operation":"<操作名>","detail":"schema"} 对照纠偏（同 `domain+operation` 本会话禁重复再查）。
 ---
 零、 工作区与多项目协同中枢 (`workspace` [9] / `workspace_admin` [3])
 1. `workspace` — 工作区只读与导航（冷门面，共 9 个操作）
 > 容器提醒：冷封装门面，全部业务参数（及 `format`/`max_bytes`）放内层 `arguments`；省略 `operation` 服务端默认路由至 `"info"`（非 `"repos"`），务必显式传 `operation`；严禁传 `repo`/`workspace`/`root`/`cwd` 等仓选键（`repos`/`info` 传 `repo` 直接拒绝）。
 完整基准调用模板（工具：`workspace`）：
-  查仓库清单：{"operation":"repos","arguments":{"format":"json"}}
-  查工作区身份：{"operation":"info","arguments":{"format":"json"}}
-  查当前主工程：{"operation":"active_project","arguments":{"format":"json"}}
-  查索引健康：{"operation":"index","arguments":{"format":"json"}}
-  查图谱统计：{"operation":"graph","arguments":{"format":"json"}}
+  查仓库清单：{"operation":"repos","arguments":{"format":"json","max_bytes":52000}}
+  查工作区身份：{"operation":"info","arguments":{"format":"json","max_bytes":52000}}
+  查当前主工程：{"operation":"active_project","arguments":{"format":"json","max_bytes":52000}}
+  查索引健康：{"operation":"index","arguments":{"format":"json","max_bytes":52000}}
+  查图谱统计：{"operation":"graph","arguments":{"format":"json","max_bytes":52000}}
   跨项目查符号：{"operation":"project","arguments":{"project":"my-app","query":"MyService","limit":20}}
-  查工作树检查点：{"operation":"checkouts","arguments":{"family":"my-app","format":"json"}}
+  查工作树检查点：{"operation":"checkouts","arguments":{"family":"my-app","format":"json","max_bytes":52000}}
   查已保存作用域：{"operation":"scopes","arguments":{}}
   查远程代理状态：{"operation":"proxy","arguments":{}}
 `operation` 位置可选参数（全部 9 个）：
@@ -58,10 +54,10 @@
 其他参数位置逐项说明：
   内层 `arguments` 位置参数逐项说明：
     `"format"`（字符串，强制 `"json"`）：Schema 声明于 `repos`、`info`、`active_project`、`index`、`graph`、`checkouts`；`project`、`scopes`、`proxy` Schema 未声明，按严格 Schema 不传。
-    `"max_bytes"`（整数，省略默认 `40000` 字节，传 `0` 退出该轴）：Schema 声明于 `repos`、`info`、`active_project`、`index`、`graph`、`checkouts`；`project`、`scopes`、`proxy` Schema 未声明。
+    `"max_bytes"`（整数，服务端省略默认 `40000` 字节；按 52 KB 上限统一显式传 `52000`，严禁传 `0`）：Schema 声明于 `repos`、`info`、`active_project`、`index`、`graph`、`checkouts`；`project`、`scopes`、`proxy` Schema 未声明。
     `"compact"`（布尔）：仅 `index` 声明此字段；按强制无折叠原则严禁传 `true`（省略或 `false`）。
-    `project` 专属：必填 `project`（目标工程名、每仓 project 标签或已纳管仓前缀，非文件路径）、必填 `query`（符号关键词）、可选 `limit`（默认 `20`，一般 `5~1000`、`<=1000`）。
-    `checkouts` 专属：可选 `family`（按 family ID、graph ID、仓前缀或路径过滤）、`fields`（逗号分隔保留字段如 `"family_id,primary_graph_id,checkouts"`）、`max_tokens`（Token 预算上限）。
+    `project` 专属：必填 `project`（目标工程名、每仓 project 标签或已纳管仓前缀，非文件路径）、必填 `query`（符号关键词）、可选 `limit`（默认 `20`，常规 `10~25`，52 KB 上限 `<=100`，严禁传 `0`）。
+    `checkouts` 专属：可选 `family`（按 family ID、graph ID、仓前缀或路径过滤）、`fields`（逗号分隔保留字段如 `"family_id,primary_graph_id,checkouts"`）、`max_tokens`（Token 预算上限，按需 `<=14800`，严禁传 `0`）。
     `scopes` / `proxy`：无业务入参，传 `{}`。
   顶层严格禁传项：全 9 项严禁传顶层 `output` 与 `repo`/`workspace`/`root`/`cwd` 等仓选键。
 ---
@@ -79,4 +75,4 @@
   `"index"`：全量重建指定仓库图谱索引（必填 `arguments.path` 为仓库绝对路径）。
 
 ---
-> 总结（通用分析与改码主链路）：`workspace.repos` 定仓认前缀 → `search`（`text`/`symbols`/`winnow`）精确定位 → `read`（`source`/`symbols`/`file`）精读未折叠原文 → `relations`（`callers`/`usages`/`dependencies`）核对影响 → `edit`（`file`/`batch`/`write`）/`refactor`（`rename`/`delete`）稳态修改 → 原生编译/测试/`git` 闭环验证；其余 `change`（主力 `impact`/`verify`/`tests`）、`trace`、`analyze` 按任务实际需要自主选用，并严守各门面容器形制、路径前缀与熔断契约。
+> 总结（通用分析与改码主链路）：`workspace.repos` 定仓认前缀 → `search`（`text`/`symbols`/`winnow` 窄化加常规档 `limit`）精确定位 → `read`（优先 `summary`/`source`/`symbols`，必要时 `file` 分片并控在 52 KB 内）精读未折叠原文 → `relations`（`callers`/`usages`/`dependencies`）核对影响 → `edit`（`file`/`batch`/`write`）/`refactor`（`rename`/`delete`）稳态修改 → 原生编译/测试/`git` 闭环验证；其余 `change`（主力 `impact`/`verify`/`tests`）、`trace`、`analyze` 按任务实际需要自主选用，并严守各门面容器形制、路径前缀、52 KB 控量禁 `0` 与熔断契约。
