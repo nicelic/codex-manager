@@ -249,7 +249,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tools::rtk::RtkService::repair_installed_rtk_path();
     });
 
-    // 启动 Gortex 双轨配置守护与 ModTime 协调器
+    // 迁移/同步 Gortex 开关与已 track 项目列表到 exe 同级 config/config.yaml，再启动低耗能守护巡检
+    crate::tools::gortex::GortexService::migrate_and_sync_app_config_on_startup(&state).await;
+    crate::tools::gortex::GortexService::register_app_config_handle(
+        state.config.clone(),
+        state.config_path.clone(),
+    );
+    crate::tools::gortex::GortexService::register_event_sender(state.event_sender.clone());
     crate::tools::gortex::reconcile::start_gortex_watch_enforcer();
 
     info!("正在启动 HTTP 服务器并开始监听请求...");

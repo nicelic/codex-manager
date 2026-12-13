@@ -17,7 +17,10 @@ pub struct PageQuery {
 }
 
 pub async fn get_status() -> impl IntoResponse {
-    Json(GortexService::get_status())
+    let status = tokio::task::spawn_blocking(GortexService::get_status)
+        .await
+        .unwrap_or_else(|_| GortexService::get_status());
+    Json(status)
 }
 
 pub async fn get_releases(
@@ -107,15 +110,16 @@ pub async fn recover() -> impl IntoResponse {
     }
 }
 
-pub async fn register(payload: Option<Json<GortexPlatformActionRequest>>) -> impl IntoResponse {
+pub async fn register(
+    State(state): State<AppState>,
+    payload: Option<Json<GortexPlatformActionRequest>>,
+) -> impl IntoResponse {
     let platform = payload.and_then(|p| p.0.platform).filter(|s| !s.trim().is_empty());
     let platform_ref = platform.as_deref();
-    match GortexService::register_mcp(platform_ref) {
+    match GortexService::register_mcp(platform_ref).await {
         Ok(warnings) => {
-            let msg = match platform_ref {
-                Some(p) => format!("Gortex {} 平台集成配置已注册", p),
-                None => "Gortex 平台集成配置已注册".to_string(),
-            };
+            GortexService::sync_app_state_config(&state).await;
+            let msg = "Gortex 全平台 MCP、内置提示词及已 track 项目提示词已注册（总开关=1）".to_string();
             (
                 StatusCode::OK,
                 Json(json!({
@@ -132,15 +136,16 @@ pub async fn register(payload: Option<Json<GortexPlatformActionRequest>>) -> imp
     }
 }
 
-pub async fn remove(payload: Option<Json<GortexPlatformActionRequest>>) -> impl IntoResponse {
+pub async fn remove(
+    State(state): State<AppState>,
+    payload: Option<Json<GortexPlatformActionRequest>>,
+) -> impl IntoResponse {
     let platform = payload.and_then(|p| p.0.platform).filter(|s| !s.trim().is_empty());
     let platform_ref = platform.as_deref();
-    match GortexService::remove_mcp(platform_ref) {
+    match GortexService::remove_mcp(platform_ref).await {
         Ok(warnings) => {
-            let msg = match platform_ref {
-                Some(p) => format!("Gortex {} 平台集成配置已安全移除", p),
-                None => "Gortex 平台集成配置已安全移除".to_string(),
-            };
+            GortexService::sync_app_state_config(&state).await;
+            let msg = "Gortex 平台与项目级 MCP 及提示词已彻底移除（总开关=0）".to_string();
             (
                 StatusCode::OK,
                 Json(json!({
@@ -178,16 +183,22 @@ pub async fn diagnostics() -> impl IntoResponse {
     Json(GortexService::run_diagnostics())
 }
 
-pub async fn track(Json(payload): Json<GortexTrackRequest>) -> impl IntoResponse {
+pub async fn track(
+    State(state): State<AppState>,
+    Json(payload): Json<GortexTrackRequest>,
+) -> impl IntoResponse {
     match GortexService::track_project(&payload.path).await {
-        Ok(res) => (
-            StatusCode::OK,
-            Json(json!({
-                "message": res.message,
-                "warnings": res.warnings,
-                "success": true
-            })),
-        ),
+        Ok(res) => {
+            GortexService::sync_app_state_config(&state).await;
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "message": res.message,
+                    "warnings": res.warnings,
+                    "success": true
+                })),
+            )
+        }
         Err(err) => (
             StatusCode::BAD_REQUEST,
             Json(json!({ "message": err, "success": false })),
@@ -195,16 +206,22 @@ pub async fn track(Json(payload): Json<GortexTrackRequest>) -> impl IntoResponse
     }
 }
 
-pub async fn untrack(Json(payload): Json<GortexTrackRequest>) -> impl IntoResponse {
+pub async fn untrack(
+    State(state): State<AppState>,
+    Json(payload): Json<GortexTrackRequest>,
+) -> impl IntoResponse {
     match GortexService::untrack_project(&payload.path).await {
-        Ok(res) => (
-            StatusCode::OK,
-            Json(json!({
-                "message": res.message,
-                "warnings": res.warnings,
-                "success": true
-            })),
-        ),
+        Ok(res) => {
+            GortexService::sync_app_state_config(&state).await;
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "message": res.message,
+                    "warnings": res.warnings,
+                    "success": true
+                })),
+            )
+        }
         Err(err) => (
             StatusCode::BAD_REQUEST,
             Json(json!({ "message": err, "success": false })),
@@ -212,16 +229,19 @@ pub async fn untrack(Json(payload): Json<GortexTrackRequest>) -> impl IntoRespon
     }
 }
 
-pub async fn uninstall() -> impl IntoResponse {
-    match GortexService::uninstall() {
-        Ok(res) => (
-            StatusCode::OK,
-            Json(json!({
-                "message": res.message,
-                "warnings": res.warnings,
-                "success": true
-            })),
-        ),
+pub async fn uninstall(State(state): State<AppState>) -> impl IntoResponse {
+    match GortexService::uninstall().await {
+        Ok(res) => {
+            GortexService::sync_app_state_config(&state).await;
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "message": res.message,
+                    "warnings": res.warnings,
+                    "success": true
+                })),
+            )
+        }
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "message": err, "success": false })),

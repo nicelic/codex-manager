@@ -490,7 +490,7 @@ pub fn gortex_register_project_mcp_for_single_agent(
 
     let is_avail = available
         .and_then(|a| a.get(agent).copied())
-        .unwrap_or_else(|| gortex_agent_available(agent));
+        .unwrap_or(true);
     if !is_avail {
         warnings.extend(gortex_remove_project_mcp_for_single_agent(
             executable,
@@ -654,6 +654,86 @@ fn cleanup_empty_rule_parent_dir(rule_path: &Path) {
             let _ = fs::remove_dir(parent);
         }
     }
+}
+
+pub fn ensure_project_gortex_docs_mode(
+    project: &str,
+    install_root: &Path,
+    overwrite_existing: bool,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let project_clean = clean_path_str(project);
+    let proj_path = Path::new(&project_clean);
+    if !proj_path.is_dir() {
+        return vec![format!("项目提示词: 项目目录不存在，已跳过 {}", project_clean)];
+    }
+
+    let gortex_dir = gortex_project_dir(&project_clean);
+    let embedded_docs = gortex_embedded_prompt_docs();
+
+    if !overwrite_existing && gortex_dir.is_dir() {
+        let all_present = embedded_docs
+            .iter()
+            .all(|(name, _)| gortex_dir.join(name).is_file());
+        if all_present {
+            return warnings;
+        }
+    }
+
+    if let Err(e) = fs::create_dir_all(&gortex_dir) {
+        warnings.push(format!("创建 .gortex 目录失败 ({}): {}", gortex_dir.display(), e));
+        return warnings;
+    }
+
+    let mut ownership = match read_gortex_ownership(install_root) {
+        Ok(o) => o,
+        Err(e) => {
+            warnings.push(e);
+            return warnings;
+        }
+    };
+
+    if overwrite_existing {
+        let norm_proj = project_clean.replace('/', "\\").to_ascii_lowercase();
+        ownership.project_prompts.retain(|_, v| {
+            !(v.agent == "gortex-doc"
+                && v.project.replace('/', "\\").to_ascii_lowercase() == norm_proj)
+        });
+    }
+
+    for (name, embedded_bytes) in embedded_docs {
+        let target = gortex_dir.join(&name);
+        if !overwrite_existing && target.is_file() {
+            continue;
+        }
+        if let Some(parent) = target.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if target.exists() {
+            if let Err(e) = fs::remove_file(&target) {
+                warnings.push(format!("删除旧项目提示词 {} 失败: {}", target.display(), e));
+                continue;
+            }
+        }
+        if let Err(e) = fs::write(&target, &embedded_bytes) {
+            warnings.push(format!("写入项目提示词 {} 失败: {}", target.display(), e));
+            continue;
+        }
+        let embedded_fp = gortex_artifact_fingerprint(&embedded_bytes);
+        gortex_project_prompt_record(
+            &mut ownership,
+            "gortex-doc",
+            &project_clean,
+            &target.to_string_lossy(),
+            &embedded_fp,
+        );
+    }
+
+    if let Err(e) = write_gortex_ownership(install_root, &ownership) {
+        warnings.push(e);
+    }
+
+    warnings
 }
 
 pub fn ensure_project_gortex_prompt_docs(project: &str, install_root: &Path) -> Vec<String> {
@@ -1080,6 +1160,66 @@ pub fn mcp_entry_matches_expected_runtime(
     }
 
     true
+}
+
+/// 轻量级存在性检查：判断项目级 MCP 配置文件中是否存在 gortex 项（不校验内容与指纹）。
+pub fn project_mcp_entry_exists(agent: &str, cfg_path: &Path) -> bool {
+    if !cfg_path.is_file() {
+        return false;
+    }
+    let Ok(content) = fs::read_to_string(cfg_path) else {
+        return false;
+    };
+    match agent {
+        "codex" => extract_codex_gortex_section(&content).0.is_some(),
+        "opencode" => parse_jsonc_value(&content)
+            .ok()
+            .and_then(|v| v.get("mcp")?.get("gortex").cloned())
+            .is_some(),
+        "vscode" => parse_jsonc_value(&content)
+            .ok()
+            .and_then(|v| v.get("servers")?.get("gortex").cloned())
+            .is_some(),
+        _ => parse_jsonc_value(&content)
+            .ok()
+            .and_then(|v| v.get("mcpServers")?.get("gortex").cloned())
+            .is_some(),
+    }
+}
+
+/// 轻量级存在性检查：判断项目 Cursor 规则文件是否包含 Gortex 标记。
+pub fn project_cursor_rule_markers_exist(rule_path: &Path) -> bool {
+    if !rule_path.is_file() {
+        return false;
+    }
+    let Ok(data) = fs::read(rule_path) else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&data);
+    match (
+        text.find(super::integrations::GORTEX_RULES_START_MARKER),
+        text.rfind(super::integrations::GORTEX_RULES_END_MARKER),
+    ) {
+        (Some(s), Some(e)) => e >= s,
+        _ => false,
+    }
+}
+
+/// 轻量级存在性检查：判断项目 .git/info/exclude 是否包含 Gortex 受管标记块。
+pub fn project_git_exclude_markers_exist(exclude_path: &Path) -> bool {
+    if !exclude_path.is_file() {
+        return false;
+    }
+    let Ok(content) = fs::read_to_string(exclude_path) else {
+        return false;
+    };
+    match (
+        content.find(GORTEX_GIT_EXCLUDE_START),
+        content.rfind(GORTEX_GIT_EXCLUDE_END),
+    ) {
+        (Some(s), Some(e)) => e >= s,
+        _ => false,
+    }
 }
 
 pub fn inspect_project_gortex_status(project: &str) -> ProjectGortexStatus {

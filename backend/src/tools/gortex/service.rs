@@ -1,18 +1,22 @@
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::{info, warn};
 
+use super::bridge::query_daemon_probe;
 use super::integrations::*;
 use super::ownership::*;
 use super::project_mcp::*;
 use super::reconcile::{
-    ensure_gortex_watch_config, pause_reconcile, read_gortex_config_repo_paths,
-    refresh_watch_enforcer_snapshots, reload_gortex_daemon_async, remove_managed_gortex_yaml,
-    remove_project_from_gortex_config, upsert_project_in_gortex_config,
+    clear_mcp_patrol_snapshots, ensure_gortex_watch_config, invalidate_project_patrol_snapshots,
+    pause_reconcile, read_gortex_config_repo_paths, refresh_watch_enforcer_snapshots,
+    reload_gortex_daemon_async, remove_managed_gortex_yaml, remove_project_from_gortex_config,
+    upsert_project_in_gortex_config, warm_mcp_patrol_snapshots,
 };
 use super::types::*;
 use super::windows::{configure_gortex_path, query_gortex_path_status, remove_owned_gortex_path};
@@ -31,16 +35,111 @@ const GORTEX_EXECUTABLE_NAME: &str = "gortex.exe";
 const GORTEX_WINDOWS_ASSET_NAME: &str = "gortex_windows_amd64.zip";
 const GORTEX_PROCESS_STOP_TIMEOUT: Duration = Duration::from_secs(15);
 const GORTEX_UNTRACK_TIMEOUT: Duration = Duration::from_secs(600);
+const GORTEX_TRACK_TRIGGER_TIMEOUT: Duration = Duration::from_secs(30);
+const GORTEX_QUERY_TIMEOUT: Duration = Duration::from_secs(4);
+const GORTEX_DIAGNOSTICS_TIMEOUT: Duration = Duration::from_secs(15);
+const GORTEX_PENDING_TASK_MAX_AGE_SECS: i64 = 600;
 
 type TrackedStatusCache = (Instant, Vec<GortexProjectInfo>, String, bool, Option<u32>);
 
 static CACHED_VERSION: Mutex<Option<(Instant, String)>> = Mutex::new(None);
 static CACHED_TRACKED_STATUS: Mutex<Option<TrackedStatusCache>> = Mutex::new(None);
+static QUERY_DAEMON_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static ACTIVE_TASK: Mutex<Option<GortexActiveTask>> = Mutex::new(None);
+static PENDING_TASKS: Mutex<Vec<GortexPendingTask>> = Mutex::new(Vec::new());
+static RECENT_UNTRACK_SUPPRESS: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
+static TASK_NOTICE: Mutex<Option<(String, Instant)>> = Mutex::new(None);
 static INSTALLING: Mutex<bool> = Mutex::new(false);
 static GORTEX_LIFECYCLE_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+static APP_CONFIG_HANDLE: OnceLock<(Arc<tokio::sync::RwLock<crate::common::AppConfig>>, PathBuf)> =
+    OnceLock::new();
+static EVENT_SENDER: OnceLock<tokio::sync::broadcast::Sender<serde_json::Value>> = OnceLock::new();
+static CACHED_MCP_ENABLED: AtomicBool = AtomicBool::new(false);
 
-fn gortex_lifecycle_lock() -> &'static tokio::sync::Mutex<()> {
+fn query_daemon_guard() -> &'static Mutex<()> {
+    QUERY_DAEMON_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn unix_timestamp_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
+/// Executes a child command silently with piped output and hard wall-clock timeout.
+/// Uses bounded channel reads after process exit so leaked grandchild pipe handles on Windows cannot hang.
+fn run_command_capture_timeout(
+    executable: &Path,
+    args: &[&str],
+    env_vars: &[(String, String)],
+    timeout: Duration,
+) -> Result<std::process::Output, String> {
+    let mut cmd = new_silent_command(executable);
+    cmd.args(args);
+    for (k, v) in env_vars {
+        cmd.env(k, v);
+    }
+    cmd.stdin(std::process::Stdio::null());
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::piped());
+
+    let mut child = cmd.spawn().map_err(|e| format!("启动命令失败: {}", e))?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let (tx_out, rx_out) = std::sync::mpsc::channel();
+    let (tx_err, rx_err) = std::sync::mpsc::channel();
+
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut out) = stdout_pipe {
+            let _ = out.read_to_end(&mut buf);
+        }
+        let _ = tx_out.send(buf);
+    });
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut err) = stderr_pipe {
+            let _ = err.read_to_end(&mut buf);
+        }
+        let _ = tx_err.send(buf);
+    });
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let stdout = rx_out
+                    .recv_timeout(Duration::from_millis(300))
+                    .unwrap_or_default();
+                let stderr = rx_err
+                    .recv_timeout(Duration::from_millis(300))
+                    .unwrap_or_default();
+                return Ok(std::process::Output {
+                    status,
+                    stdout,
+                    stderr,
+                });
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("命令执行超时（{}秒）", timeout.as_secs()));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("等待命令状态失败: {}", e));
+            }
+        }
+    }
+}
+
+pub fn gortex_lifecycle_lock() -> &'static tokio::sync::Mutex<()> {
     GORTEX_LIFECYCLE_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
@@ -184,7 +283,7 @@ pub fn has_gortex_database_files(install_root: &Path) -> bool {
     false
 }
 
-fn paths_refer_same(a: &str, b: &str) -> bool {
+pub(super) fn paths_refer_same(a: &str, b: &str) -> bool {
     let ca = clean_path_str(a);
     let cb = clean_path_str(b);
     if ca.is_empty() || cb.is_empty() {
@@ -222,7 +321,7 @@ fn paths_refer_same(a: &str, b: &str) -> bool {
     false
 }
 
-fn path_list_contains(list: &[String], target: &str) -> bool {
+pub(super) fn path_list_contains(list: &[String], target: &str) -> bool {
     let clean_target = clean_path_str(target);
     if clean_target.is_empty() {
         return false;
@@ -230,7 +329,7 @@ fn path_list_contains(list: &[String], target: &str) -> bool {
     list.iter().any(|item| paths_refer_same(item, &clean_target))
 }
 
-fn path_matches_any_key(candidate: &str, keys: &[String]) -> bool {
+pub(super) fn path_matches_any_key(candidate: &str, keys: &[String]) -> bool {
     path_list_contains(keys, candidate)
 }
 
@@ -527,26 +626,15 @@ impl GortexService {
         let args_vec: Vec<String> = args.iter().map(|s| s.to_string()).collect();
         let env_vars = Self::get_managed_env_vars(&exe);
 
-        let mut cmd = tokio::process::Command::new(&exe);
-        cmd.args(&args_vec);
-        for (k, v) in env_vars {
-            cmd.env(k, v);
-        }
-        #[cfg(target_os = "windows")]
-        {
-            cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-        }
-        cmd.kill_on_drop(true);
-
-        match tokio::time::timeout(timeout, cmd.output()).await {
-            Ok(Ok(output)) => {
-                let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-                Ok((output.status.success(), stdout, stderr))
-            }
-            Ok(Err(e)) => Err(e.to_string()),
-            Err(_) => Err(format!("命令执行超时（{}秒）", timeout.as_secs())),
-        }
+        tokio::task::spawn_blocking(move || {
+            let arg_refs: Vec<&str> = args_vec.iter().map(|s| s.as_str()).collect();
+            let out = run_command_capture_timeout(&exe, &arg_refs, &env_vars, timeout)?;
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            Ok((out.status.success(), stdout, stderr))
+        })
+        .await
+        .map_err(|e| format!("后台命令执行异常: {}", e))?
     }
 
     pub async fn run_gortex_command_with_timeout(
@@ -624,14 +712,16 @@ impl GortexService {
     }
 
     pub fn query_version(executable: &Path) -> String {
-        let mut lock = CACHED_VERSION.lock().unwrap();
-        if let Some((instant, ref ver)) = *lock {
-            if instant.elapsed() < Duration::from_secs(5) {
-                return ver.clone();
+        {
+            let lock = CACHED_VERSION.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((instant, ref ver)) = *lock {
+                if instant.elapsed() < Duration::from_secs(5) {
+                    return ver.clone();
+                }
             }
         }
 
-        let res = new_silent_command(executable).arg("version").output();
+        let res = run_command_capture_timeout(executable, &["version"], &[], Duration::from_secs(3));
         let version = match res {
             Ok(out) if out.status.success() => {
                 let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -640,7 +730,9 @@ impl GortexService {
             _ => String::new(),
         };
 
-        *lock = Some((Instant::now(), version.clone()));
+        if let Ok(mut lock) = CACHED_VERSION.lock() {
+            *lock = Some((Instant::now(), version.clone()));
+        }
         version
     }
 
@@ -650,11 +742,82 @@ impl GortexService {
         }
     }
 
+    pub fn query_daemon_probe_fast(install_root: &Path) -> Option<super::bridge::DaemonProbeResult> {
+        let sock = install_root.join("run").join("daemon.sock");
+        if !sock.exists() {
+            return None;
+        }
+        query_daemon_probe(&sock).ok()
+    }
+
+    pub fn query_gortex_store_repos(
+        executable: &Path,
+        backend_path: Option<&Path>,
+    ) -> Result<Vec<GortexStoreRepoEntry>, String> {
+        let env_vars = Self::get_managed_env_vars(executable);
+        let backend_str = backend_path.map(|p| p.to_string_lossy().to_string());
+        let out = if let Some(ref bp) = backend_str {
+            run_command_capture_timeout(
+                executable,
+                &["repos", "--json", "--backend-path", bp.as_str()],
+                &env_vars,
+                GORTEX_QUERY_TIMEOUT,
+            )?
+        } else {
+            run_command_capture_timeout(
+                executable,
+                &["repos", "--json"],
+                &env_vars,
+                GORTEX_QUERY_TIMEOUT,
+            )?
+        };
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            return Err(if err.is_empty() { stdout } else { err });
+        }
+        serde_json::from_slice::<Vec<GortexStoreRepoEntry>>(&out.stdout)
+            .map_err(|e| format!("解析 gortex repos JSON 失败: {}", e))
+    }
+
+    pub fn query_gortex_repo_families(executable: &Path) -> Result<Vec<GortexRepoFamily>, String> {
+        let env_vars = Self::get_managed_env_vars(executable);
+        let out = run_command_capture_timeout(
+            executable,
+            &["repos", "families", "--format", "json"],
+            &env_vars,
+            GORTEX_QUERY_TIMEOUT,
+        )?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            return Err(if err.is_empty() { stdout } else { err });
+        }
+        let parsed: GortexFamiliesResponse = serde_json::from_slice(&out.stdout)
+            .map_err(|e| format!("解析 gortex repos families JSON 失败: {}", e))?;
+        Ok(parsed.families)
+    }
+
     pub fn query_daemon_tracked_details(executable: &str) -> (Vec<GortexProjectInfo>, String, bool, Option<u32>) {
-        let mut lock = CACHED_TRACKED_STATUS.lock().unwrap();
-        if let Some((instant, ref list, ref health, alive, daemon_pid)) = *lock {
-            if instant.elapsed() < Duration::from_secs(3) {
-                return (list.clone(), health.clone(), alive, daemon_pid);
+        let prev_snapshot = {
+            let lock = CACHED_TRACKED_STATUS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((instant, ref list, ref health, alive, daemon_pid)) = *lock {
+                if instant.elapsed() < Duration::from_secs(3) {
+                    return (list.clone(), health.clone(), alive, daemon_pid);
+                }
+                Some((list.clone(), health.clone(), alive, daemon_pid))
+            } else {
+                None
+            }
+        };
+
+        let _inflight_guard = query_daemon_guard().lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let lock = CACHED_TRACKED_STATUS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((instant, ref list, ref health, alive, daemon_pid)) = *lock {
+                if instant.elapsed() < Duration::from_secs(3) {
+                    return (list.clone(), health.clone(), alive, daemon_pid);
+                }
             }
         }
 
@@ -666,14 +829,13 @@ impl GortexService {
         let daemon_active;
         let mut resolved_pid = None;
 
-        // 优先使用 Gortex 原生结构化 JSON 状态接口
-        let mut json_cmd = new_silent_command(executable);
-        json_cmd.args(["daemon", "status", "--format", "json"]);
-        for (k, v) in &env_vars {
-            json_cmd.env(k, v);
-        }
-
-        let res = json_cmd.output();
+        // 优先使用带超时保护的 Gortex 原生结构化 JSON 状态接口，绝不持缓存锁执行阻塞命令
+        let res = run_command_capture_timeout(
+            exe_path,
+            &["daemon", "status", "--format", "json"],
+            &env_vars,
+            GORTEX_QUERY_TIMEOUT,
+        );
         match res {
             Ok(out) if out.status.success() => {
                 if let Ok(st) = serde_json::from_slice::<GortexDaemonStatusJsonResponse>(&out.stdout) {
@@ -747,13 +909,12 @@ impl GortexService {
                     daemon_health = "stopped".to_string();
                     daemon_active = false;
                 } else if err_text.contains("unknown --format") || err_text.contains("unknown command") {
-                    // 兜底兼容旧版 gortex：回退至 gortex status 文本解析（注入环境变量）
-                    let mut txt_cmd = new_silent_command(executable);
-                    txt_cmd.arg("status");
-                    for (k, v) in &env_vars {
-                        txt_cmd.env(k, v);
-                    }
-                    if let Ok(txt_out) = txt_cmd.output() {
+                    if let Ok(txt_out) = run_command_capture_timeout(
+                        exe_path,
+                        &["status"],
+                        &env_vars,
+                        GORTEX_QUERY_TIMEOUT,
+                    ) {
                         if txt_out.status.success() {
                             daemon_active = true;
                             let text = String::from_utf8_lossy(&txt_out.stdout);
@@ -777,12 +938,52 @@ impl GortexService {
                 }
             }
             Err(_) => {
-                daemon_health = "stopped".to_string();
-                daemon_active = false;
+                // 超时回退：若进程仍活着或 socket probe 可达，保留上一次有效列表防止 UI 闪烁或空白
+                let install_root = Self::get_install_dir();
+                let (proc_running, proc_starting, pid_opt, _) = Self::get_daemon_detailed_status();
+                if proc_running || proc_starting {
+                    resolved_pid = pid_opt;
+                    if let Some((prev_list, _, _, _)) = prev_snapshot {
+                        if !prev_list.is_empty() {
+                            projects = prev_list;
+                        }
+                    }
+                    if projects.is_empty() {
+                        if let Some(probe) = Self::query_daemon_probe_fast(&install_root) {
+                            for pr in probe.tracked_repos {
+                                let clean = clean_path_str(&pr.path);
+                                if clean.is_empty() {
+                                    continue;
+                                }
+                                projects.push(GortexProjectInfo {
+                                    path: clean,
+                                    name: if pr.name.is_empty() { "project".to_string() } else { pr.name },
+                                    status: if pr.state.is_empty() { "indexing".to_string() } else { pr.state },
+                                    tracked: true,
+                                    in_daemon: true,
+                                    ..Default::default()
+                                });
+                            }
+                        }
+                    }
+                    daemon_active = proc_running;
+                    daemon_health = "indexing".to_string();
+                } else {
+                    daemon_health = "stopped".to_string();
+                    daemon_active = false;
+                }
             }
         }
 
-        *lock = Some((Instant::now(), projects.clone(), daemon_health.clone(), daemon_active, resolved_pid));
+        if let Ok(mut lock) = CACHED_TRACKED_STATUS.lock() {
+            *lock = Some((
+                Instant::now(),
+                projects.clone(),
+                daemon_health.clone(),
+                daemon_active,
+                resolved_pid,
+            ));
+        }
         (projects, daemon_health, daemon_active, resolved_pid)
     }
 
@@ -888,58 +1089,251 @@ impl GortexService {
         details.into_iter().map(|d| d.path).collect()
     }
 
+    pub fn register_app_config_handle(
+        config: Arc<tokio::sync::RwLock<crate::common::AppConfig>>,
+        path: PathBuf,
+    ) {
+        let _ = APP_CONFIG_HANDLE.set((config, path));
+    }
+
+    pub fn app_config_path() -> PathBuf {
+        if let Some((_, p)) = APP_CONFIG_HANDLE.get() {
+            return p.clone();
+        }
+        crate::common::config::default_config_path()
+    }
+
+    pub fn is_mcp_enabled_cached() -> bool {
+        CACHED_MCP_ENABLED.load(Ordering::SeqCst)
+    }
+
+    pub fn is_mcp_enabled() -> bool {
+        let cfg_path = Self::app_config_path();
+        if cfg_path.is_file() {
+            if let Ok(content) = fs::read_to_string(&cfg_path) {
+                if let Ok(val) = serde_yaml::from_str::<serde_yaml::Value>(&content) {
+                    if val
+                        .as_mapping()
+                        .map(|m| m.contains_key(serde_yaml::Value::String("gortex_mcp_enabled".to_string())))
+                        .unwrap_or(false)
+                    {
+                        if let Ok(cfg) = serde_yaml::from_str::<crate::common::AppConfig>(&content) {
+                            let enabled = cfg.is_gortex_mcp_enabled();
+                            CACHED_MCP_ENABLED.store(enabled, Ordering::SeqCst);
+                            return enabled;
+                        }
+                    }
+                }
+            }
+        }
+        let install_root = Self::get_install_dir();
+        let enabled = read_gortex_ownership(&install_root)
+            .map(|o| o.project_mcp_enabled)
+            .unwrap_or(false);
+        CACHED_MCP_ENABLED.store(enabled, Ordering::SeqCst);
+        enabled
+    }
+
+    pub fn set_mcp_enabled(enabled: bool) -> Result<(), String> {
+        let cfg_path = Self::app_config_path();
+        let val = if enabled { 1 } else { 0 };
+        crate::common::config::update_app_config_file(&cfg_path, |cfg| {
+            cfg.gortex_mcp_enabled = val;
+        })?;
+        CACHED_MCP_ENABLED.store(enabled, Ordering::SeqCst);
+        if let Some((lock, _)) = APP_CONFIG_HANDLE.get() {
+            if let Ok(mut guard) = lock.try_write() {
+                guard.gortex_mcp_enabled = val;
+            }
+        }
+        let install_root = Self::get_install_dir();
+        if install_root.is_dir() || gortex_ownership_path(&install_root).is_file() || enabled {
+            if let Ok(mut ownership) = read_gortex_ownership(&install_root) {
+                if ownership.project_mcp_enabled != enabled {
+                    ownership.project_mcp_enabled = enabled;
+                    let _ = write_gortex_ownership(&install_root, &ownership);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn reload_app_config_cache_from_disk() {
+        let cfg_path = Self::app_config_path();
+        if !cfg_path.is_file() {
+            return;
+        }
+        let Ok(content) = fs::read_to_string(&cfg_path) else {
+            return;
+        };
+        let Ok(cfg) = serde_yaml::from_str::<crate::common::AppConfig>(&content) else {
+            return;
+        };
+        let enabled = cfg.is_gortex_mcp_enabled();
+        CACHED_MCP_ENABLED.store(enabled, Ordering::SeqCst);
+        if let Some((lock, _)) = APP_CONFIG_HANDLE.get() {
+            if let Ok(mut guard) = lock.try_write() {
+                guard.gortex_mcp_enabled = cfg.gortex_mcp_enabled;
+                guard.gortex_tracked_projects = cfg.gortex_tracked_projects;
+            }
+        }
+    }
+
+    pub async fn sync_app_state_config(state: &crate::state::AppState) {
+        let enabled = Self::is_mcp_enabled();
+        let tracked = Self::get_tracked_projects();
+        let mut guard = state.config.write().await;
+        guard.gortex_mcp_enabled = if enabled { 1 } else { 0 };
+        guard.gortex_tracked_projects = tracked;
+    }
+
+    fn read_legacy_projects_json_only() -> Vec<String> {
+        let mut clean: Vec<String> = Vec::new();
+        let path = Self::get_project_registry_path();
+        if let Ok(content) = fs::read_to_string(&path) {
+            if let Ok(reg) = serde_json::from_str::<GortexProjectRegistry>(&content) {
+                for p in reg.projects {
+                    let c = clean_path_str(&p);
+                    if !c.is_empty() {
+                        clean.push(c);
+                    }
+                }
+            }
+        }
+        if clean.is_empty() {
+            let legacy = crate::common::config::runtime_config_dir().join("gortex-projects.json");
+            if let Ok(content) = fs::read_to_string(&legacy) {
+                if let Ok(reg) = serde_json::from_str::<GortexProjectRegistry>(&content) {
+                    for p in reg.projects {
+                        let c = clean_path_str(&p);
+                        if !c.is_empty() {
+                            clean.push(c);
+                        }
+                    }
+                }
+            }
+        }
+        clean.sort();
+        clean.dedup();
+        clean
+    }
+
+    pub async fn migrate_and_sync_app_config_on_startup(state: &crate::state::AppState) {
+        let cfg_path = &state.config_path;
+        let (has_enabled_key, has_tracked_key) = if cfg_path.is_file() {
+            fs::read_to_string(cfg_path)
+                .ok()
+                .and_then(|s| serde_yaml::from_str::<serde_yaml::Value>(&s).ok())
+                .and_then(|v| {
+                    v.as_mapping().map(|m| {
+                        (
+                            m.contains_key(serde_yaml::Value::String("gortex_mcp_enabled".to_string())),
+                            m.contains_key(serde_yaml::Value::String("gortex_tracked_projects".to_string())),
+                        )
+                    })
+                })
+                .unwrap_or((false, false))
+        } else {
+            (false, false)
+        };
+
+        let install_root = Self::get_install_dir();
+        let legacy_tracked = if !has_tracked_key {
+            Some(Self::read_legacy_projects_json_only())
+        } else {
+            None
+        };
+        let legacy_enabled = if !has_enabled_key {
+            Some(
+                read_gortex_ownership(&install_root)
+                    .map(|o| if o.project_mcp_enabled { 1 } else { 0 })
+                    .unwrap_or(0),
+            )
+        } else {
+            None
+        };
+
+        if let Ok(updated_cfg) = crate::common::config::update_app_config_file(cfg_path, |cfg| {
+            if let Some(ref t) = legacy_tracked {
+                cfg.gortex_tracked_projects = t.clone();
+            } else {
+                let mut clean: Vec<String> = cfg
+                    .gortex_tracked_projects
+                    .iter()
+                    .map(|p| clean_path_str(p))
+                    .filter(|p| !p.is_empty())
+                    .collect();
+                clean.sort();
+                clean.dedup();
+                cfg.gortex_tracked_projects = clean;
+            }
+            if let Some(e) = legacy_enabled {
+                cfg.gortex_mcp_enabled = e;
+            }
+        }) {
+            let enabled = updated_cfg.is_gortex_mcp_enabled();
+            CACHED_MCP_ENABLED.store(enabled, Ordering::SeqCst);
+            let tracked = updated_cfg.gortex_tracked_projects.clone();
+            {
+                let mut guard = state.config.write().await;
+                guard.gortex_mcp_enabled = updated_cfg.gortex_mcp_enabled;
+                guard.gortex_tracked_projects = tracked.clone();
+            }
+            // 同步一份到 Gortex/config/projects.json（供 gortex-bridge 读取）与 mcp-ownership.json
+            if install_root.is_dir() || Self::get_project_registry_path().is_file() {
+                let reg_path = Self::get_project_registry_path();
+                if let Some(p) = reg_path.parent() {
+                    let _ = fs::create_dir_all(p);
+                }
+                if let Ok(data) = serde_json::to_string_pretty(&GortexProjectRegistry { projects: tracked }) {
+                    let _ = fs::write(&reg_path, format!("{}\n", data));
+                }
+            }
+            if gortex_ownership_path(&install_root).is_file() || enabled {
+                if let Ok(mut ownership) = read_gortex_ownership(&install_root) {
+                    if ownership.project_mcp_enabled != enabled {
+                        ownership.project_mcp_enabled = enabled;
+                        let _ = write_gortex_ownership(&install_root, &ownership);
+                    }
+                }
+            }
+        }
+    }
+
     pub fn get_project_registry_path() -> PathBuf {
         Self::get_install_dir().join("config").join("projects.json")
     }
 
     pub fn get_tracked_projects() -> Vec<String> {
-        let path = Self::get_project_registry_path();
-        if let Ok(content) = fs::read_to_string(&path) {
-            if let Ok(reg) = serde_json::from_str::<GortexProjectRegistry>(&content) {
-                let mut needs_save = false;
-                let mut clean: Vec<String> = Vec::new();
-                for p in reg.projects {
-                    let c = clean_path_str(&p);
-                    if !c.is_empty() {
-                        if c != p {
-                            needs_save = true;
+        let cfg_path = Self::app_config_path();
+        if cfg_path.is_file() {
+            if let Ok(content) = fs::read_to_string(&cfg_path) {
+                if let Ok(val) = serde_yaml::from_str::<serde_yaml::Value>(&content) {
+                    if val
+                        .as_mapping()
+                        .map(|m| m.contains_key(serde_yaml::Value::String("gortex_tracked_projects".to_string())))
+                        .unwrap_or(false)
+                    {
+                        if let Ok(cfg) = serde_yaml::from_str::<crate::common::AppConfig>(&content) {
+                            let mut clean: Vec<String> = cfg
+                                .gortex_tracked_projects
+                                .into_iter()
+                                .map(|p| clean_path_str(&p))
+                                .filter(|p| !p.is_empty())
+                                .collect();
+                            clean.sort();
+                            clean.dedup();
+                            return clean;
                         }
-                        clean.push(c);
                     }
                 }
-                clean.sort();
-                clean.dedup();
-                if needs_save {
-                    let _ = Self::save_tracked_projects(&clean);
-                }
-                return clean;
             }
         }
 
-        // Legacy fallback
-        let legacy = crate::common::config::runtime_config_dir().join("gortex-projects.json");
-        if let Ok(content) = fs::read_to_string(&legacy) {
-            if let Ok(reg) = serde_json::from_str::<GortexProjectRegistry>(&content) {
-                let mut clean: Vec<String> = reg
-                    .projects
-                    .into_iter()
-                    .map(|p| clean_path_str(&p))
-                    .filter(|p| !p.is_empty())
-                    .collect();
-                clean.sort();
-                clean.dedup();
-                return clean;
-            }
-        }
-
-        Vec::new()
+        Self::read_legacy_projects_json_only()
     }
 
     pub fn save_tracked_projects(projects: &[String]) -> Result<(), String> {
-        let path = Self::get_project_registry_path();
-        if let Some(p) = path.parent() {
-            let _ = fs::create_dir_all(p);
-        }
         let mut clean: Vec<String> = projects
             .iter()
             .map(|p| clean_path_str(p))
@@ -948,10 +1342,193 @@ impl GortexService {
         clean.sort();
         clean.dedup();
 
-        let reg = GortexProjectRegistry { projects: clean };
-        let data = serde_json::to_string_pretty(&reg).map_err(|e| format!("序列化项目列表失败: {}", e))?;
-        fs::write(&path, format!("{}\n", data)).map_err(|e| format!("写入项目列表失败: {}", e))?;
+        let cfg_path = Self::app_config_path();
+        crate::common::config::update_app_config_file(&cfg_path, |cfg| {
+            cfg.gortex_tracked_projects = clean.clone();
+        })?;
+        if let Some((lock, _)) = APP_CONFIG_HANDLE.get() {
+            if let Ok(mut guard) = lock.try_write() {
+                guard.gortex_tracked_projects = clean.clone();
+            }
+        }
+
+        let install_root = Self::get_install_dir();
+        let path = Self::get_project_registry_path();
+        if install_root.is_dir() || path.is_file() {
+            if let Some(p) = path.parent() {
+                let _ = fs::create_dir_all(p);
+            }
+            let reg = GortexProjectRegistry { projects: clean };
+            let data = serde_json::to_string_pretty(&reg).map_err(|e| format!("序列化项目列表失败: {}", e))?;
+            fs::write(&path, format!("{}\n", data)).map_err(|e| format!("写入项目列表失败: {}", e))?;
+        }
         Ok(())
+    }
+
+    pub fn register_event_sender(sender: tokio::sync::broadcast::Sender<serde_json::Value>) {
+        let _ = EVENT_SENDER.set(sender);
+    }
+
+    pub fn broadcast_status_update_async() {
+        let Some(sender) = EVENT_SENDER.get().cloned() else {
+            return;
+        };
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        tokio::spawn(async move {
+            let status = tokio::task::spawn_blocking(Self::get_status).await;
+            if let Ok(gortex_data) = status {
+                let event = serde_json::json!({
+                    "type": "status",
+                    "timestamp": chrono::Utc::now().to_rfc3339(),
+                    "gortex": gortex_data,
+                });
+                let _ = sender.send(event);
+            }
+        });
+    }
+
+    pub async fn sync_app_config_handle_from_disk() {
+        let Some((lock, cfg_path)) = APP_CONFIG_HANDLE.get() else {
+            return;
+        };
+        if !cfg_path.is_file() {
+            return;
+        }
+        let Ok(content) = fs::read_to_string(cfg_path) else {
+            return;
+        };
+        let Ok(disk_cfg) = serde_yaml::from_str::<crate::common::AppConfig>(&content) else {
+            return;
+        };
+        let enabled = disk_cfg.is_gortex_mcp_enabled();
+        CACHED_MCP_ENABLED.store(enabled, Ordering::SeqCst);
+        let mut guard = lock.write().await;
+        guard.gortex_mcp_enabled = disk_cfg.gortex_mcp_enabled;
+        guard.gortex_tracked_projects = disk_cfg.gortex_tracked_projects;
+    }
+
+    pub fn upsert_pending_task(path: &str, action: &str, message: Option<String>) {
+        let clean = clean_path_str(path);
+        if clean.is_empty() {
+            return;
+        }
+        let mut lock = PENDING_TASKS.lock().unwrap_or_else(|e| e.into_inner());
+        lock.retain(|t| !paths_refer_same(&t.path, &clean));
+        lock.push(GortexPendingTask {
+            path: clean,
+            action: action.to_string(),
+            started_at_unix: unix_timestamp_now(),
+            message,
+        });
+    }
+
+    pub fn remove_pending_task(path: &str, expected_action: Option<&str>) {
+        let mut lock = PENDING_TASKS.lock().unwrap_or_else(|e| e.into_inner());
+        lock.retain(|t| {
+            let same_path = paths_refer_same(&t.path, path);
+            let same_action = expected_action.map(|a| t.action == a).unwrap_or(true);
+            !(same_path && same_action)
+        });
+    }
+
+    pub fn get_pending_tasks() -> Vec<GortexPendingTask> {
+        let now = unix_timestamp_now();
+        let mut lock = PENDING_TASKS.lock().unwrap_or_else(|e| e.into_inner());
+        lock.retain(|t| now.saturating_sub(t.started_at_unix) < GORTEX_PENDING_TASK_MAX_AGE_SECS * 2);
+        lock.clone()
+    }
+
+    pub fn has_pending_tasks() -> bool {
+        let lock = PENDING_TASKS.lock().unwrap_or_else(|e| e.into_inner());
+        !lock.is_empty()
+    }
+
+    pub fn is_path_pending_action(path: &str, action: &str) -> bool {
+        let lock = PENDING_TASKS.lock().unwrap_or_else(|e| e.into_inner());
+        lock.iter()
+            .any(|t| t.action == action && paths_refer_same(&t.path, path))
+    }
+
+    pub fn mark_untrack_suppressed(keys: &[String], ttl: Duration) {
+        let deadline = Instant::now() + ttl;
+        let now = Instant::now();
+        let mut lock = RECENT_UNTRACK_SUPPRESS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let map = lock.get_or_insert_with(HashMap::new);
+        map.retain(|_, exp| *exp > now);
+        for key in keys {
+            let clean = clean_path_str(key);
+            if !clean.is_empty() {
+                map.insert(clean.to_ascii_lowercase(), deadline);
+            }
+        }
+    }
+
+    pub fn clear_untrack_suppress(path: &str) {
+        let mut lock = RECENT_UNTRACK_SUPPRESS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(ref mut map) = *lock {
+            map.retain(|k, _| !paths_refer_same(k, path));
+        }
+    }
+
+    pub fn is_untrack_suppressed(path: &str) -> bool {
+        if Self::is_path_pending_action(path, "untracking") {
+            return true;
+        }
+        let now = Instant::now();
+        let mut lock = RECENT_UNTRACK_SUPPRESS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(ref mut map) = *lock {
+            map.retain(|_, exp| *exp > now);
+            return map.keys().any(|k| paths_refer_same(k, path));
+        }
+        false
+    }
+
+    pub fn active_untrack_suppress_keys() -> Vec<String> {
+        let now = Instant::now();
+        let mut keys = Vec::new();
+        {
+            let mut lock = RECENT_UNTRACK_SUPPRESS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(ref mut map) = *lock {
+                map.retain(|_, exp| *exp > now);
+                keys.extend(map.keys().cloned());
+            }
+        }
+        {
+            let lock = PENDING_TASKS.lock().unwrap_or_else(|e| e.into_inner());
+            for t in lock.iter() {
+                if t.action == "untracking" && !path_list_contains(&keys, &t.path) {
+                    keys.push(t.path.clone());
+                }
+            }
+        }
+        keys
+    }
+
+    pub fn set_task_notice(msg: Option<String>) {
+        let mut lock = TASK_NOTICE.lock().unwrap_or_else(|e| e.into_inner());
+        *lock = msg.map(|m| (m, Instant::now() + Duration::from_secs(20)));
+    }
+
+    pub fn get_task_notice() -> Option<String> {
+        let now = Instant::now();
+        let mut lock = TASK_NOTICE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((ref msg, exp)) = *lock {
+            if exp > now {
+                return Some(msg.clone());
+            }
+            *lock = None;
+        }
+        None
     }
 
     pub fn set_active_task(path: &str, action: &str) {
@@ -1122,6 +1699,8 @@ impl GortexService {
         let config_paths = read_gortex_config_repo_paths(&config_path);
         let local_tracked = Self::get_tracked_projects();
         let active_task = Self::get_active_task();
+        let pending_tasks = Self::get_pending_tasks();
+        let task_notice = Self::get_task_notice();
         let mut tracked_details = build_gortex_project_infos(
             daemon_projs,
             &config_paths,
@@ -1130,6 +1709,32 @@ impl GortexService {
             starting,
             active_task.as_ref(),
         );
+        for task in &pending_tasks {
+            if task.action == "tracking" {
+                if let Some(existing) = tracked_details
+                    .iter_mut()
+                    .find(|d| paths_refer_same(&d.path, &task.path))
+                {
+                    existing.tracked = true;
+                    existing.is_external = false;
+                    if existing.status == "unindexed" || existing.status == "stopped" {
+                        existing.status = "indexing".to_string();
+                    }
+                } else {
+                    tracked_details.push(GortexProjectInfo {
+                        path: task.path.clone(),
+                        name: project_display_name(&task.path),
+                        status: "indexing".to_string(),
+                        is_external: false,
+                        tracked: true,
+                        in_config: path_list_contains(&config_paths, &task.path),
+                        in_daemon: false,
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+        tracked_details.sort_by_key(|a| a.path.to_lowercase());
         let tracked_projects: Vec<String> = tracked_details.iter().map(|d| d.path.clone()).collect();
 
         let mut per_project_statuses = Vec::new();
@@ -1252,14 +1857,20 @@ impl GortexService {
             }
         }
         project_mcp_projects.sort();
-        let project_mcp_enabled = ownership.project_mcp_enabled;
+        let mcp_enabled = Self::is_mcp_enabled();
+        let project_mcp_enabled = mcp_enabled;
         let legacy_global_prompt_present = has_legacy_global_prompt_artifacts(&install_root);
-
-        let integration_present = codex_configured || claude_configured || cursor_configured || copilot_configured
+        let any_project_yaml_present = tracked_details
+            .iter()
+            .any(|p| p.tracked && !p.is_external && Path::new(&p.path).join(".gortex.yaml").is_file());
+        let has_mcp_artifacts = codex_configured || claude_configured || cursor_configured || copilot_configured
             || opencode_configured || antigravity_configured || gemini_configured
             || codex_prompt || claude_prompt || cursor_prompt || copilot_prompt || opencode_prompt || antigravity_prompt || gemini_prompt
-            || gortex_dir_ready_count > 0 || !project_mcp_projects.is_empty() || project_mcp_enabled || legacy_global_prompt_present
-            || user_path || system_path || !tracked_projects.is_empty() || !ownership.platforms.is_empty() || !ownership.artifacts.is_empty() || !ownership.project_prompts.is_empty();
+            || gortex_dir_ready_count > 0 || !project_mcp_projects.is_empty() || any_project_yaml_present
+            || legacy_global_prompt_present || !ownership.platforms.is_empty()
+            || !ownership.project_mcp.is_empty() || !ownership.project_prompts.is_empty() || !ownership.artifacts.is_empty();
+
+        let integration_present = has_mcp_artifacts || mcp_enabled || user_path || system_path || !tracked_projects.is_empty();
 
         let activation_state = if running {
             "running".to_string()
@@ -1376,6 +1987,8 @@ impl GortexService {
             tracked_details: Some(tracked_details),
             daemon_health: Some(daemon_health),
             project_mcp_enabled,
+            mcp_enabled,
+            has_mcp_artifacts,
             project_mcp_projects: Some(project_mcp_projects),
             project_prompt_ready_count,
             project_prompt_total_count,
@@ -1384,6 +1997,8 @@ impl GortexService {
             default_project,
             integration_present,
             active_task,
+            pending_tasks,
+            task_notice,
             message,
             takeover_state,
             mcp_client_count,
@@ -1632,18 +2247,22 @@ impl GortexService {
 
     fn wait_for_daemon_ready(exe: &Path) -> Result<(), String> {
         let exe_str = exe.to_string_lossy().to_string();
+        let install_root = Self::get_install_dir();
         let deadline = Instant::now() + Duration::from_secs(60);
         while Instant::now() < deadline {
+            if Self::query_daemon_probe_fast(&install_root).is_some() {
+                return Ok(());
+            }
             Self::clear_tracked_status_cache();
             let (_, health, alive, _) = Self::query_daemon_tracked_details(&exe_str);
-            if alive && health == "serving" {
+            if alive && (health == "serving" || health == "indexing") {
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(300));
         }
 
         let (_, health, alive, _) = Self::query_daemon_tracked_details(&exe_str);
-        if alive || health == "indexing" {
+        if alive || health == "indexing" || Self::query_daemon_probe_fast(&install_root).is_some() {
             Ok(())
         } else {
             Err("启动 Gortex daemon 超时，请检查 run/daemon.log 或 run/daemon.stderr.log".to_string())
@@ -1732,7 +2351,7 @@ impl GortexService {
         Ok(())
     }
 
-    fn cleanup_project_gortex_artifacts(
+    pub(super) fn cleanup_project_gortex_artifacts(
         exe_str: &str,
         target_keys: &[String],
         install_root: &Path,
@@ -1762,60 +2381,34 @@ impl GortexService {
         }
     }
 
-    fn provision_project_gortex_artifacts(
+    pub(super) fn provision_project_gortex_artifacts(
         project: &str,
         exe_str: &str,
         install_root: &Path,
-        available: &BTreeMap<String, bool>,
+        overwrite_docs: bool,
         warnings: &mut Vec<String>,
     ) {
         if let Err(e) = ensure_gortex_watch_config(project) {
             warnings.push(format!("自动监视配置: {}", e));
         }
-        let cursor_available = available.get("cursor").copied().unwrap_or(false);
-        warnings.extend(ensure_project_gortex_prompt_docs_with_cursor(
+        warnings.extend(ensure_project_gortex_docs_mode(
             project,
             install_root,
-            cursor_available,
+            overwrite_docs,
         ));
+        warnings.extend(upsert_project_cursor_rule_owned(project, install_root));
         warnings.extend(gortex_register_project_mcp_for_project(
             project,
             exe_str,
             install_root,
-            Some(available),
+            None,
         ));
         if let Err(e) = sync_project_git_exclude(project, false) {
             warnings.push(format!(".git/info/exclude: {}", e));
         }
     }
 
-    fn agent_global_mcp_configured(agent: &str) -> bool {
-        let Some(p) = gortex_config_path(agent) else {
-            return false;
-        };
-        let Ok(content) = fs::read_to_string(&p) else {
-            return false;
-        };
-        match agent {
-            "codex" => extract_codex_gortex_section(&content).0.is_some(),
-            "opencode" => parse_jsonc_value(&content)
-                .ok()
-                .and_then(|v| v.get("mcp")?.get("gortex").cloned())
-                .is_some(),
-            _ => parse_jsonc_value(&content)
-                .ok()
-                .and_then(|v| v.get("mcpServers")?.get("gortex").cloned())
-                .is_some(),
-        }
-    }
 
-    fn should_preserve_shared_gemini_prompt(removing_agent: &str) -> bool {
-        match removing_agent {
-            "antigravity" => Self::agent_global_mcp_configured("gemini"),
-            "gemini" => Self::agent_global_mcp_configured("antigravity"),
-            _ => false,
-        }
-    }
 
     fn remove_global_mcp_config_only(
         agent: &str,
@@ -1845,27 +2438,26 @@ impl GortexService {
         crate::tools::gortex::legacy_hook_cleaner::clean_legacy_gortex_hooks_for_agent(agent, install_root);
     }
 
-    fn remove_global_mcp_for_agent(agent: &str, install_root: &Path, warnings: &mut Vec<String>) {
-        Self::remove_global_mcp_config_only(agent, install_root, warnings);
-        if !Self::should_preserve_shared_gemini_prompt(agent) {
+    fn unique_all_global_prompt_paths() -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+        for agent in GORTEX_AGENTS {
             for p in gortex_prompt_paths(agent) {
-                if let Err(e) = remove_gortex_prompt(&p, "") {
-                    warnings.push(format!("{} 全局提示词 ({}): {}", agent, p.display(), e));
+                let key = clean_path_str(&p.to_string_lossy()).to_ascii_lowercase();
+                if seen.insert(key) {
+                    out.push(p);
                 }
             }
         }
+        out
     }
 
-    fn register_global_mcp_for_agent(
+    fn register_global_mcp_config_only(
         agent: &str,
         install_root: &Path,
         exe_str: &str,
-        available: &BTreeMap<String, bool>,
         warnings: &mut Vec<String>,
     ) {
-        if !available.get(agent).copied().unwrap_or(false) {
-            return;
-        }
         Self::remove_global_mcp_config_only(agent, install_root, warnings);
         match agent {
             "codex" => {
@@ -1887,162 +2479,111 @@ impl GortexService {
                 }
             }
         }
-        let builtin_body = gortex_builtin_prompt_body();
-        for p in gortex_prompt_paths(agent) {
-            if let Err(e) = upsert_gortex_prompt(&p, builtin_body) {
-                warnings.push(format!("{} 全局提示词 ({}): {}", agent, p.display(), e));
-            }
-        }
     }
 
-    fn remove_single_platform_internal(
-        agent: &str,
-        install_root: &Path,
-        exe_str: &str,
-        warnings: &mut Vec<String>,
-    ) {
-        let tracked = Self::get_tracked_projects();
-        for proj in &tracked {
-            warnings.extend(gortex_remove_project_mcp_for_single_agent(
-                exe_str,
-                proj,
-                agent,
-                install_root,
-            ));
-            if agent == "cursor" {
-                warnings.extend(remove_project_cursor_rule_owned(proj, install_root));
+    pub async fn register_mcp(_platform: Option<&str>) -> Result<Vec<String>, String> {
+        let _op_guard = gortex_lifecycle_lock().lock().await;
+        let (warnings, need_reload) = tokio::task::spawn_blocking(move || -> Result<(Vec<String>, bool), String> {
+            let _pause_guard = pause_reconcile();
+            let exe = Self::get_executable_path();
+            if !exe.is_file() {
+                return Err("未检测到受管 Gortex，请先安装到同级目录".to_string());
             }
-        }
-        Self::remove_global_mcp_for_agent(agent, install_root, warnings);
+            let exe_str = exe.to_string_lossy().to_string();
+            let install_root = Self::get_install_dir();
+            let config_path = install_root.join("config").join("gortex").join("config.yaml");
 
-        let any_global_left = GORTEX_AGENTS
-            .iter()
-            .any(|a| Self::agent_global_mcp_configured(a));
-        if let Ok(mut ownership) = read_gortex_ownership(install_root) {
-            if ownership.project_mcp_enabled && !any_global_left && ownership.project_mcp.is_empty() {
-                ownership.project_mcp_enabled = false;
-                let _ = write_gortex_ownership(install_root, &ownership);
-            }
-        }
-    }
+            Self::set_mcp_enabled(true)?;
 
-    fn register_single_platform_internal(
-        agent: &str,
-        install_root: &Path,
-        exe_str: &str,
-        available: &BTreeMap<String, bool>,
-        warnings: &mut Vec<String>,
-    ) {
-        if !available.get(agent).copied().unwrap_or(false) {
-            warnings.push(format!("{} 未检测到全局配置，已跳过全局 MCP 与提示词注册", agent));
-            return;
-        }
-        Self::register_global_mcp_for_agent(agent, install_root, exe_str, available, warnings);
+            let mut warnings = Vec::new();
+            cleanup_legacy_global_prompts(&install_root);
+            let _ = crate::tools::gortex::legacy_hook_cleaner::clean_all_legacy_gortex_hooks(&install_root);
 
-        let tracked = Self::get_tracked_projects();
-        for proj in &tracked {
-            if let Err(e) = ensure_gortex_watch_config(proj) {
-                warnings.push(format!("自动监视配置: {}", e));
-            }
-            let keep_cursor_rule = available.get("cursor").copied().unwrap_or(false)
-                && (agent == "cursor" || Self::agent_global_mcp_configured("cursor"));
-            warnings.extend(ensure_project_gortex_prompt_docs_with_cursor(
-                proj,
-                install_root,
-                keep_cursor_rule,
-            ));
-            warnings.extend(gortex_register_project_mcp_for_single_agent(
-                proj,
-                agent,
-                exe_str,
-                install_root,
-                Some(available),
-            ));
-            if let Err(e) = sync_project_git_exclude(proj, false) {
-                warnings.push(format!(".git/info/exclude: {}", e));
-            }
-        }
-        if !tracked.is_empty() && Self::get_daemon_status().0 {
-            reload_gortex_daemon_async();
-        }
-    }
-
-    pub fn register_mcp(platform: Option<&str>) -> Result<Vec<String>, String> {
-        let exe = Self::get_executable_path();
-        let exe_str = exe.to_string_lossy().to_string();
-        let install_root = Self::get_install_dir();
-
-        let mut warnings = Vec::new();
-        cleanup_legacy_global_prompts(&install_root);
-
-        let available = gortex_detected_mcp_agents();
-
-        if let Some(agent) = platform {
-            let agent_clean = agent.trim().to_lowercase();
-            if !GORTEX_AGENTS.contains(&agent_clean.as_str()) {
-                return Err(format!("未知的平台标识: {}", agent));
-            }
-            Self::register_single_platform_internal(
-                &agent_clean,
-                &install_root,
-                &exe_str,
-                &available,
-                &mut warnings,
-            );
-        } else {
+            // 1. 全 7 个平台：先删后建，确保干净重装
             for agent in GORTEX_AGENTS {
-                Self::register_global_mcp_for_agent(
-                    agent,
-                    &install_root,
-                    &exe_str,
-                    &available,
-                    &mut warnings,
-                );
+                Self::register_global_mcp_config_only(agent, &install_root, &exe_str, &mut warnings);
             }
 
-            let mut ownership = read_gortex_ownership(&install_root)?;
-            ownership.project_mcp_enabled = true;
-            let _ = write_gortex_ownership(&install_root, &ownership);
+            // 2. 全平台全局内置提示词：先删块再重新写入
+            let builtin_body = gortex_builtin_prompt_body();
+            for p in Self::unique_all_global_prompt_paths() {
+                if let Err(e) = remove_gortex_prompt(&p, "") {
+                    warnings.push(format!("清理全局提示词 ({}): {}", p.display(), e));
+                }
+                if let Err(e) = upsert_gortex_prompt(&p, builtin_body) {
+                    warnings.push(format!("写入全局提示词 ({}): {}", p.display(), e));
+                }
+            }
 
+            // 3. 全部已 track 项目：先删后建部署项目级 .gortex、.gortex.yaml、项目级 MCP 与规则
             let tracked = Self::get_tracked_projects();
             for proj in &tracked {
+                if !Path::new(proj).is_dir() {
+                    warnings.push(format!("项目目录不存在，已跳过 {}", proj));
+                    continue;
+                }
+                Self::cleanup_project_gortex_artifacts(
+                    &exe_str,
+                    std::slice::from_ref(proj),
+                    &install_root,
+                    true,
+                    &mut warnings,
+                );
                 Self::provision_project_gortex_artifacts(
                     proj,
                     &exe_str,
                     &install_root,
-                    &available,
+                    true,
                     &mut warnings,
                 );
             }
 
-            if !tracked.is_empty() && Self::get_daemon_status().0 {
-                reload_gortex_daemon_async();
-            }
-            info!("已完成全局与项目级 Gortex MCP 及 .gortex 提示词目录注册");
-        }
+            refresh_watch_enforcer_snapshots(&config_path, &Self::get_project_registry_path());
+            warm_mcp_patrol_snapshots(&tracked);
 
+            let need_reload = !tracked.is_empty() && Self::get_daemon_status().0;
+            info!("已完成全局全平台与已 track 项目级 Gortex MCP 及提示词注册（总开关=1）");
+            Ok((warnings, need_reload))
+        })
+        .await
+        .map_err(|e| format!("注册任务执行失败: {}", e))??;
+
+        if need_reload {
+            reload_gortex_daemon_async();
+        }
         Ok(warnings)
     }
 
-    pub fn remove_mcp(platform: Option<&str>) -> Result<Vec<String>, String> {
-        let exe = Self::get_executable_path();
-        let exe_str = exe.to_string_lossy().to_string();
-        let install_root = Self::get_install_dir();
+    pub async fn remove_mcp(_platform: Option<&str>) -> Result<Vec<String>, String> {
+        let _op_guard = gortex_lifecycle_lock().lock().await;
+        let (warnings, need_reload) = tokio::task::spawn_blocking(move || -> Result<(Vec<String>, bool), String> {
+            let _pause_guard = pause_reconcile();
+            let exe = Self::get_executable_path();
+            let exe_str = exe.to_string_lossy().to_string();
+            let install_root = Self::get_install_dir();
+            let config_path = install_root.join("config").join("gortex").join("config.yaml");
 
-        let mut warnings = Vec::new();
-        cleanup_legacy_global_prompts(&install_root);
+            // 第一时间关闭总开关并清空巡检快照
+            Self::set_mcp_enabled(false)?;
+            clear_mcp_patrol_snapshots();
 
-        if let Some(agent) = platform {
-            let agent_clean = agent.trim().to_lowercase();
-            if !GORTEX_AGENTS.contains(&agent_clean.as_str()) {
-                return Err(format!("未知的平台标识: {}", agent));
-            }
-            Self::remove_single_platform_internal(&agent_clean, &install_root, &exe_str, &mut warnings);
-        } else {
+            let mut warnings = Vec::new();
+            cleanup_legacy_global_prompts(&install_root);
+            let _ = crate::tools::gortex::legacy_hook_cleaner::clean_all_legacy_gortex_hooks(&install_root);
+
+            // 1. 全 7 个平台全局 MCP（Codex 仅删 [mcp_servers.gortex]，保留两项输入大小限制参数）
             for agent in GORTEX_AGENTS {
-                Self::remove_global_mcp_for_agent(agent, &install_root, &mut warnings);
+                Self::remove_global_mcp_config_only(agent, &install_root, &mut warnings);
             }
 
+            // 2. 无条件移除所有全局内置提示词块（包含共享的 GEMINI.md）
+            for p in Self::unique_all_global_prompt_paths() {
+                if let Err(e) = remove_gortex_prompt(&p, "") {
+                    warnings.push(format!("移除全局提示词 ({}): {}", p.display(), e));
+                }
+            }
+
+            // 3. 彻底移除所有已 track 与曾受管项目的 .gortex、.gortex.yaml、项目级 MCP、Cursor 规则与 git exclude
             let ownership_snapshot = read_gortex_ownership(&install_root).unwrap_or_default();
             let mut targets = Self::get_tracked_projects();
             for owned_proj in gortex_all_projects_from_ownership(&ownership_snapshot) {
@@ -2054,15 +2595,33 @@ impl GortexService {
                 &exe_str,
                 &targets,
                 &install_root,
-                false,
+                true,
                 &mut warnings,
             );
 
-            let mut ownership = read_gortex_ownership(&install_root).unwrap_or_default();
-            ownership.project_mcp_enabled = false;
-            let _ = write_gortex_ownership(&install_root, &ownership);
-        }
+            // 4. 清空 MCP/提示词归属账本（保留 PATH 归属）
+            if let Ok(mut ownership) = read_gortex_ownership(&install_root) {
+                ownership.platforms.clear();
+                ownership.project_mcp.clear();
+                ownership.project_prompts.clear();
+                ownership.artifacts.clear();
+                ownership.project_mcp_enabled = false;
+                let _ = write_gortex_ownership(&install_root, &ownership);
+            }
 
+            refresh_watch_enforcer_snapshots(&config_path, &Self::get_project_registry_path());
+            clear_mcp_patrol_snapshots();
+
+            let need_reload = !targets.is_empty() && Self::get_daemon_status().0;
+            info!("已全面移除全平台及项目级 Gortex MCP 与提示词（总开关=0，已保留 Codex 大小参数与 track 列表）");
+            Ok((warnings, need_reload))
+        })
+        .await
+        .map_err(|e| format!("移除任务执行失败: {}", e))??;
+
+        if need_reload {
+            reload_gortex_daemon_async();
+        }
         Ok(warnings)
     }
 
@@ -2082,34 +2641,34 @@ impl GortexService {
 
         let env_vars = Self::get_managed_env_vars(&exe);
 
-        let mut doc_cmd = new_silent_command(&exe);
-        doc_cmd.args(["doctor", "--json"]);
-        for (k, v) in &env_vars {
-            doc_cmd.env(k, v);
-        }
-        let doctor_res = doc_cmd.output();
+        let doctor_res = run_command_capture_timeout(
+            &exe,
+            &["doctor", "--json"],
+            &env_vars,
+            GORTEX_DIAGNOSTICS_TIMEOUT,
+        );
         let (doctor_ok, doctor_output, doctor_error) = match doctor_res {
             Ok(out) => (
                 out.status.success(),
                 String::from_utf8_lossy(&out.stdout).to_string(),
                 String::from_utf8_lossy(&out.stderr).to_string(),
             ),
-            Err(e) => (false, String::new(), e.to_string()),
+            Err(e) => (false, String::new(), e),
         };
 
-        let mut st_cmd = new_silent_command(&exe);
-        st_cmd.arg("status");
-        for (k, v) in &env_vars {
-            st_cmd.env(k, v);
-        }
-        let status_res = st_cmd.output();
+        let status_res = run_command_capture_timeout(
+            &exe,
+            &["status"],
+            &env_vars,
+            GORTEX_DIAGNOSTICS_TIMEOUT,
+        );
         let (status_ok, status_output, status_error) = match status_res {
             Ok(out) => (
                 out.status.success(),
                 String::from_utf8_lossy(&out.stdout).to_string(),
                 String::from_utf8_lossy(&out.stderr).to_string(),
             ),
-            Err(e) => (false, String::new(), e.to_string()),
+            Err(e) => (false, String::new(), e),
         };
 
         GortexDiagnosticsResponse {
@@ -2132,18 +2691,64 @@ impl GortexService {
 
         let canonical = canonicalize_clean(p).map_err(|e| format!("解析路径失败: {}", e))?;
         let clean_path = clean_path_str(&canonical.to_string_lossy());
+        let _exe = Self::get_managed_executable_path()
+            .ok_or_else(|| "未检测到受管 Gortex，请先安装到同级目录".to_string())?;
 
-        let _op_guard = gortex_lifecycle_lock().lock().await;
-        let _pause_guard = pause_reconcile();
-        Self::set_active_task(&clean_path, "track");
+        if Self::is_path_pending_action(&clean_path, "tracking") {
+            return Ok(GortexOperationResponse {
+                message: format!("该项目正在后台 track 建图中，将通过定时巡检自动确认完成: {}", clean_path),
+                warnings: None,
+            });
+        }
+
+        Self::clear_untrack_suppress(&clean_path);
+        Self::set_task_notice(None);
+        Self::upsert_pending_task(
+            &clean_path,
+            "tracking",
+            Some("正在触发 Gortex track，等待数据库与 daemon 建图确认...".to_string()),
+        );
         Self::clear_tracked_status_cache();
-        let res = Self::track_project_inner(&clean_path).await;
-        Self::clear_tracked_status_cache();
-        Self::clear_active_task();
-        res
+
+        let task_path = clean_path.clone();
+        tokio::spawn(async move {
+            Self::execute_track_trigger_background(&task_path).await;
+        });
+        Self::broadcast_status_update_async();
+
+        Ok(GortexOperationResponse {
+            message: "已触发 Gortex track，正在后台建图并将通过定时巡检自动确认完成。".to_string(),
+            warnings: None,
+        })
     }
 
-    async fn track_project_inner(clean_path: &str) -> Result<GortexOperationResponse, String> {
+    async fn execute_track_trigger_background(clean_path: &str) {
+        let trigger_res = {
+            let _op_guard = gortex_lifecycle_lock().lock().await;
+            if !Self::is_path_pending_action(clean_path, "tracking") {
+                return;
+            }
+            Self::track_project_inner(clean_path).await
+        };
+
+        match trigger_res {
+            Ok(()) => {
+                // 立即尝试一次状态核验；若小项目已建图完毕可当场收口，否则交由 2s 轮询自动确认
+                let _ = super::reconcile::reconcile_tracks_once().await;
+                Self::clear_tracked_status_cache();
+                Self::broadcast_status_update_async();
+            }
+            Err(err) => {
+                warn!("[Gortex Track] 后台触发失败 ({}): {}", clean_path, err);
+                Self::remove_pending_task(clean_path, Some("tracking"));
+                Self::set_task_notice(Some(err));
+                Self::clear_tracked_status_cache();
+                Self::broadcast_status_update_async();
+            }
+        }
+    }
+
+    async fn track_project_inner(clean_path: &str) -> Result<(), String> {
         let exe = Self::get_managed_executable_path()
             .ok_or_else(|| "未检测到受管 Gortex，请先安装到同级目录".to_string())?;
         let install_root = Self::get_install_dir();
@@ -2152,19 +2757,40 @@ impl GortexService {
 
         let (running, _) = Self::get_daemon_status();
         if !running {
-            Self::start_daemon()?;
+            let exe_clone = exe.clone();
+            tokio::task::spawn_blocking(move || {
+                let (alive_now, _) = Self::get_daemon_status();
+                if alive_now {
+                    return Ok(());
+                }
+                let pids = find_all_process_ids(GORTEX_EXECUTABLE_NAME);
+                if !pids.is_empty() {
+                    if let Some(state) = Self::read_daemon_state() {
+                        let phase = state.startup_phase.unwrap_or_default();
+                        if (phase == "migrating" || phase == "opening_store" || phase == "starting")
+                            && state.pid.map(is_pid_alive).unwrap_or(false)
+                        {
+                            return Self::wait_for_daemon_ready(&exe_clone);
+                        }
+                    }
+                    let _ = Self::stop_all_processes(GORTEX_PROCESS_STOP_TIMEOUT);
+                    Self::clear_runtime_files(&Self::get_install_dir());
+                    Self::clear_tracked_status_cache();
+                    invalidate_process_cache();
+                }
+                Self::spawn_daemon_process(&exe_clone)?;
+                Self::wait_for_daemon_ready(&exe_clone)
+            })
+            .await
+            .map_err(|e| format!("启动 Gortex daemon 失败: {}", e))??;
         }
 
-        info!("Starting gortex track on {}", clean_path);
-
-        let mut warnings = Vec::new();
-        if let Err(e) = ensure_gortex_watch_config(clean_path) {
-            warnings.push(format!("自动监视配置: {}", e));
-        }
+        info!("Triggering gortex track on {}", clean_path);
 
         let track_keys = vec![clean_path.to_string()];
+        // 不传 --wait，只触发登记并让 daemon 在后台异步建图，由定时巡检从 API/数据库确认完成
         let track_res = Self::run_gortex_cli_capture(
-            Duration::from_secs(60),
+            GORTEX_TRACK_TRIGGER_TIMEOUT,
             &exe,
             &["track", clean_path],
         )
@@ -2179,7 +2805,14 @@ impl GortexService {
                     && daemon_projs
                         .iter()
                         .any(|p| path_matches_any_key(&p.path, &track_keys));
-                if !in_daemon {
+                let in_config = path_matches_any_key(
+                    clean_path,
+                    &read_gortex_config_repo_paths(&config_path),
+                );
+                let in_store = Self::query_gortex_store_repos(&exe, None)
+                    .map(|rows| rows.iter().any(|r| path_matches_any_key(&r.path, &track_keys)))
+                    .unwrap_or(false);
+                if !in_daemon && !in_config && !in_store {
                     let detail = if !stderr.is_empty() { stderr } else { stdout };
                     return Err(format!("Gortex track 失败: {}", detail));
                 }
@@ -2195,87 +2828,21 @@ impl GortexService {
                     clean_path,
                     &read_gortex_config_repo_paths(&config_path),
                 );
-                if !in_daemon && !in_config {
+                let in_store = Self::query_gortex_store_repos(&exe, None)
+                    .map(|rows| rows.iter().any(|r| path_matches_any_key(&r.path, &track_keys)))
+                    .unwrap_or(false);
+                if !in_daemon && !in_config && !in_store {
                     return Err(format!("Gortex track 失败: {}", e));
                 }
-                warn!("gortex track timeout while daemon accepted repo: {}", e);
+                warn!("gortex track command timed out while accepted by daemon/config: {}", e);
             }
         }
-
-        let mut tracked = Self::get_tracked_projects();
-        if !tracked
-            .iter()
-            .any(|p| paths_refer_same(p, clean_path))
-        {
-            tracked.push(clean_path.to_string());
-        }
-        Self::save_tracked_projects(&tracked)?;
 
         if let Ok(true) = upsert_project_in_gortex_config(&config_path, "default", clean_path) {
-            let _ = Self::run_gortex_cli_capture(
-                Duration::from_secs(15),
-                &exe,
-                &["daemon", "reload"],
-            )
-            .await;
+            reload_gortex_daemon_async();
         }
-
-        let ownership = read_gortex_ownership(&install_root).unwrap_or_default();
-        let available = gortex_detected_mcp_agents();
-
-        if ownership.project_mcp_enabled {
-            Self::provision_project_gortex_artifacts(
-                clean_path,
-                &exe_str,
-                &install_root,
-                &available,
-                &mut warnings,
-            );
-        } else {
-            if let Err(e) = ensure_gortex_watch_config(clean_path) {
-                warnings.push(format!("自动监视配置: {}", e));
-            }
-            let cursor_configured_globally = available.get("cursor").copied().unwrap_or(false)
-                && Self::agent_global_mcp_configured("cursor");
-            warnings.extend(ensure_project_gortex_prompt_docs_with_cursor(
-                clean_path,
-                &install_root,
-                cursor_configured_globally,
-            ));
-            for agent in GORTEX_PROJECT_MCP_AGENTS {
-                if available.get(*agent).copied().unwrap_or(false)
-                    && Self::agent_global_mcp_configured(agent)
-                {
-                    warnings.extend(gortex_register_project_mcp_for_single_agent(
-                        clean_path,
-                        agent,
-                        &exe_str,
-                        &install_root,
-                        Some(&available),
-                    ));
-                }
-            }
-            if let Err(e) = sync_project_git_exclude(clean_path, false) {
-                warnings.push(format!(".git/info/exclude: {}", e));
-            }
-        }
-
         refresh_watch_enforcer_snapshots(&config_path, &Self::get_project_registry_path());
-
-        let msg = if warnings.is_empty() {
-            "已建立 Gortex 项目代码图谱；后续深度分析由 AI 按任务需要调用 MCP。".to_string()
-        } else {
-            "已建立 Gortex 项目代码图谱，但部分接入配置需要处理。".to_string()
-        };
-
-        Ok(GortexOperationResponse {
-            message: msg,
-            warnings: if warnings.is_empty() {
-                None
-            } else {
-                Some(warnings)
-            },
-        })
+        Ok(())
     }
 
     fn collect_untrack_targets(
@@ -2589,7 +3156,7 @@ impl GortexService {
             .await;
         }
 
-        // Poll until daemon tracked_repos and config.yaml no longer contain the project
+        // Poll until daemon tracked_repos, store DB, and config.yaml no longer contain the project
         let verify_deadline = Instant::now() + Duration::from_secs(45);
         loop {
             Self::clear_tracked_status_cache();
@@ -2604,8 +3171,11 @@ impl GortexService {
             let still_in_config = read_gortex_config_repo_paths(config_path)
                 .iter()
                 .any(|p| path_matches_any_key(p, target_keys));
+            let still_in_store = Self::query_gortex_store_repos(exe, None)
+                .map(|rows| rows.iter().any(|r| path_matches_any_key(&r.path, target_keys)))
+                .unwrap_or(false);
 
-            if !still_in_daemon && !still_in_config {
+            if !still_in_daemon && !still_in_config && !still_in_store {
                 return Ok(());
             }
             if Instant::now() >= verify_deadline {
@@ -2616,11 +3186,11 @@ impl GortexService {
                     );
                 }
                 return Err(
-                    "彻底 untrack 未完成：Gortex daemon 数据库仍保留该项目图谱记录，本地记录未移除。"
+                    "彻底 untrack 未完成：Gortex daemon 或数据库仍保留该项目图谱记录，本地记录未移除。"
                         .to_string(),
                 );
             }
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
         }
     }
 
@@ -2630,17 +3200,94 @@ impl GortexService {
             return Err("无效的项目路径".to_string());
         }
 
-        let _op_guard = gortex_lifecycle_lock().lock().await;
-        let _pause_guard = pause_reconcile();
-        Self::set_active_task(&clean, "untrack");
+        let install_root = Self::get_install_dir();
+        if Self::get_managed_executable_path().is_none() {
+            if is_process_running(GORTEX_EXECUTABLE_NAME) {
+                return Err(
+                    "未检测到受管 Gortex，但仍有 Gortex 进程在运行，无法安全清理数据库；请先停止或安装 Gortex 后再执行 untrack。"
+                        .to_string(),
+                );
+            }
+            if has_gortex_database_files(&install_root) {
+                return Err(
+                    "未检测到受管 Gortex，但受管数据目录仍存在图谱数据库，无法彻底清理数据库残留；请先安装受管 Gortex 后再执行 untrack。"
+                        .to_string(),
+                );
+            }
+        }
+
+        if Self::is_path_pending_action(&clean, "untracking") {
+            return Ok(GortexOperationResponse {
+                message: format!("该项目正在彻底 untrack 清理中，将自动确认完成: {}", clean),
+                warnings: None,
+            });
+        }
+
+        let mut init_keys = vec![clean.clone()];
+        let p = Path::new(&clean);
+        if p.exists() {
+            if let Ok(canon) = canonicalize_clean(p) {
+                let c = clean_path_str(&canon.to_string_lossy());
+                if !c.is_empty() && !path_list_contains(&init_keys, &c) {
+                    init_keys.push(c);
+                }
+            }
+        }
+        Self::mark_untrack_suppressed(&init_keys, Duration::from_secs(600));
+        Self::set_task_notice(None);
+        Self::upsert_pending_task(
+            &clean,
+            "untracking",
+            Some("正在彻底清理 Gortex 数据库与项目接入配置...".to_string()),
+        );
         Self::clear_tracked_status_cache();
-        let res = Self::untrack_project_inner(&clean).await;
-        Self::clear_tracked_status_cache();
-        Self::clear_active_task();
-        res
+
+        let task_path = clean.clone();
+        tokio::spawn(async move {
+            Self::execute_untrack_background(&task_path).await;
+        });
+        Self::broadcast_status_update_async();
+
+        Ok(GortexOperationResponse {
+            message: "已触发彻底 untrack，正在后台清理数据库与项目接入配置并确认结果。".to_string(),
+            warnings: None,
+        })
     }
 
-    async fn untrack_project_inner(clean_path: &str) -> Result<GortexOperationResponse, String> {
+    async fn execute_untrack_background(clean_path: &str) {
+        let res = {
+            let _op_guard = gortex_lifecycle_lock().lock().await;
+            let _pause_guard = pause_reconcile();
+            Self::untrack_project_inner(clean_path).await
+        };
+
+        match res {
+            Ok((op_res, target_keys)) => {
+                Self::sync_app_config_handle_from_disk().await;
+                let mut suppress = target_keys;
+                if !path_list_contains(&suppress, clean_path) {
+                    suppress.push(clean_path.to_string());
+                }
+                Self::mark_untrack_suppressed(&suppress, Duration::from_secs(30));
+                Self::remove_pending_task(clean_path, Some("untracking"));
+                if let Some(w) = op_res.warnings.as_ref().filter(|w| !w.is_empty()) {
+                    Self::set_task_notice(Some(format!("{} {}", op_res.message, w.join(" "))));
+                }
+            }
+            Err(err) => {
+                warn!("[Gortex Untrack] 后台清理失败 ({}): {}", clean_path, err);
+                Self::mark_untrack_suppressed(&[clean_path.to_string()], Duration::from_secs(5));
+                Self::remove_pending_task(clean_path, Some("untracking"));
+                Self::set_task_notice(Some(err));
+            }
+        }
+        Self::clear_tracked_status_cache();
+        Self::broadcast_status_update_async();
+    }
+
+    async fn untrack_project_inner(
+        clean_path: &str,
+    ) -> Result<(GortexOperationResponse, Vec<String>), String> {
         let install_root = Self::get_install_dir();
         let config_path = install_root.join("config").join("gortex").join("config.yaml");
 
@@ -2663,6 +3310,7 @@ impl GortexService {
             let local_tracked = Self::get_tracked_projects();
             let (_primary_target, target_keys) =
                 Self::collect_untrack_targets(clean_path, &[], &config_paths, &local_tracked);
+            Self::mark_untrack_suppressed(&target_keys, Duration::from_secs(600));
 
             for key in &target_keys {
                 let _ = remove_project_from_gortex_config(&config_path, key)?;
@@ -2698,6 +3346,9 @@ impl GortexService {
                 true,
                 &mut warnings,
             );
+            for key in &target_keys {
+                invalidate_project_patrol_snapshots(key);
+            }
 
             refresh_watch_enforcer_snapshots(&config_path, &Self::get_project_registry_path());
 
@@ -2707,14 +3358,17 @@ impl GortexService {
                 "已清理该项目的本地 Gortex 记录，但部分项目接入配置需要处理。".to_string()
             };
 
-            return Ok(GortexOperationResponse {
-                message: msg,
-                warnings: if warnings.is_empty() {
-                    None
-                } else {
-                    Some(warnings)
+            return Ok((
+                GortexOperationResponse {
+                    message: msg,
+                    warnings: if warnings.is_empty() {
+                        None
+                    } else {
+                        Some(warnings)
+                    },
                 },
-            });
+                target_keys,
+            ));
         };
 
         let exe_str = exe.to_string_lossy().to_string();
@@ -2757,6 +3411,7 @@ impl GortexService {
         let local_tracked = Self::get_tracked_projects();
         let (primary_target, target_keys) =
             Self::collect_untrack_targets(clean_path, &daemon_projs, &config_paths, &local_tracked);
+        Self::mark_untrack_suppressed(&target_keys, Duration::from_secs(600));
 
         let purge_res = Self::execute_gortex_untrack_purge(
             &exe,
@@ -2789,6 +3444,9 @@ impl GortexService {
             true,
             &mut warnings,
         );
+        for key in &target_keys {
+            invalidate_project_patrol_snapshots(key);
+        }
 
         refresh_watch_enforcer_snapshots(&config_path, &Self::get_project_registry_path());
 
@@ -2798,14 +3456,17 @@ impl GortexService {
             "已彻底取消该项目的 Gortex track 并清理数据库，但部分项目接入配置需要处理。".to_string()
         };
 
-        Ok(GortexOperationResponse {
-            message: msg,
-            warnings: if warnings.is_empty() {
-                None
-            } else {
-                Some(warnings)
+        Ok((
+            GortexOperationResponse {
+                message: msg,
+                warnings: if warnings.is_empty() {
+                    None
+                } else {
+                    Some(warnings)
+                },
             },
-        })
+            target_keys,
+        ))
     }
 
     pub fn trust_codex() -> Result<GortexOperationResponse, String> {
@@ -2816,72 +3477,90 @@ impl GortexService {
         })
     }
 
-    pub fn uninstall() -> Result<GortexOperationResponse, String> {
-        let (running, _) = Self::get_daemon_status();
-        if running {
-            return Err("Gortex daemon 正在运行，请先停止 daemon 后再卸载".to_string());
-        }
-        let _pause_guard = pause_reconcile();
-
-        let mut warnings = Vec::new();
-        let install_root = Self::get_install_dir();
-        let exe_str = Self::get_executable_path().to_string_lossy().to_string();
-        let config_path = install_root.join("config").join("gortex").join("config.yaml");
-        let ownership_snapshot = read_gortex_ownership(&install_root).unwrap_or_default();
-
-        // 0. 收集所有已记录或曾配置过的项目路径，确保卸载时不残留任何项目级 MCP / .gortex / .gortex.yaml / exclude
-        let mut cleanup_targets = Self::get_tracked_projects();
-        for p in read_gortex_config_repo_paths(&config_path) {
-            if !path_list_contains(&cleanup_targets, &p) {
-                cleanup_targets.push(p);
+    pub async fn uninstall() -> Result<GortexOperationResponse, String> {
+        let _op_guard = gortex_lifecycle_lock().lock().await;
+        tokio::task::spawn_blocking(move || -> Result<GortexOperationResponse, String> {
+            let (running, _) = Self::get_daemon_status();
+            if running {
+                return Err("Gortex daemon 正在运行，请先停止 daemon 后再卸载".to_string());
             }
-        }
-        for p in gortex_all_projects_from_ownership(&ownership_snapshot) {
-            if !path_list_contains(&cleanup_targets, &p) {
-                cleanup_targets.push(p);
+            let _pause_guard = pause_reconcile();
+
+            let _ = Self::set_mcp_enabled(false);
+            clear_mcp_patrol_snapshots();
+
+            let mut warnings = Vec::new();
+            let install_root = Self::get_install_dir();
+            let exe_str = Self::get_executable_path().to_string_lossy().to_string();
+            let config_path = install_root.join("config").join("gortex").join("config.yaml");
+            let ownership_snapshot = read_gortex_ownership(&install_root).unwrap_or_default();
+
+            // 0. 收集所有已记录或曾配置过的项目路径，确保卸载时不残留任何项目级 MCP / .gortex / .gortex.yaml / exclude
+            let mut cleanup_targets = Self::get_tracked_projects();
+            for p in read_gortex_config_repo_paths(&config_path) {
+                if !path_list_contains(&cleanup_targets, &p) {
+                    cleanup_targets.push(p);
+                }
             }
-        }
-
-        // 1. 移除全部全局 MCP 与旧版全局提示词
-        cleanup_legacy_global_prompts(&install_root);
-        for agent in GORTEX_AGENTS {
-            Self::remove_global_mcp_for_agent(agent, &install_root, &mut warnings);
-        }
-
-        // 2. 彻底清理全部项目级 MCP、规则文件、.gortex 目录、.gortex.yaml 受管段与 .git/info/exclude
-        Self::cleanup_project_gortex_artifacts(
-            &exe_str,
-            &cleanup_targets,
-            &install_root,
-            true,
-            &mut warnings,
-        );
-        if let Ok(mut ownership) = read_gortex_ownership(&install_root) {
-            ownership.project_mcp_enabled = false;
-            let _ = write_gortex_ownership(&install_root, &ownership);
-        }
-
-        // 3. Stop all processes
-        let _ = Self::stop_all_processes(GORTEX_PROCESS_STOP_TIMEOUT);
-
-        // 4. Clear tracked projects registry
-        let _ = Self::save_tracked_projects(&[]);
-
-        // 5. Remove PATH entries
-        let bin_dir = install_root.join("bin");
-        let (user_path, system_path, _) = query_gortex_path_status(&bin_dir);
-        let _ = remove_owned_gortex_path(&bin_dir, user_path, system_path);
-
-        // 6. Remove Gortex directory
-        if install_root.is_dir() {
-            if let Err(e) = fs::remove_dir_all(&install_root) {
-                warnings.push(format!("删除 Gortex 目录失败: {}", e));
+            for p in gortex_all_projects_from_ownership(&ownership_snapshot) {
+                if !path_list_contains(&cleanup_targets, &p) {
+                    cleanup_targets.push(p);
+                }
             }
-        }
 
-        Ok(GortexOperationResponse {
-            message: "Gortex MCP、项目级接入配置、daemon、项目记录及同级 Gortex 目录已彻底清理；其他 MCP 和项目源码保留。".to_string(),
-            warnings: if warnings.is_empty() { None } else { Some(warnings) },
+            // 1. 移除全部全局 MCP、全局提示词与旧版全局提示词/Hook
+            cleanup_legacy_global_prompts(&install_root);
+            let _ = crate::tools::gortex::legacy_hook_cleaner::clean_all_legacy_gortex_hooks(&install_root);
+            for agent in GORTEX_AGENTS {
+                Self::remove_global_mcp_config_only(agent, &install_root, &mut warnings);
+            }
+            for p in Self::unique_all_global_prompt_paths() {
+                if let Err(e) = remove_gortex_prompt(&p, "") {
+                    warnings.push(format!("移除全局提示词 ({}): {}", p.display(), e));
+                }
+            }
+
+            // 2. 彻底清理全部项目级 MCP、规则文件、.gortex 目录、.gortex.yaml 受管段与 .git/info/exclude
+            Self::cleanup_project_gortex_artifacts(
+                &exe_str,
+                &cleanup_targets,
+                &install_root,
+                true,
+                &mut warnings,
+            );
+            if let Ok(mut ownership) = read_gortex_ownership(&install_root) {
+                ownership.platforms.clear();
+                ownership.project_mcp.clear();
+                ownership.project_prompts.clear();
+                ownership.artifacts.clear();
+                ownership.project_mcp_enabled = false;
+                let _ = write_gortex_ownership(&install_root, &ownership);
+            }
+
+            // 3. Stop all processes
+            let _ = Self::stop_all_processes(GORTEX_PROCESS_STOP_TIMEOUT);
+
+            // 4. Clear tracked projects registry
+            let _ = Self::save_tracked_projects(&[]);
+
+            // 5. Remove PATH entries
+            let bin_dir = install_root.join("bin");
+            let (user_path, system_path, _) = query_gortex_path_status(&bin_dir);
+            let _ = remove_owned_gortex_path(&bin_dir, user_path, system_path);
+
+            // 6. Remove Gortex directory
+            if install_root.is_dir() {
+                if let Err(e) = fs::remove_dir_all(&install_root) {
+                    warnings.push(format!("删除 Gortex 目录失败: {}", e));
+                }
+            }
+
+            Ok(GortexOperationResponse {
+                message: "Gortex MCP、项目级接入配置、daemon、项目记录及同级 Gortex 目录已彻底清理；其他 MCP 和项目源码保留。".to_string(),
+                warnings: if warnings.is_empty() { None } else { Some(warnings) },
+            })
         })
+        .await
+        .map_err(|e| format!("卸载任务执行失败: {}", e))?
     }
 }

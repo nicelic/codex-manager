@@ -384,6 +384,8 @@ sandbox = "elevated"
             tracked_details: None,
             daemon_health: Some("serving".to_string()),
             project_mcp_enabled: true,
+            mcp_enabled: true,
+            has_mcp_artifacts: true,
             project_mcp_projects: None,
             project_prompt_ready_count: 1,
             project_prompt_total_count: 1,
@@ -392,6 +394,8 @@ sandbox = "elevated"
             default_project: "C:\\EXEXX\\edit-rust".to_string(),
             integration_present: true,
             active_task: None,
+            pending_tasks: Vec::new(),
+            task_notice: None,
             message: "Gortex daemon 正在运行，已自动受管接管 (PID: Some(24152))。".to_string(),
             takeover_state: Some("managed_adopted".to_string()),
             mcp_client_count: 1,
@@ -1918,6 +1922,496 @@ projects:
         assert!(snapshot.lock().unwrap().is_none());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_mcp_patrol_switch_gating_and_low_overhead_healing() {
+        use crate::tools::gortex::integrations::{
+            ensure_codex_global_limits_at_path, gortex_cursor_rule_path,
+            update_codex_mcp_config_owned_at_path, update_json_mcp_config_owned_at_path,
+            CODEX_GLOBAL_PROJECT_DOC_MAX_BYTES, CODEX_GLOBAL_TOOL_OUTPUT_TOKEN_LIMIT,
+            GORTEX_REQUIRED_PROMPT_FILE,
+        };
+        use crate::tools::gortex::project_mcp::{
+            gortex_project_dir, gortex_project_mcp_config_path, gortex_remove_project_mcp,
+            remove_project_gortex_prompt_docs, sync_project_git_exclude,
+        };
+        use std::sync::Mutex;
+        use std::time::SystemTime;
+
+        let base = std::env::temp_dir().join(format!(
+            "gortex_patrol_test_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+
+        let install_root = base.join("Gortex");
+        let home_dir = base.join("home");
+        let project_dir = base.join("tracked_app");
+        std::fs::create_dir_all(&install_root).unwrap();
+        std::fs::create_dir_all(home_dir.join(".codex")).unwrap();
+        std::fs::create_dir_all(project_dir.join(".git").join("info")).unwrap();
+        std::fs::write(project_dir.join(".git").join("info").join("exclude"), "*.tmp\n").unwrap();
+
+        let exe_str = r"C:\Gortex\bin\gortex.exe";
+        let proj_str = project_dir.to_string_lossy().to_string();
+        let codex_cfg = home_dir.join(".codex").join("config.toml");
+        std::fs::write(&codex_cfg, "model = \"gpt-5-codex\"\n").unwrap();
+
+        let global_mcp_paths: Vec<(&str, PathBuf)> = vec![
+            ("codex", codex_cfg.clone()),
+            ("claude", home_dir.join(".claude.json")),
+            ("cursor", home_dir.join(".cursor").join("mcp.json")),
+            ("copilot", home_dir.join(".copilot").join("mcp-config.json")),
+            ("opencode", home_dir.join(".config").join("opencode").join("opencode.json")),
+            ("antigravity", home_dir.join(".gemini").join("config").join("mcp_config.json")),
+            ("gemini", home_dir.join(".gemini").join("settings.json")),
+        ];
+        let global_prompt_paths: Vec<PathBuf> = vec![
+            home_dir.join(".codex").join("AGENTS.md"),
+            home_dir.join(".claude").join("CLAUDE.md"),
+            home_dir.join(".copilot").join("copilot-instructions.md"),
+            home_dir.join(".config").join("opencode").join("AGENTS.md"),
+            home_dir.join(".gemini").join("GEMINI.md"),
+        ];
+
+        let mut snapshots = McpPatrolSnapshots::default();
+        let codex_snap: Mutex<Option<(SystemTime, u64)>> = Mutex::new(None);
+
+        // 1. Switch == 0: MCP patrol is inert, while Codex 2 global limit params still work
+        let off_outcome = reconcile_mcp_patrol_at_paths(
+            false,
+            exe_str,
+            &install_root,
+            std::slice::from_ref(&proj_str),
+            &global_mcp_paths,
+            &global_prompt_paths,
+            &mut snapshots,
+        );
+        assert_eq!(off_outcome.healed_global, 0);
+        assert_eq!(off_outcome.healed_projects, 0);
+        assert!(!home_dir.join(".claude.json").exists());
+        assert!(!gortex_project_dir(&proj_str).exists());
+        assert!(!project_dir.join(".gortex.yaml").exists());
+
+        assert!(reconcile_codex_global_limits_at_path(&codex_cfg, &codex_snap).unwrap());
+        let parsed_codex_off: toml::Value =
+            toml::from_str(&std::fs::read_to_string(&codex_cfg).unwrap()).unwrap();
+        assert_eq!(
+            parsed_codex_off["tool_output_token_limit"].as_integer(),
+            Some(CODEX_GLOBAL_TOOL_OUTPUT_TOKEN_LIMIT as i64)
+        );
+        assert_eq!(
+            parsed_codex_off["project_doc_max_bytes"].as_integer(),
+            Some(CODEX_GLOBAL_PROJECT_DOC_MAX_BYTES as i64)
+        );
+        assert!(parsed_codex_off.get("mcp_servers").is_none());
+
+        // 2. Switch == 1: heals all 7 platforms, global prompts, .gortex/, .gortex.yaml, project MCPs, git exclude
+        let on_outcome = reconcile_mcp_patrol_at_paths(
+            true,
+            exe_str,
+            &install_root,
+            std::slice::from_ref(&proj_str),
+            &global_mcp_paths,
+            &global_prompt_paths,
+            &mut snapshots,
+        );
+        assert!(on_outcome.healed_global >= 12, "outcome: {:?}", on_outcome);
+        assert!(on_outcome.healed_projects >= 8, "outcome: {:?}", on_outcome);
+        assert!(on_outcome.watch_changed);
+        for (_, p) in &global_mcp_paths {
+            assert!(p.is_file(), "missing global mcp file: {}", p.display());
+        }
+        for p in &global_prompt_paths {
+            assert!(p.is_file(), "missing global prompt file: {}", p.display());
+        }
+        assert!(gortex_project_dir(&proj_str)
+            .join(GORTEX_REQUIRED_PROMPT_FILE)
+            .is_file());
+        assert!(project_dir.join(".gortex.yaml").is_file());
+        assert!(gortex_cursor_rule_path(&proj_str).is_file());
+        assert!(project_dir.join(".mcp.json").is_file());
+        assert!(project_dir.join("opencode.json").is_file());
+
+        // 3. Steady state: 2nd tick heals nothing
+        let steady = reconcile_mcp_patrol_at_paths(
+            true,
+            exe_str,
+            &install_root,
+            std::slice::from_ref(&proj_str),
+            &global_mcp_paths,
+            &global_prompt_paths,
+            &mut snapshots,
+        );
+        assert_eq!(steady.healed_global, 0);
+        assert_eq!(steady.healed_projects, 0);
+        assert!(!steady.watch_changed);
+
+        // 4. Content changes without removing gortex entry/markers are preserved ("不需要核对文件内容")
+        let search_doc = gortex_project_dir(&proj_str).join("search.md");
+        std::fs::write(&search_doc, "custom user note\n").unwrap();
+        let agents_md = home_dir.join(".codex").join("AGENTS.md");
+        let agents_edited = std::fs::read_to_string(&agents_md)
+            .unwrap()
+            .replace("UTF-8", "CUSTOM_MARKER_KEPT");
+        std::fs::write(&agents_md, agents_edited).unwrap();
+        let proj_mcp = gortex_project_mcp_config_path("claude", &proj_str).unwrap();
+        let mut proj_mcp_json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&proj_mcp).unwrap()).unwrap();
+        proj_mcp_json["mcpServers"]["other"] = json!({"command": "node"});
+        std::fs::write(&proj_mcp, serde_json::to_string_pretty(&proj_mcp_json).unwrap()).unwrap();
+
+        let no_overwrite = reconcile_mcp_patrol_at_paths(
+            true,
+            exe_str,
+            &install_root,
+            std::slice::from_ref(&proj_str),
+            &global_mcp_paths,
+            &global_prompt_paths,
+            &mut snapshots,
+        );
+        assert_eq!(no_overwrite.healed_global, 0);
+        assert_eq!(no_overwrite.healed_projects, 0);
+        assert_eq!(std::fs::read_to_string(&search_doc).unwrap(), "custom user note\n");
+        assert!(std::fs::read_to_string(&agents_md)
+            .unwrap()
+            .contains("CUSTOM_MARKER_KEPT"));
+        assert!(serde_json::from_str::<serde_json::Value>(
+            &std::fs::read_to_string(&proj_mcp).unwrap()
+        )
+        .unwrap()["mcpServers"]
+            .get("other")
+            .is_some());
+
+        // 5. External deletions (entire file, single .md, .gortex.yaml, gortex entry inside codex toml) auto-heal
+        std::fs::remove_file(home_dir.join(".cursor").join("mcp.json")).unwrap();
+        std::fs::remove_file(home_dir.join(".gemini").join("GEMINI.md")).unwrap();
+        std::fs::remove_file(&search_doc).unwrap();
+        std::fs::remove_file(project_dir.join(".gortex.yaml")).unwrap();
+        std::fs::remove_file(project_dir.join("opencode.json")).unwrap();
+        // Strip [mcp_servers.gortex] from Codex config while keeping its 2 size limits
+        update_codex_mcp_config_owned_at_path(&codex_cfg, exe_str, &install_root, true).unwrap();
+        assert!(ensure_codex_global_limits_at_path(&codex_cfg).is_ok());
+
+        let healed = reconcile_mcp_patrol_at_paths(
+            true,
+            exe_str,
+            &install_root,
+            std::slice::from_ref(&proj_str),
+            &global_mcp_paths,
+            &global_prompt_paths,
+            &mut snapshots,
+        );
+        assert!(healed.healed_global >= 3, "healed: {:?}", healed);
+        assert!(healed.healed_projects >= 2, "healed: {:?}", healed);
+        assert!(healed.watch_changed);
+        assert!(home_dir.join(".cursor").join("mcp.json").is_file());
+        assert!(home_dir.join(".gemini").join("GEMINI.md").is_file());
+        assert!(search_doc.is_file());
+        assert!(project_dir.join(".gortex.yaml").is_file());
+        assert!(project_dir.join("opencode.json").is_file());
+        let codex_restored: toml::Value =
+            toml::from_str(&std::fs::read_to_string(&codex_cfg).unwrap()).unwrap();
+        assert!(codex_restored["mcp_servers"].get("gortex").is_some());
+        assert_eq!(
+            codex_restored["tool_output_token_limit"].as_integer(),
+            Some(CODEX_GLOBAL_TOOL_OUTPUT_TOKEN_LIMIT as i64)
+        );
+        assert_eq!(
+            codex_restored["project_doc_max_bytes"].as_integer(),
+            Some(CODEX_GLOBAL_PROJECT_DOC_MAX_BYTES as i64)
+        );
+
+        // 6. Clean removal deletes empty global JSONs, all project files, and preserves Codex limits
+        assert!(update_json_mcp_config_owned_at_path(
+            "cursor",
+            &home_dir.join(".cursor").join("mcp.json"),
+            exe_str,
+            &install_root,
+            true
+        )
+        .unwrap());
+        assert!(!home_dir.join(".cursor").join("mcp.json").exists());
+        assert!(!home_dir.join(".cursor").exists());
+
+        assert!(update_codex_mcp_config_owned_at_path(&codex_cfg, exe_str, &install_root, true).unwrap());
+        let codex_after_remove: toml::Value =
+            toml::from_str(&std::fs::read_to_string(&codex_cfg).unwrap()).unwrap();
+        assert!(codex_after_remove.get("mcp_servers").is_none());
+        assert_eq!(
+            codex_after_remove["tool_output_token_limit"].as_integer(),
+            Some(CODEX_GLOBAL_TOOL_OUTPUT_TOKEN_LIMIT as i64)
+        );
+        assert_eq!(
+            codex_after_remove["project_doc_max_bytes"].as_integer(),
+            Some(CODEX_GLOBAL_PROJECT_DOC_MAX_BYTES as i64)
+        );
+
+        assert!(gortex_remove_project_mcp(exe_str, &proj_str, &install_root).is_empty());
+        assert!(remove_project_gortex_prompt_docs(&proj_str, &install_root, true).is_empty());
+        assert!(remove_managed_gortex_yaml(&proj_str).unwrap());
+        assert!(sync_project_git_exclude(&proj_str, true).unwrap());
+        assert!(!gortex_project_dir(&proj_str).exists());
+        assert!(!project_dir.join(".gortex.yaml").exists());
+        assert!(!project_dir.join("opencode.json").exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_evaluate_managed_db_reconciliation_pending_and_auto_adopt() {
+        use crate::tools::gortex::reconcile::{
+            evaluate_managed_db_reconciliation, ManagedDbReconcileInput,
+        };
+        use crate::tools::gortex::types::{
+            GortexCheckoutRemoval, GortexPendingTask, GortexProjectInfo, GortexRepoCheckout,
+            GortexRepoFamily, GortexStoreRepoEntry,
+        };
+
+        let existing_dirs = [
+            "C:\\repo\\still-indexing",
+            "C:\\repo\\track-done",
+            "C:\\repo\\empty-done",
+            "C:\\repo\\external-ready",
+            "C:\\repo\\external-indexing",
+            "C:\\repo\\being-untracked",
+            "C:\\repo\\already-tracked",
+        ];
+        let dir_exists = |p: &str| existing_dirs.iter().any(|d| d.eq_ignore_ascii_case(p));
+
+        let tracked_projects = vec!["C:\\repo\\already-tracked".to_string()];
+        let store_repos = vec![
+            GortexStoreRepoEntry {
+                path: "C:\\repo\\already-tracked".to_string(),
+                indexed: true,
+                ..Default::default()
+            },
+            GortexStoreRepoEntry {
+                path: "C:\\repo\\track-done".to_string(),
+                indexed: true,
+                stale: true, // stale git head must still count as indexed in store
+                ..Default::default()
+            },
+            GortexStoreRepoEntry {
+                path: "C:\\repo\\still-indexing".to_string(),
+                indexed: false,
+                ..Default::default()
+            },
+            GortexStoreRepoEntry {
+                path: "C:\\repo\\external-ready".to_string(),
+                indexed: true,
+                ..Default::default()
+            },
+            GortexStoreRepoEntry {
+                path: "C:\\repo\\external-indexing".to_string(),
+                indexed: false,
+                ..Default::default()
+            },
+            GortexStoreRepoEntry {
+                path: "C:\\repo\\being-untracked".to_string(),
+                indexed: true,
+                ..Default::default()
+            },
+            GortexStoreRepoEntry {
+                path: "C:\\repo\\missing-disk-dir".to_string(),
+                indexed: true,
+                ..Default::default()
+            },
+        ];
+
+        let daemon_projs = vec![
+            GortexProjectInfo {
+                path: "C:\\repo\\still-indexing".to_string(),
+                status: "indexing".to_string(),
+                in_daemon: true,
+                ..Default::default()
+            },
+            GortexProjectInfo {
+                path: "C:\\repo\\track-done".to_string(),
+                status: "ready".to_string(),
+                in_daemon: true,
+                ..Default::default()
+            },
+            GortexProjectInfo {
+                path: "C:\\repo\\empty-done".to_string(),
+                status: "empty".to_string(),
+                in_daemon: true,
+                ..Default::default()
+            },
+            GortexProjectInfo {
+                path: "C:\\repo\\external-ready".to_string(),
+                status: "ready".to_string(),
+                in_daemon: true,
+                ..Default::default()
+            },
+            GortexProjectInfo {
+                path: "C:\\repo\\external-indexing".to_string(),
+                status: "indexing".to_string(),
+                in_daemon: true,
+                ..Default::default()
+            },
+        ];
+
+        let families = vec![GortexRepoFamily {
+            checkouts: vec![
+                GortexRepoCheckout {
+                    root_path: "C:/repo/track-done".to_string(),
+                    state: "checkout_ready".to_string(),
+                    coordinator_live: false,
+                    removal: GortexCheckoutRemoval { running: false },
+                },
+                GortexRepoCheckout {
+                    root_path: "C:/repo/still-indexing".to_string(),
+                    state: "checkout_ready".to_string(),
+                    coordinator_live: true,
+                    removal: GortexCheckoutRemoval { running: false },
+                },
+                GortexRepoCheckout {
+                    root_path: "C:/repo/external-ready".to_string(),
+                    state: "checkout_ready".to_string(),
+                    coordinator_live: false,
+                    removal: GortexCheckoutRemoval { running: false },
+                },
+                GortexRepoCheckout {
+                    root_path: "C:/repo/being-untracked".to_string(),
+                    state: "checkout_ready".to_string(),
+                    coordinator_live: false,
+                    removal: GortexCheckoutRemoval { running: true },
+                },
+            ],
+            graphs: vec![],
+        }];
+
+        let pending_tasks = vec![
+            GortexPendingTask {
+                path: "C:\\repo\\track-done".to_string(),
+                action: "tracking".to_string(),
+                started_at_unix: 1000,
+                message: None,
+            },
+            GortexPendingTask {
+                path: "C:\\repo\\still-indexing".to_string(),
+                action: "tracking".to_string(),
+                started_at_unix: 1000,
+                message: None,
+            },
+            GortexPendingTask {
+                path: "C:\\repo\\empty-done".to_string(),
+                action: "tracking".to_string(),
+                started_at_unix: 1000,
+                message: None,
+            },
+            GortexPendingTask {
+                path: "C:\\repo\\ghost-timeout".to_string(),
+                action: "tracking".to_string(),
+                started_at_unix: 100,
+                message: None,
+            },
+            GortexPendingTask {
+                path: "C:\\repo\\being-untracked".to_string(),
+                action: "untracking".to_string(),
+                started_at_unix: 1000,
+                message: None,
+            },
+        ];
+
+        let suppressed = vec!["C:\\repo\\being-untracked".to_string()];
+
+        let input = ManagedDbReconcileInput {
+            tracked_projects: &tracked_projects,
+            store_repos: &store_repos,
+            store_available: true,
+            daemon_projs: &daemon_projs,
+            families: &families,
+            config_paths: &[],
+            pending_tasks: &pending_tasks,
+            suppressed_paths: &suppressed,
+            daemon_alive: true,
+            now_unix: 1050,
+            max_pending_age_secs: 600,
+        };
+        let plan = evaluate_managed_db_reconciliation(&input, dir_exists);
+
+        assert_eq!(
+            plan.completed_tracking,
+            vec![
+                "C:\\repo\\track-done".to_string(),
+                "C:\\repo\\empty-done".to_string()
+            ]
+        );
+        assert_eq!(
+            plan.expired_tracking,
+            vec!["C:\\repo\\ghost-timeout".to_string()]
+        );
+        assert_eq!(
+            plan.newly_discovered_projects,
+            vec!["C:\\repo\\external-ready".to_string()]
+        );
+    }
+
+    #[test]
+    fn test_pending_and_suppress_lifecycle_and_db_json_parsing() {
+        use crate::tools::gortex::GortexService;
+        use std::time::Duration;
+
+        let store_json = r#"[
+          {
+            "name": "edit-rust",
+            "path": "C:\\EXEXX\\edit-rust",
+            "workspace": "default",
+            "last_indexed": "2026-12-13T10:08:41+08:00",
+            "stale": false,
+            "indexed": true
+          }
+        ]"#;
+        let store_parsed: Vec<GortexStoreRepoEntry> = serde_json::from_str(store_json).unwrap();
+        assert_eq!(store_parsed.len(), 1);
+        assert!(store_parsed[0].indexed);
+        assert_eq!(store_parsed[0].path, "C:\\EXEXX\\edit-rust");
+
+        let families_json = r#"{
+          "families": [
+            {
+              "checkouts": [
+                {
+                  "root_path": "E:/111111/kwor/kwor",
+                  "state": "checkout_ready",
+                  "coordinator_live": false,
+                  "removal": { "running": false }
+                }
+              ],
+              "graphs": [
+                { "state": "graph_ready", "served": true }
+              ]
+            }
+          ]
+        }"#;
+        let families_parsed: GortexFamiliesResponse = serde_json::from_str(families_json).unwrap();
+        assert_eq!(families_parsed.families.len(), 1);
+        assert_eq!(
+            families_parsed.families[0].checkouts[0].state,
+            "checkout_ready"
+        );
+        assert!(!families_parsed.families[0].checkouts[0].removal.running);
+
+        let test_path = "C:\\__gortex_unit_test_pending__\\repo";
+        GortexService::clear_untrack_suppress(test_path);
+        GortexService::remove_pending_task(test_path, None);
+
+        GortexService::upsert_pending_task(test_path, "tracking", Some("indexing".to_string()));
+        assert!(GortexService::is_path_pending_action(test_path, "tracking"));
+        assert!(!GortexService::is_untrack_suppressed(test_path));
+
+        GortexService::mark_untrack_suppressed(&[test_path.to_string()], Duration::from_secs(60));
+        assert!(GortexService::is_untrack_suppressed(test_path));
+
+        GortexService::clear_untrack_suppress(test_path);
+        assert!(!GortexService::is_untrack_suppressed(test_path));
+
+        GortexService::remove_pending_task(test_path, None);
+        assert!(!GortexService::is_path_pending_action(test_path, "tracking"));
     }
 }
 

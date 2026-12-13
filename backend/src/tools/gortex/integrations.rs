@@ -825,16 +825,61 @@ pub fn remove_gortex_prompt(path: &Path, _fingerprint: &str) -> Result<bool, Str
 fn cleanup_empty_prompt_parent_dirs(path: &Path) {
     if let Some(parent) = path.parent() {
         let name = parent.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if matches!(name, "rules" | ".cursor" | ".github")
-            && fs::remove_dir(parent).is_ok()
-            && name == "rules"
+        if matches!(
+            name,
+            "rules" | ".cursor" | ".github" | ".codex" | ".claude" | ".copilot" | "opencode" | ".gemini" | "config"
+        ) && fs::remove_dir(parent).is_ok()
         {
-            if let Some(grand) = parent.parent() {
-                if grand.file_name().and_then(|s| s.to_str()) == Some(".cursor") {
-                    let _ = fs::remove_dir(grand);
+            if name == "rules" {
+                if let Some(grand) = parent.parent() {
+                    if grand.file_name().and_then(|s| s.to_str()) == Some(".cursor") {
+                        let _ = fs::remove_dir(grand);
+                    }
+                }
+            } else if name == "config" {
+                if let Some(grand) = parent.parent() {
+                    if grand.file_name().and_then(|s| s.to_str()) == Some(".gemini") {
+                        let _ = fs::remove_dir(grand);
+                    }
                 }
             }
         }
+    }
+}
+
+/// 轻量级存在性检查：判断提示词文件中是否包含 Gortex 受管起止标记（不校验正文内容）。
+pub fn prompt_markers_exist_at_path(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    match (text.find(GORTEX_RULES_START_MARKER), text.rfind(GORTEX_RULES_END_MARKER)) {
+        (Some(s), Some(e)) => e >= s,
+        _ => false,
+    }
+}
+
+/// 轻量级存在性检查：判断平台全局 MCP 配置文件中是否存在 gortex 项（不校验配置参数或指纹）。
+pub fn global_mcp_entry_exists_at_path(agent: &str, path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let Ok(content) = fs::read_to_string(path) else {
+        return false;
+    };
+    match agent {
+        "codex" => extract_codex_gortex_section(&content).0.is_some(),
+        "opencode" => parse_jsonc_value(&content)
+            .ok()
+            .and_then(|v| v.get("mcp")?.get("gortex").cloned())
+            .is_some(),
+        _ => parse_jsonc_value(&content)
+            .ok()
+            .and_then(|v| v.get("mcpServers")?.get("gortex").cloned())
+            .is_some(),
     }
 }
 
@@ -960,37 +1005,53 @@ pub fn gortex_copilot_hook_commands(executable: &str) -> (String, String) {
     (bash, powershell)
 }
 
-pub fn update_json_mcp_config_owned(
+fn cleanup_empty_global_mcp_parent_dir(path: &Path) {
+    if let Some(parent) = path.parent() {
+        let name = parent.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if matches!(name, ".cursor" | ".copilot" | "opencode" | "config" | ".gemini" | ".codex")
+            && fs::remove_dir(parent).is_ok()
+            && name == "config"
+        {
+            if let Some(grand) = parent.parent() {
+                if grand.file_name().and_then(|s| s.to_str()) == Some(".gemini") {
+                    let _ = fs::remove_dir(grand);
+                }
+            }
+        }
+    }
+}
+
+pub fn update_json_mcp_config_owned_at_path(
     agent: &str,
+    path: &Path,
     executable: &str,
     install_root: &Path,
     remove: bool,
 ) -> Result<bool, String> {
-    let path = match gortex_config_path(agent) {
-        Some(p) => p,
-        None => return Ok(false),
-    };
+    let is_opencode = agent == "opencode";
+    let root_key = if is_opencode { "mcp" } else { "mcpServers" };
+    let display_agent = if is_opencode { "OpenCode" } else { agent };
 
     let mut root: Value = if path.is_file() {
-        let content = fs::read_to_string(&path).map_err(|e| format!("读取 {} 配置失败: {}", agent, e))?;
-        parse_jsonc_value(&content).map_err(|e| format!("解析 {} 配置失败（已中止写入以保护原有配置）: {}", agent, e))?
+        let content = fs::read_to_string(path).map_err(|e| format!("读取 {} 配置失败: {}", display_agent, e))?;
+        parse_jsonc_value(&content).map_err(|e| format!("解析 {} 配置失败（已中止写入以保护原有配置）: {}", display_agent, e))?
     } else {
         json!({})
     };
 
     let mut ownership = read_gortex_ownership(install_root)?;
-    let key = gortex_ownership_key(agent, &path);
+    let key = gortex_ownership_key(agent, path);
 
     let servers = root.as_object_mut().and_then(|obj| {
-        if !obj.contains_key("mcpServers") {
-            obj.insert("mcpServers".to_string(), json!({}));
+        if !obj.contains_key(root_key) {
+            obj.insert(root_key.to_string(), json!({}));
         }
-        obj.get_mut("mcpServers")?.as_object_mut()
+        obj.get_mut(root_key)?.as_object_mut()
     });
 
     let servers = match servers {
         Some(s) => s,
-        None => return Err(format!("{} 的 mcpServers 不是对象", agent)),
+        None => return Err(format!("{} 的 {} 不是对象", display_agent, root_key)),
     };
 
     let exists = servers.contains_key("gortex");
@@ -998,24 +1059,40 @@ pub fn update_json_mcp_config_owned(
 
     if remove {
         if !exists {
-            ownership.platforms.remove(&key);
-            let _ = write_gortex_ownership(install_root, &ownership);
+            let had_key = ownership.platforms.remove(&key).is_some();
+            if had_key {
+                let _ = write_gortex_ownership(install_root, &ownership);
+            }
             return Ok(false);
         }
         let owned = ownership.platforms.get(&key).cloned().unwrap_or_default();
+        let looks_managed = if is_opencode {
+            gortex_opencode_entry_looks_managed(&existing)
+        } else {
+            gortex_mcp_entry_looks_managed(&existing)
+        };
         if (owned.fingerprint.is_empty() || owned.fingerprint != gortex_json_artifact_fingerprint(&existing))
-            && !gortex_mcp_entry_looks_managed(&existing)
+            && !looks_managed
         {
-            return Err(format!("{} 的 gortex MCP 已被用户修改，已保留", agent));
+            return Err(format!("{} 的 gortex MCP 已被用户修改，已保留", display_agent));
         }
         servers.remove("gortex");
         ownership.platforms.remove(&key);
     } else {
-        let entry = gortex_platform_mcp_entry(agent, executable, install_root);
+        let entry = if is_opencode {
+            gortex_opencode_mcp_entry(executable, install_root)
+        } else {
+            gortex_platform_mcp_entry(agent, executable, install_root)
+        };
         if exists {
             let owned = ownership.platforms.get(&key).cloned().unwrap_or_default();
-            if !gortex_mcp_registration_allowed(&existing, &entry, &owned) {
-                return Err(format!("{} 已存在用户配置的 gortex MCP，已保留", agent));
+            let looks_managed = if is_opencode {
+                gortex_opencode_entry_looks_managed(&existing)
+            } else {
+                false
+            };
+            if !gortex_mcp_registration_allowed(&existing, &entry, &owned) && !looks_managed {
+                return Err(format!("{} 已存在用户配置的 gortex MCP，已保留", display_agent));
             }
         }
         servers.insert("gortex".to_string(), entry.clone());
@@ -1029,18 +1106,38 @@ pub fn update_json_mcp_config_owned(
 
     if servers.is_empty() {
         if let Some(obj) = root.as_object_mut() {
-            obj.remove("mcpServers");
+            obj.remove(root_key);
         }
     }
 
-    if let Some(p) = path.parent() {
-        let _ = fs::create_dir_all(p);
+    if remove && root.as_object().map(|o| o.is_empty()).unwrap_or(false) {
+        if path.is_file() {
+            let _ = fs::remove_file(path);
+            cleanup_empty_global_mcp_parent_dir(path);
+        }
+    } else {
+        if let Some(p) = path.parent() {
+            let _ = fs::create_dir_all(p);
+        }
+        let data = serde_json::to_string_pretty(&root).map_err(|e| format!("序列化失败: {}", e))?;
+        fs::write(path, format!("{}\n", data)).map_err(|e| format!("写入 {} 失败: {}", path.display(), e))?;
     }
-    let data = serde_json::to_string_pretty(&root).map_err(|e| format!("序列化失败: {}", e))?;
-    fs::write(&path, format!("{}\n", data)).map_err(|e| format!("写入 {} 失败: {}", path.display(), e))?;
     write_gortex_ownership(install_root, &ownership)?;
 
     Ok(true)
+}
+
+pub fn update_json_mcp_config_owned(
+    agent: &str,
+    executable: &str,
+    install_root: &Path,
+    remove: bool,
+) -> Result<bool, String> {
+    let path = match gortex_config_path(agent) {
+        Some(p) => p,
+        None => return Ok(false),
+    };
+    update_json_mcp_config_owned_at_path(agent, &path, executable, install_root, remove)
 }
 
 pub fn update_opencode_mcp_config_owned(
@@ -1052,77 +1149,7 @@ pub fn update_opencode_mcp_config_owned(
         Some(p) => p,
         None => return Ok(false),
     };
-
-    let mut root: Value = if path.is_file() {
-        let content = fs::read_to_string(&path).map_err(|e| format!("读取 OpenCode 配置失败: {}", e))?;
-        parse_jsonc_value(&content).map_err(|e| format!("解析 OpenCode 配置失败（已中止写入以保护原有配置）: {}", e))?
-    } else {
-        json!({})
-    };
-
-    let mut ownership = read_gortex_ownership(install_root)?;
-    let key = gortex_ownership_key("opencode", &path);
-
-    let servers = root.as_object_mut().and_then(|obj| {
-        if !obj.contains_key("mcp") {
-            obj.insert("mcp".to_string(), json!({}));
-        }
-        obj.get_mut("mcp")?.as_object_mut()
-    });
-
-    let servers = match servers {
-        Some(s) => s,
-        None => return Err("OpenCode 的 mcp 不是对象".to_string()),
-    };
-
-    let exists = servers.contains_key("gortex");
-    let existing = servers.get("gortex").cloned().unwrap_or(Value::Null);
-
-    if remove {
-        if !exists {
-            ownership.platforms.remove(&key);
-            let _ = write_gortex_ownership(install_root, &ownership);
-            return Ok(false);
-        }
-        let owned = ownership.platforms.get(&key).cloned().unwrap_or_default();
-        if (owned.fingerprint.is_empty() || owned.fingerprint != gortex_json_artifact_fingerprint(&existing))
-            && !gortex_opencode_entry_looks_managed(&existing)
-        {
-            return Err("OpenCode 的 gortex MCP 已被用户修改，已保留".to_string());
-        }
-        servers.remove("gortex");
-        ownership.platforms.remove(&key);
-    } else {
-        let entry = gortex_opencode_mcp_entry(executable, install_root);
-        if exists {
-            let owned = ownership.platforms.get(&key).cloned().unwrap_or_default();
-            if !gortex_mcp_registration_allowed(&existing, &entry, &owned) && !gortex_opencode_entry_looks_managed(&existing) {
-                return Err("OpenCode 已存在用户配置的 gortex MCP，已保留".to_string());
-            }
-        }
-        servers.insert("gortex".to_string(), entry.clone());
-        ownership.platforms.insert(
-            key,
-            GortexOwnedMCP {
-                fingerprint: gortex_json_artifact_fingerprint(&entry),
-            },
-        );
-    }
-
-    if servers.is_empty() {
-        if let Some(obj) = root.as_object_mut() {
-            obj.remove("mcp");
-        }
-    }
-
-    if let Some(p) = path.parent() {
-        let _ = fs::create_dir_all(p);
-    }
-    let data = serde_json::to_string_pretty(&root).map_err(|e| format!("序列化失败: {}", e))?;
-    fs::write(&path, format!("{}\n", data)).map_err(|e| format!("写入 OpenCode 配置失败: {}", e))?;
-    write_gortex_ownership(install_root, &ownership)?;
-
-    Ok(true)
+    update_json_mcp_config_owned_at_path("opencode", &path, executable, install_root, remove)
 }
 
 fn toml_strip_comment_outside_strings(line: &str) -> &str {
@@ -1414,28 +1441,24 @@ pub fn codex_toml_entry_matches_expected(
     Ok(())
 }
 
-pub fn update_codex_mcp_config_owned(
+pub fn update_codex_mcp_config_owned_at_path(
+    path: &Path,
     executable: &str,
     install_root: &Path,
     remove: bool,
 ) -> Result<bool, String> {
-    let path = match gortex_config_path("codex") {
-        Some(p) => p,
-        None => return Ok(false),
-    };
-
     let _codex_write_guard = CODEX_GLOBAL_CONFIG_WRITE_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
 
     let content = if path.is_file() {
-        fs::read_to_string(&path).map_err(|e| format!("读取 Codex config.toml 失败: {}", e))?
+        fs::read_to_string(path).map_err(|e| format!("读取 Codex config.toml 失败: {}", e))?
     } else {
         String::new()
     };
 
     let mut ownership = read_gortex_ownership(install_root)?;
-    let key = gortex_ownership_key("codex", &path);
+    let key = gortex_ownership_key("codex", path);
     let owned_fp = ownership
         .platforms
         .get(&key)
@@ -1448,18 +1471,27 @@ pub fn update_codex_mcp_config_owned(
 
     if remove {
         if existing_block.is_none() {
-            ownership.platforms.remove(&key);
-            let _ = write_gortex_ownership(install_root, &ownership);
+            let had_key = ownership.platforms.remove(&key).is_some();
+            if had_key {
+                let _ = write_gortex_ownership(install_root, &ownership);
+            }
             return Ok(false);
         }
         if codex_toml_entry_matches_expected(existing_block.as_deref(), &owned_fp, true, &entry).is_err() {
             return Err("Codex 的 gortex MCP 已被用户修改，已保留".to_string());
         }
         let new_content = join_codex_toml_with_block(&remaining, None);
-        if let Some(p) = path.parent() {
-            let _ = fs::create_dir_all(p);
+        if new_content.trim().is_empty() {
+            if path.is_file() {
+                let _ = fs::remove_file(path);
+                cleanup_empty_global_mcp_parent_dir(path);
+            }
+        } else {
+            if let Some(p) = path.parent() {
+                let _ = fs::create_dir_all(p);
+            }
+            fs::write(path, new_content).map_err(|e| format!("写入 Codex config.toml 失败: {}", e))?;
         }
-        fs::write(&path, new_content).map_err(|e| format!("写入 Codex config.toml 失败: {}", e))?;
         ownership.platforms.remove(&key);
     } else {
         if codex_toml_entry_matches_expected(existing_block.as_deref(), &owned_fp, false, &entry).is_err() {
@@ -1471,12 +1503,24 @@ pub fn update_codex_mcp_config_owned(
         if let Some(p) = path.parent() {
             let _ = fs::create_dir_all(p);
         }
-        fs::write(&path, new_content).map_err(|e| format!("写入 Codex config.toml 失败: {}", e))?;
+        fs::write(path, new_content).map_err(|e| format!("写入 Codex config.toml 失败: {}", e))?;
         ownership.platforms.insert(key, GortexOwnedMCP { fingerprint: entry_fp });
     }
 
     write_gortex_ownership(install_root, &ownership)?;
     Ok(true)
+}
+
+pub fn update_codex_mcp_config_owned(
+    executable: &str,
+    install_root: &Path,
+    remove: bool,
+) -> Result<bool, String> {
+    let path = match gortex_config_path("codex") {
+        Some(p) => p,
+        None => return Ok(false),
+    };
+    update_codex_mcp_config_owned_at_path(&path, executable, install_root, remove)
 }
 
 pub fn remove_legacy_antigravity_mcp(install_root: &Path) -> Result<bool, String> {
@@ -1486,21 +1530,41 @@ pub fn remove_legacy_antigravity_mcp(install_root: &Path) -> Result<bool, String
     }
     let mut ownership = read_gortex_ownership(install_root)?;
     let key = gortex_ownership_key("antigravity", &path);
-    if !ownership.platforms.contains_key(&key) {
-        return Ok(false);
-    }
+    let has_owned_key = ownership.platforms.contains_key(&key);
     let content = fs::read_to_string(&path).unwrap_or_default();
+    let mut removed = false;
     if let Ok(mut root) = parse_jsonc_value(&content) {
-        if let Some(servers) = root.get_mut("mcpServers").and_then(|s| s.as_object_mut()) {
-            servers.remove("gortex");
-        }
-        if let Ok(out) = serde_json::to_string_pretty(&root) {
-            let _ = fs::write(&path, format!("{}\n", out));
+        let existing = root
+            .get("mcpServers")
+            .and_then(|s| s.get("gortex"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        if !existing.is_null() && (has_owned_key || gortex_mcp_entry_looks_managed(&existing)) {
+            if let Some(servers) = root.get_mut("mcpServers").and_then(|s| s.as_object_mut()) {
+                servers.remove("gortex");
+                removed = true;
+                if servers.is_empty() {
+                    if let Some(obj) = root.as_object_mut() {
+                        obj.remove("mcpServers");
+                    }
+                }
+            }
+            if root.as_object().map(|o| o.is_empty()).unwrap_or(false) {
+                let _ = fs::remove_file(&path);
+                if let Some(parent) = path.parent() {
+                    if parent.file_name().and_then(|s| s.to_str()) == Some("antigravity") {
+                        let _ = fs::remove_dir(parent);
+                    }
+                }
+            } else if let Ok(out) = serde_json::to_string_pretty(&root) {
+                let _ = fs::write(&path, format!("{}\n", out));
+            }
         }
     }
-    ownership.platforms.remove(&key);
-    let _ = write_gortex_ownership(install_root, &ownership);
-    Ok(true)
+    if ownership.platforms.remove(&key).is_some() {
+        let _ = write_gortex_ownership(install_root, &ownership);
+    }
+    Ok(removed)
 }
 
 pub fn upsert_claude_hooks(

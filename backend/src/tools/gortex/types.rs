@@ -87,6 +87,10 @@ pub struct GortexStatusResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub daemon_health: Option<String>,
     pub project_mcp_enabled: bool,
+    #[serde(default)]
+    pub mcp_enabled: bool,
+    #[serde(default)]
+    pub has_mcp_artifacts: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project_mcp_projects: Option<Vec<String>>,
     #[serde(default)]
@@ -101,6 +105,10 @@ pub struct GortexStatusResponse {
     pub integration_present: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_task: Option<GortexActiveTask>,
+    #[serde(default)]
+    pub pending_tasks: Vec<GortexPendingTask>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_notice: Option<String>,
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub takeover_state: Option<String>,
@@ -185,6 +193,71 @@ pub struct GortexDaemonTrackedRepo {
 pub struct GortexActiveTask {
     pub path: String,
     pub action: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GortexPendingTask {
+    pub path: String,
+    pub action: String, // "tracking" | "untracking"
+    pub started_at_unix: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
+pub struct GortexStoreRepoEntry {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub workspace: String,
+    #[serde(default)]
+    pub last_indexed: Option<String>,
+    #[serde(default)]
+    pub stale: bool,
+    #[serde(default)]
+    pub indexed: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
+pub struct GortexCheckoutRemoval {
+    #[serde(default)]
+    pub running: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
+pub struct GortexRepoCheckout {
+    #[serde(default)]
+    pub root_path: String,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub coordinator_live: bool,
+    #[serde(default)]
+    pub removal: GortexCheckoutRemoval,
+}
+
+#[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
+pub struct GortexRepoGraph {
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub served: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
+pub struct GortexRepoFamily {
+    #[serde(default)]
+    pub checkouts: Vec<GortexRepoCheckout>,
+    #[serde(default)]
+    pub graphs: Vec<GortexRepoGraph>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct GortexFamiliesResponse {
+    #[serde(default)]
+    pub families: Vec<GortexRepoFamily>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

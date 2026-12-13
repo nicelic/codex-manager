@@ -92,7 +92,9 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
         let llmtrim_data = llmtrim_status_data(&state, &cfg.llmtrim_path);
         let rtk_data = RtkService::get_status();
         let snip_data = SnipService::get_status();
-        let gortex_data = GortexService::get_status();
+        let gortex_data = tokio::task::spawn_blocking(GortexService::get_status)
+            .await
+            .unwrap_or_else(|_| GortexService::get_status());
 
         let payload_for_hash = json!({
             "proxy": &proxy_data,
@@ -163,7 +165,9 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
                 let llmtrim_data = llmtrim_status_data(&state, &cfg.llmtrim_path);
                 let rtk_data = RtkService::get_status();
                 let snip_data = SnipService::get_status();
-                let gortex_data = GortexService::get_status();
+                let gortex_data = tokio::task::spawn_blocking(GortexService::get_status)
+            .await
+            .unwrap_or_else(|_| GortexService::get_status());
 
                 let payload_for_hash = json!({
                     "proxy": &proxy_data,

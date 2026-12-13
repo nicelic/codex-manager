@@ -1,14 +1,30 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 use tracing::{info, warn};
 
-use super::integrations::{ensure_codex_global_limits_at_path, gortex_config_path};
-use super::service::GortexService;
-use crate::common::windows::clean_path_str;
+use super::integrations::{
+    ensure_codex_global_limits_at_path, global_mcp_entry_exists_at_path, gortex_builtin_prompt_body,
+    gortex_config_path, gortex_cursor_rule_path, gortex_prompt_paths, prompt_markers_exist_at_path,
+    update_codex_mcp_config_owned_at_path, update_json_mcp_config_owned_at_path,
+    upsert_gortex_prompt, GORTEX_AGENTS,
+};
+use super::project_mcp::{
+    ensure_project_gortex_docs_mode, gortex_project_mcp_config_path,
+    gortex_register_project_mcp_for_single_agent, project_cursor_rule_markers_exist,
+    project_git_exclude_markers_exist, project_mcp_entry_exists, resolve_git_info_exclude_path,
+    sync_project_git_exclude, upsert_project_cursor_rule_owned, GORTEX_PROJECT_MCP_AGENTS,
+};
+use std::sync::OnceLock;
+
+use super::service::{path_list_contains, paths_refer_same, GortexService};
+use super::types::{
+    GortexPendingTask, GortexProjectInfo, GortexRepoFamily, GortexStoreRepoEntry,
+};
+use crate::common::windows::{canonicalize_clean, clean_path_str};
 
 const GORTEX_WATCH_DEBOUNCE_MS: u64 = 100;
 
@@ -613,6 +629,9 @@ pub fn reload_gortex_daemon_async() {
         if is_reconcile_paused() {
             return;
         }
+        if !GortexService::get_daemon_status().0 {
+            return;
+        }
         if let Some(exe) = GortexService::get_managed_executable_path() {
             if is_reconcile_paused() {
                 return;
@@ -627,23 +646,430 @@ pub fn reload_gortex_daemon_async() {
     });
 }
 
-static LAST_CONFIG_MOD: Mutex<Option<(SystemTime, u64)>> = Mutex::new(None);
-static LAST_PROJECTS_MOD: Mutex<Option<(SystemTime, u64)>> = Mutex::new(None);
+type FileStatSig = (SystemTime, u64);
+type StoreDbStatSig = (Option<FileStatSig>, Option<FileStatSig>);
+
+static LAST_CONFIG_MOD: Mutex<Option<FileStatSig>> = Mutex::new(None);
+static LAST_PROJECTS_MOD: Mutex<Option<FileStatSig>> = Mutex::new(None);
+static LAST_APP_CONFIG_MOD: Mutex<Option<FileStatSig>> = Mutex::new(None);
+static LAST_STORE_DB_MOD: Mutex<Option<StoreDbStatSig>> = Mutex::new(None);
+static TRACK_RECONCILE_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+
+fn track_reconcile_lock() -> &'static tokio::sync::Mutex<()> {
+    TRACK_RECONCILE_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+fn store_db_stat_sig(install_root: &Path) -> StoreDbStatSig {
+    let store_dir = install_root.join("data").join("gortex").join("store");
+    (
+        file_stat_sig(&store_dir.join("store.sqlite")),
+        file_stat_sig(&store_dir.join("store.sqlite-wal")),
+    )
+}
+
+#[derive(Default)]
+pub struct McpPatrolSnapshots {
+    pub files: HashMap<PathBuf, (SystemTime, u64)>,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct McpPatrolOutcome {
+    pub healed_global: usize,
+    pub healed_projects: usize,
+    pub watch_changed: bool,
+    pub warnings: Vec<String>,
+}
+
+static PATROL_SNAPSHOTS: Mutex<Option<McpPatrolSnapshots>> = Mutex::new(None);
+
+fn file_stat_sig(path: &Path) -> Option<(SystemTime, u64)> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let mtime = meta.modified().ok()?;
+    Some((mtime, meta.len()))
+}
 
 pub fn refresh_watch_enforcer_snapshots(config_path: &Path, registry_path: &Path) {
-    let config_snap = fs::metadata(config_path)
-        .ok()
-        .and_then(|meta| meta.modified().ok().map(|mtime| (mtime, meta.len())));
+    let config_snap = file_stat_sig(config_path);
     if let Ok(mut lock) = LAST_CONFIG_MOD.lock() {
         *lock = config_snap;
     }
 
-    let registry_snap = fs::metadata(registry_path)
-        .ok()
-        .and_then(|meta| meta.modified().ok().map(|mtime| (mtime, meta.len())));
+    let registry_snap = file_stat_sig(registry_path);
     if let Ok(mut lock) = LAST_PROJECTS_MOD.lock() {
         *lock = registry_snap;
     }
+
+    let app_cfg_path = GortexService::app_config_path();
+    let app_cfg_snap = file_stat_sig(&app_cfg_path);
+    if let Ok(mut lock) = LAST_APP_CONFIG_MOD.lock() {
+        *lock = app_cfg_snap;
+    }
+}
+
+pub fn clear_mcp_patrol_snapshots() {
+    if let Ok(mut lock) = PATROL_SNAPSHOTS.lock() {
+        if let Some(ref mut snaps) = *lock {
+            snaps.files.clear();
+        }
+    }
+}
+
+pub fn invalidate_project_patrol_snapshots(project: &str) {
+    let clean = clean_path_str(project);
+    if clean.is_empty() {
+        return;
+    }
+    let prefix = clean.replace('/', "\\").to_ascii_lowercase();
+    if let Ok(mut lock) = PATROL_SNAPSHOTS.lock() {
+        if let Some(ref mut snaps) = *lock {
+            snaps.files.retain(|p, _| {
+                let s = clean_path_str(&p.to_string_lossy()).to_ascii_lowercase();
+                !s.starts_with(&prefix)
+            });
+        }
+    }
+}
+
+/// 刷新已知全局和已 track 项目配置文件的 `(mtime, len)` 快照，避免刚写入后下轮巡检重读。
+pub fn warm_mcp_patrol_snapshots(tracked_projects: &[String]) {
+    let mut next = McpPatrolSnapshots::default();
+    for agent in GORTEX_AGENTS {
+        if let Some(p) = gortex_config_path(agent) {
+            if let Some(sig) = file_stat_sig(&p) {
+                next.files.insert(p, sig);
+            }
+        }
+        for p in gortex_prompt_paths(agent) {
+            if let Some(sig) = file_stat_sig(&p) {
+                next.files.insert(p, sig);
+            }
+        }
+    }
+    for proj in tracked_projects {
+        if !Path::new(proj).is_dir() {
+            continue;
+        }
+        let yaml_path = Path::new(proj).join(".gortex.yaml");
+        if let Some(sig) = file_stat_sig(&yaml_path) {
+            next.files.insert(yaml_path, sig);
+        }
+        let cursor_rule = gortex_cursor_rule_path(proj);
+        if let Some(sig) = file_stat_sig(&cursor_rule) {
+            next.files.insert(cursor_rule, sig);
+        }
+        for agent in GORTEX_PROJECT_MCP_AGENTS {
+            if let Some(p) = gortex_project_mcp_config_path(agent, proj) {
+                if let Some(sig) = file_stat_sig(&p) {
+                    next.files.insert(p, sig);
+                }
+            }
+        }
+        if let Some(exclude_path) = resolve_git_info_exclude_path(proj) {
+            if let Some(sig) = file_stat_sig(&exclude_path) {
+                next.files.insert(exclude_path, sig);
+            }
+        }
+    }
+    if let Ok(mut lock) = PATROL_SNAPSHOTS.lock() {
+        *lock = Some(next);
+    }
+}
+
+pub fn gortex_watch_yaml_keys_exist(yaml_path: &Path) -> bool {
+    if !yaml_path.is_file() {
+        return false;
+    }
+    let Ok(content) = fs::read_to_string(yaml_path) else {
+        return false;
+    };
+    let Ok(serde_yaml::Value::Mapping(map)) = serde_yaml::from_str::<serde_yaml::Value>(&content) else {
+        return false;
+    };
+    let has_watch = map
+        .get(serde_yaml::Value::String("watch".to_string()))
+        .map(|v| v.is_mapping())
+        .unwrap_or(false);
+    let has_exclude = map
+        .get(serde_yaml::Value::String("exclude".to_string()))
+        .map(|v| v.is_sequence())
+        .unwrap_or(false);
+    has_watch && has_exclude
+}
+
+/// 极低耗能巡检（纯路径参数化版本，便于单测）：
+/// - `mcp_enabled == false` 时直接清空快照返回，零磁盘读写；
+/// - `mcp_enabled == true` 时对文件先做 `(mtime, len)` 快照短路，未变更零读取；
+/// - 仅在文件消失或 `(mtime, len)` 变化且 Gortex 条目/标记被移除时补上（不核对正文内容）；
+/// - `.gortex/*.md` 仅做 `is_file()` 存在性检查，缺失才补写。
+pub fn reconcile_mcp_patrol_at_paths(
+    mcp_enabled: bool,
+    exe_str: &str,
+    install_root: &Path,
+    tracked_projects: &[String],
+    global_mcp_paths: &[(&str, PathBuf)],
+    global_prompt_paths: &[PathBuf],
+    snapshots: &mut McpPatrolSnapshots,
+) -> McpPatrolOutcome {
+    let mut outcome = McpPatrolOutcome::default();
+    if !mcp_enabled {
+        snapshots.files.clear();
+        return outcome;
+    }
+
+    // 1. 全平台全局 MCP 配置巡检
+    for (agent, cfg_path) in global_mcp_paths {
+        let current_sig = file_stat_sig(cfg_path);
+        let need_check = match (current_sig, snapshots.files.get(cfg_path)) {
+            (None, _) => true,
+            (Some(cur), Some(prev)) if cur == *prev => false,
+            (Some(_), _) => true,
+        };
+        if !need_check {
+            continue;
+        }
+        let exists = global_mcp_entry_exists_at_path(agent, cfg_path);
+        if !exists {
+            let res = if *agent == "codex" {
+                update_codex_mcp_config_owned_at_path(cfg_path, exe_str, install_root, false)
+            } else {
+                update_json_mcp_config_owned_at_path(agent, cfg_path, exe_str, install_root, false)
+            };
+            match res {
+                Ok(_) => outcome.healed_global += 1,
+                Err(e) => outcome.warnings.push(format!("{} 全局 MCP 自愈: {}", agent, e)),
+            }
+        }
+        if let Some(after_sig) = file_stat_sig(cfg_path) {
+            snapshots.files.insert(cfg_path.clone(), after_sig);
+        } else {
+            snapshots.files.remove(cfg_path);
+        }
+    }
+
+    // 2. 全平台全局内置提示词巡检
+    let builtin_body = gortex_builtin_prompt_body();
+    for prompt_path in global_prompt_paths {
+        let current_sig = file_stat_sig(prompt_path);
+        let need_check = match (current_sig, snapshots.files.get(prompt_path)) {
+            (None, _) => true,
+            (Some(cur), Some(prev)) if cur == *prev => false,
+            (Some(_), _) => true,
+        };
+        if !need_check {
+            continue;
+        }
+        if !prompt_markers_exist_at_path(prompt_path) {
+            match upsert_gortex_prompt(prompt_path, builtin_body) {
+                Ok((true, _)) => outcome.healed_global += 1,
+                Ok((false, _)) => {}
+                Err(e) => outcome.warnings.push(format!("全局提示词自愈 ({}): {}", prompt_path.display(), e)),
+            }
+        }
+        if let Some(after_sig) = file_stat_sig(prompt_path) {
+            snapshots.files.insert(prompt_path.clone(), after_sig);
+        } else {
+            snapshots.files.remove(prompt_path);
+        }
+    }
+
+    // 3. 已 track 项目级产物巡检
+    for proj in tracked_projects {
+        if !Path::new(proj).is_dir() {
+            continue;
+        }
+
+        // 3a. `.gortex/` 目录与 10 个 `.md` 文档（仅检查文件存在，不核对文件内容）
+        let doc_warns = ensure_project_gortex_docs_mode(proj, install_root, false);
+        outcome.warnings.extend(doc_warns);
+
+        // 3b. `.gortex.yaml`
+        let yaml_path = Path::new(proj).join(".gortex.yaml");
+        let yaml_sig = file_stat_sig(&yaml_path);
+        let yaml_need_check = match (yaml_sig, snapshots.files.get(&yaml_path)) {
+            (None, _) => true,
+            (Some(cur), Some(prev)) if cur == *prev => false,
+            (Some(_), _) => true,
+        };
+        if yaml_need_check {
+            if !gortex_watch_yaml_keys_exist(&yaml_path) {
+                match ensure_gortex_watch_config(proj) {
+                    Ok(true) => {
+                        outcome.watch_changed = true;
+                        outcome.healed_projects += 1;
+                    }
+                    Ok(false) => {}
+                    Err(e) => outcome.warnings.push(format!("项目 .gortex.yaml 自愈 ({}): {}", proj, e)),
+                }
+            }
+            if let Some(after_sig) = file_stat_sig(&yaml_path) {
+                snapshots.files.insert(yaml_path, after_sig);
+            }
+        }
+
+        // 3c. Cursor 项目规则 `.cursor/rules/gortex-workflow.mdc`
+        let cursor_rule = gortex_cursor_rule_path(proj);
+        let rule_sig = file_stat_sig(&cursor_rule);
+        let rule_need_check = match (rule_sig, snapshots.files.get(&cursor_rule)) {
+            (None, _) => true,
+            (Some(cur), Some(prev)) if cur == *prev => false,
+            (Some(_), _) => true,
+        };
+        if rule_need_check {
+            if !project_cursor_rule_markers_exist(&cursor_rule) {
+                let w = upsert_project_cursor_rule_owned(proj, install_root);
+                if w.is_empty() {
+                    outcome.healed_projects += 1;
+                } else {
+                    outcome.warnings.extend(w);
+                }
+            }
+            if let Some(after_sig) = file_stat_sig(&cursor_rule) {
+                snapshots.files.insert(cursor_rule, after_sig);
+            }
+        }
+
+        // 3d. 项目级 MCP（6 个平台）
+        for agent in GORTEX_PROJECT_MCP_AGENTS {
+            let Some(cfg_path) = gortex_project_mcp_config_path(agent, proj) else {
+                continue;
+            };
+            let cur_sig = file_stat_sig(&cfg_path);
+            let need_check = match (cur_sig, snapshots.files.get(&cfg_path)) {
+                (None, _) => true,
+                (Some(cur), Some(prev)) if cur == *prev => false,
+                (Some(_), _) => true,
+            };
+            if !need_check {
+                continue;
+            }
+            if !project_mcp_entry_exists(agent, &cfg_path) {
+                let w = gortex_register_project_mcp_for_single_agent(
+                    proj,
+                    agent,
+                    exe_str,
+                    install_root,
+                    None,
+                );
+                if w.is_empty() {
+                    outcome.healed_projects += 1;
+                } else {
+                    outcome.warnings.extend(w);
+                }
+            }
+            if let Some(after_sig) = file_stat_sig(&cfg_path) {
+                snapshots.files.insert(cfg_path, after_sig);
+            }
+        }
+
+        // 3e. `.git/info/exclude`
+        if let Some(exclude_path) = resolve_git_info_exclude_path(proj) {
+            let cur_sig = file_stat_sig(&exclude_path);
+            let need_check = match (cur_sig, snapshots.files.get(&exclude_path)) {
+                (None, _) => true,
+                (Some(cur), Some(prev)) if cur == *prev => false,
+                (Some(_), _) => true,
+            };
+            if need_check {
+                if !project_git_exclude_markers_exist(&exclude_path) {
+                    match sync_project_git_exclude(proj, false) {
+                        Ok(true) => outcome.healed_projects += 1,
+                        Ok(false) => {}
+                        Err(e) => outcome.warnings.push(format!(".git/info/exclude 自愈 ({}): {}", proj, e)),
+                    }
+                }
+                if let Some(after_sig) = file_stat_sig(&exclude_path) {
+                    snapshots.files.insert(exclude_path, after_sig);
+                }
+            }
+        }
+    }
+
+    outcome
+}
+
+fn collect_live_global_mcp_paths() -> Vec<(&'static str, PathBuf)> {
+    let mut out = Vec::new();
+    for &agent in GORTEX_AGENTS {
+        if let Some(p) = gortex_config_path(agent) {
+            out.push((agent, p));
+        }
+    }
+    out
+}
+
+fn collect_live_global_prompt_paths() -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for &agent in GORTEX_AGENTS {
+        for p in gortex_prompt_paths(agent) {
+            let key = clean_path_str(&p.to_string_lossy()).to_ascii_lowercase();
+            if seen.insert(key) {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+pub fn reconcile_mcp_patrol_once() -> McpPatrolOutcome {
+    if is_reconcile_paused() {
+        return McpPatrolOutcome::default();
+    }
+    let Ok(_reconcile_guard) = RECONCILE_MUTEX.try_lock() else {
+        return McpPatrolOutcome::default();
+    };
+    if is_reconcile_paused() {
+        return McpPatrolOutcome::default();
+    }
+
+    let enabled = GortexService::is_mcp_enabled();
+    if !enabled {
+        clear_mcp_patrol_snapshots();
+        return McpPatrolOutcome::default();
+    }
+
+    let Some(exe) = GortexService::get_managed_executable_path() else {
+        return McpPatrolOutcome::default();
+    };
+    let install_root = GortexService::get_install_dir();
+    let exe_str = exe.to_string_lossy().to_string();
+    let mut tracked = GortexService::get_tracked_projects();
+    tracked.retain(|p| !GortexService::is_untrack_suppressed(p));
+    let global_mcp_paths = collect_live_global_mcp_paths();
+    let global_prompt_paths = collect_live_global_prompt_paths();
+
+    let mut lock = PATROL_SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner());
+    let snaps = lock.get_or_insert_with(McpPatrolSnapshots::default);
+    let outcome = reconcile_mcp_patrol_at_paths(
+        true,
+        &exe_str,
+        &install_root,
+        &tracked,
+        &global_mcp_paths,
+        &global_prompt_paths,
+        snaps,
+    );
+    drop(lock);
+
+    if (outcome.healed_global > 0 || outcome.healed_projects > 0) && !outcome.warnings.is_empty() {
+        for w in &outcome.warnings {
+            warn!("[Gortex Patrol] {}", w);
+        }
+    } else if outcome.healed_global > 0 || outcome.healed_projects > 0 {
+        info!(
+            "[Gortex Patrol] 已自动补齐缺失配置（全局 {} 项，项目 {} 项）。",
+            outcome.healed_global, outcome.healed_projects
+        );
+    }
+
+    if outcome.watch_changed && !is_reconcile_paused() {
+        reload_gortex_daemon_async();
+    }
+
+    outcome
 }
 
 pub fn reconcile_gortex_workspaces(default_workspace: &str) -> Result<(), String> {
@@ -673,23 +1099,7 @@ pub fn reconcile_gortex_workspaces(default_workspace: &str) -> Result<(), String
     let registry_path = GortexService::get_project_registry_path();
     refresh_watch_enforcer_snapshots(&config_path, &registry_path);
 
-    let active_config_paths = read_gortex_config_repo_paths(&config_path);
-    let mut watch_changed = false;
-    for project in &projects {
-        let in_active_config = active_config_paths
-            .iter()
-            .any(|cp| cp.eq_ignore_ascii_case(project));
-        if !in_active_config {
-            continue;
-        }
-        if let Ok(c) = ensure_gortex_watch_config(project) {
-            if c {
-                watch_changed = true;
-            }
-        }
-    }
-
-    if (config_changed || watch_changed) && !is_reconcile_paused() {
+    if config_changed && !is_reconcile_paused() {
         reload_gortex_daemon_async();
     }
 
@@ -752,6 +1162,320 @@ pub fn reconcile_codex_global_limits() -> Result<bool, String> {
     reconcile_codex_global_limits_at_path(&path, &LAST_CODEX_CONFIG_MOD)
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ManagedDbReconcilePlan {
+    pub completed_tracking: Vec<String>,
+    pub expired_tracking: Vec<String>,
+    pub newly_discovered_projects: Vec<String>,
+}
+
+pub struct ManagedDbReconcileInput<'a> {
+    pub tracked_projects: &'a [String],
+    pub store_repos: &'a [GortexStoreRepoEntry],
+    pub store_available: bool,
+    pub daemon_projs: &'a [GortexProjectInfo],
+    pub families: &'a [GortexRepoFamily],
+    pub config_paths: &'a [String],
+    pub pending_tasks: &'a [GortexPendingTask],
+    pub suppressed_paths: &'a [String],
+    pub daemon_alive: bool,
+    pub now_unix: i64,
+    pub max_pending_age_secs: i64,
+}
+
+fn is_repo_confirmed_indexed_and_ready(
+    candidate: &str,
+    input: &ManagedDbReconcileInput<'_>,
+) -> bool {
+    let checkout = input
+        .families
+        .iter()
+        .flat_map(|f| f.checkouts.iter())
+        .find(|c| paths_refer_same(&c.root_path, candidate));
+    if let Some(c) = checkout {
+        if c.coordinator_live || c.removal.running {
+            return false;
+        }
+        if !c.state.is_empty() && c.state != "checkout_ready" {
+            return false;
+        }
+    }
+
+    let daemon_entry = input
+        .daemon_projs
+        .iter()
+        .find(|p| paths_refer_same(&p.path, candidate));
+    let store_entry = input
+        .store_repos
+        .iter()
+        .find(|r| paths_refer_same(&r.path, candidate));
+
+    if input.daemon_alive {
+        if let Some(dp) = daemon_entry {
+            if matches!(dp.status.as_str(), "indexing" | "unindexed" | "missing") {
+                return false;
+            }
+            if dp.status == "empty" {
+                return true;
+            }
+            if input.store_available {
+                return store_entry.map(|se| se.indexed).unwrap_or(false);
+            }
+            return true;
+        }
+        return false;
+    }
+
+    store_entry.map(|se| se.indexed).unwrap_or(false)
+}
+
+pub fn evaluate_managed_db_reconciliation<F>(
+    input: &ManagedDbReconcileInput<'_>,
+    dir_exists: F,
+) -> ManagedDbReconcilePlan
+where
+    F: Fn(&str) -> bool,
+{
+    let mut plan = ManagedDbReconcilePlan::default();
+
+    // 1. 判定所有处于 tracking 中的任务是否已入库建图完成或已超时失败
+    for task in input.pending_tasks {
+        if task.action != "tracking" {
+            continue;
+        }
+        if is_repo_confirmed_indexed_and_ready(&task.path, input) {
+            plan.completed_tracking.push(task.path.clone());
+            continue;
+        }
+        let seen_anywhere = path_list_contains(input.config_paths, &task.path)
+            || input
+                .daemon_projs
+                .iter()
+                .any(|p| paths_refer_same(&p.path, &task.path))
+            || input
+                .store_repos
+                .iter()
+                .any(|r| paths_refer_same(&r.path, &task.path));
+        if !seen_anywhere
+            && input.now_unix.saturating_sub(task.started_at_unix) >= input.max_pending_age_secs
+        {
+            plan.expired_tracking.push(task.path.clone());
+        }
+    }
+
+    // 2. 从受管数据库与受管 daemon 发现尚未被本地记录吸纳的新 track 项目
+    let mut candidates: Vec<String> = Vec::new();
+    for r in input.store_repos {
+        let clean = clean_path_str(&r.path);
+        if !clean.is_empty() && !path_list_contains(&candidates, &clean) {
+            candidates.push(clean);
+        }
+    }
+    for p in input.daemon_projs {
+        let clean = clean_path_str(&p.path);
+        if !clean.is_empty() && !path_list_contains(&candidates, &clean) {
+            candidates.push(clean);
+        }
+    }
+
+    for cand in candidates {
+        if !dir_exists(&cand) {
+            continue;
+        }
+        if path_list_contains(input.tracked_projects, &cand)
+            || path_list_contains(input.suppressed_paths, &cand)
+            || input
+                .pending_tasks
+                .iter()
+                .any(|t| paths_refer_same(&t.path, &cand))
+            || path_list_contains(&plan.completed_tracking, &cand)
+        {
+            continue;
+        }
+        if is_repo_confirmed_indexed_and_ready(&cand, input) {
+            plan.newly_discovered_projects.push(cand);
+        }
+    }
+
+    plan
+}
+
+pub async fn reconcile_tracks_once() -> bool {
+    if is_reconcile_paused() {
+        return false;
+    }
+    let _guard = track_reconcile_lock().lock().await;
+    if is_reconcile_paused() {
+        return false;
+    }
+
+    let Some(exe) = GortexService::get_managed_executable_path() else {
+        return false;
+    };
+    let install_root = GortexService::get_install_dir();
+    let store_sqlite = install_root.join("data").join("gortex").join("store").join("store.sqlite");
+    let config_path = install_root.join("config").join("gortex").join("config.yaml");
+    let pending_tasks = GortexService::get_pending_tasks();
+    let (daemon_proc_running, _, _, _) = GortexService::get_daemon_detailed_status();
+
+    if pending_tasks.is_empty() && !store_sqlite.is_file() && !daemon_proc_running {
+        if let Ok(mut lock) = LAST_STORE_DB_MOD.lock() {
+            *lock = Some(store_db_stat_sig(&install_root));
+        }
+        return false;
+    }
+
+    let exe_clone = exe.clone();
+    let install_clone = install_root.clone();
+    let config_clone = config_path.clone();
+    let store_clone = store_sqlite.clone();
+
+    let probe_res = tokio::task::spawn_blocking(move || {
+        let exe_str = exe_clone.to_string_lossy().to_string();
+        GortexService::clear_tracked_status_cache();
+        let (daemon_projs, _, daemon_alive, _) = GortexService::query_daemon_tracked_details(&exe_str);
+        let backend_arg = if !daemon_alive && store_clone.is_file() {
+            Some(store_clone.as_path())
+        } else {
+            None
+        };
+        let (store_repos, store_available) = if store_clone.is_file() || daemon_alive {
+            match GortexService::query_gortex_store_repos(&exe_clone, backend_arg) {
+                Ok(rows) => (rows, true),
+                Err(_) => (Vec::new(), false),
+            }
+        } else {
+            (Vec::new(), false)
+        };
+        let families = if daemon_alive {
+            GortexService::query_gortex_repo_families(&exe_clone).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let config_paths = read_gortex_config_repo_paths(&config_clone);
+        let tracked = GortexService::get_tracked_projects();
+        let suppressed = GortexService::active_untrack_suppress_keys();
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+
+        let reconcile_input = ManagedDbReconcileInput {
+            tracked_projects: &tracked,
+            store_repos: &store_repos,
+            store_available,
+            daemon_projs: &daemon_projs,
+            families: &families,
+            config_paths: &config_paths,
+            pending_tasks: &pending_tasks,
+            suppressed_paths: &suppressed,
+            daemon_alive,
+            now_unix,
+            max_pending_age_secs: 600,
+        };
+        let plan = evaluate_managed_db_reconciliation(&reconcile_input, |p| Path::new(p).is_dir());
+
+        let mut changed_ui = false;
+        let mut updated_tracked = tracked;
+        let mut need_save = false;
+        let mut to_provision: Vec<String> = Vec::new();
+        let mut need_reload = false;
+
+        for p in plan
+            .completed_tracking
+            .iter()
+            .chain(plan.newly_discovered_projects.iter())
+        {
+            let clean = if Path::new(p).is_dir() {
+                canonicalize_clean(Path::new(p))
+                    .map(|c| clean_path_str(&c.to_string_lossy()))
+                    .unwrap_or_else(|_| clean_path_str(p))
+            } else {
+                clean_path_str(p)
+            };
+            if clean.is_empty() || GortexService::is_untrack_suppressed(&clean) {
+                continue;
+            }
+            if !path_list_contains(&updated_tracked, &clean) {
+                updated_tracked.push(clean.clone());
+                need_save = true;
+            }
+            if let Ok(true) = upsert_project_in_gortex_config(&config_clone, "default", &clean) {
+                need_reload = true;
+            }
+            to_provision.push(clean);
+        }
+
+        if need_save {
+            if let Err(e) = GortexService::save_tracked_projects(&updated_tracked) {
+                warn!("[Gortex Reconcile] 写入 gortex_tracked_projects 失败: {}", e);
+            } else {
+                changed_ui = true;
+            }
+        }
+
+        if !to_provision.is_empty() && GortexService::is_mcp_enabled() {
+            let mut warns = Vec::new();
+            for proj in &to_provision {
+                GortexService::provision_project_gortex_artifacts(
+                    proj,
+                    &exe_str,
+                    &install_clone,
+                    true,
+                    &mut warns,
+                );
+            }
+            for w in warns {
+                warn!("[Gortex Reconcile] 自动部署项目产物警告: {}", w);
+            }
+            warm_mcp_patrol_snapshots(&updated_tracked);
+            need_reload = true;
+            changed_ui = true;
+        }
+
+        for p in &plan.completed_tracking {
+            GortexService::remove_pending_task(p, Some("tracking"));
+            changed_ui = true;
+            info!("[Gortex Track] 巡检确认 track 建图入库完成: {}", p);
+        }
+        for p in &plan.newly_discovered_projects {
+            changed_ui = true;
+            info!("[Gortex DB Adopt] 发现受管数据库新 track 项目并纳入管理: {}", p);
+        }
+        for p in &plan.expired_tracking {
+            GortexService::remove_pending_task(p, Some("tracking"));
+            GortexService::set_task_notice(Some(format!(
+                "Gortex track 等待建图确认超时（10分钟），请检查路径或 daemon 日志: {}",
+                p
+            )));
+            changed_ui = true;
+        }
+
+        refresh_watch_enforcer_snapshots(&config_clone, &GortexService::get_project_registry_path());
+        if let Ok(mut lock) = LAST_STORE_DB_MOD.lock() {
+            *lock = Some(store_db_stat_sig(&install_clone));
+        }
+
+        (changed_ui, need_save, need_reload)
+    })
+    .await;
+
+    if let Ok((changed_ui, need_save, need_reload)) = probe_res {
+        if need_save {
+            GortexService::sync_app_config_handle_from_disk().await;
+        }
+        if need_reload {
+            reload_gortex_daemon_async();
+        }
+        if changed_ui {
+            GortexService::clear_tracked_status_cache();
+            GortexService::broadcast_status_update_async();
+            return true;
+        }
+    }
+    false
+}
+
 pub fn start_gortex_watch_enforcer() {
     // 0. 启动时执行一次旧版 Hook 与废弃单文件提示词兼容清理
     let install_root = GortexService::get_install_dir();
@@ -761,11 +1485,9 @@ pub fn start_gortex_watch_enforcer() {
     }
     crate::tools::gortex::integrations::cleanup_legacy_global_prompts(&install_root);
 
-    // 1. Initial reconciliation on startup
+    // 1. 启动时执行一次工作区配置对齐 + Codex 全局参数检查 + 若总开关=1 则执行初始 MCP 巡检
     if let Err(e) = reconcile_gortex_workspaces("default") {
-        warn!("Gortex 工作区初始自愈失败: {}", e);
-    } else {
-        info!("Gortex 工作区初始自愈完成。");
+        warn!("Gortex 工作区初始协调失败: {}", e);
     }
 
     match reconcile_codex_global_limits() {
@@ -774,74 +1496,96 @@ pub fn start_gortex_watch_enforcer() {
         Err(e) => warn!("Codex 全局配置文件启动检测失败: {}", e),
     }
 
-    // 2. Track 1: Fast file-stat check (every 2 seconds)
+    if GortexService::is_mcp_enabled() {
+        let _ = reconcile_mcp_patrol_once();
+        info!("Gortex MCP 总开关已开启，已启动全平台及项目级产物低耗能巡检。");
+    } else {
+        clear_mcp_patrol_snapshots();
+        info!("Gortex MCP 总开关未开启，已跳过 MCP/提示词巡检（仅保留 Codex 参数监测）。");
+    }
+
+    // 2. 统一低耗能后台巡检循环（有进行中 track/untrack 任务时 2 秒快速确认，平时 5 秒基于 stat 零开销休眠）
     tokio::spawn(async {
-        let mut interval = tokio::time::interval(Duration::from_secs(2));
+        let _ = reconcile_tracks_once().await;
+
         loop {
-            interval.tick().await;
+            let tick_dur = if GortexService::has_pending_tasks() {
+                Duration::from_secs(2)
+            } else {
+                Duration::from_secs(5)
+            };
+            tokio::time::sleep(tick_dur).await;
             if is_reconcile_paused() {
                 continue;
             }
+
+            // (a) 独立巡检 Codex 全局两个限额参数（不受 MCP 开关影响）
+            match reconcile_codex_global_limits() {
+                Ok(true) => info!("Codex 全局配置文件大小限制已自动恢复或补齐 (100 KiB)。"),
+                Ok(false) => {}
+                Err(e) => warn!("Codex 全局配置文件监测修复失败: {}", e),
+            }
+
+            // (b) 仅当 config.yaml / projects.json / Gortex config.yaml 文件元数据变更时才协调工作区映射
             let install_root = GortexService::get_install_dir();
             let config_path = install_root.join("config").join("gortex").join("config.yaml");
             let registry_path = GortexService::get_project_registry_path();
+            let app_cfg_path = GortexService::app_config_path();
 
-            let mut need_reconcile = false;
+            let mut need_workspace_sync = false;
             let mut config_changed_externally = false;
 
-            if let Ok(meta) = fs::metadata(&config_path) {
-                if let Ok(mtime) = meta.modified() {
-                    let lock = LAST_CONFIG_MOD.lock().unwrap();
-                    if let Some((last_mtime, last_size)) = *lock {
-                        if mtime != last_mtime || meta.len() != last_size {
-                            need_reconcile = true;
-                            config_changed_externally = true;
-                        }
-                    } else {
-                        need_reconcile = true;
-                        config_changed_externally = true;
+            if let Some(sig) = file_stat_sig(&config_path) {
+                let lock = LAST_CONFIG_MOD.lock().unwrap_or_else(|e| e.into_inner());
+                if *lock != Some(sig) {
+                    need_workspace_sync = true;
+                    config_changed_externally = true;
+                }
+            }
+            if !need_workspace_sync {
+                if let Some(sig) = file_stat_sig(&registry_path) {
+                    let lock = LAST_PROJECTS_MOD.lock().unwrap_or_else(|e| e.into_inner());
+                    if *lock != Some(sig) {
+                        need_workspace_sync = true;
                     }
                 }
             }
-
-            if !need_reconcile {
-                if let Ok(meta) = fs::metadata(&registry_path) {
-                    if let Ok(mtime) = meta.modified() {
-                        let lock = LAST_PROJECTS_MOD.lock().unwrap();
-                        if let Some((last_mtime, last_size)) = *lock {
-                            if mtime != last_mtime || meta.len() != last_size {
-                                need_reconcile = true;
-                            }
-                        } else {
-                            need_reconcile = true;
-                        }
+            if let Some(sig) = file_stat_sig(&app_cfg_path) {
+                let changed = {
+                    let lock = LAST_APP_CONFIG_MOD.lock().unwrap_or_else(|e| e.into_inner());
+                    *lock != Some(sig)
+                };
+                if changed {
+                    GortexService::reload_app_config_cache_from_disk();
+                    if let Ok(mut lock) = LAST_APP_CONFIG_MOD.lock() {
+                        *lock = Some(sig);
                     }
+                    need_workspace_sync = true;
                 }
             }
 
             if config_changed_externally {
                 GortexService::clear_tracked_status_cache();
             }
-
-            if need_reconcile {
+            if need_workspace_sync {
                 let _ = reconcile_gortex_workspaces("default");
             }
-        }
-    });
 
-    // 3. Track 2: Periodic full heartbeat check (every 10 seconds)
-    tokio::spawn(async {
-        let mut interval = tokio::time::interval(Duration::from_secs(10));
-        loop {
-            interval.tick().await;
-            if is_reconcile_paused() {
-                continue;
+            // (c) 受管数据库变动或存在进行中 track 任务时，通过 Gortex API/数据库确认收口及纳管外部新增 track
+            let cur_db_sig = store_db_stat_sig(&install_root);
+            let db_changed = {
+                let lock = LAST_STORE_DB_MOD.lock().unwrap_or_else(|e| e.into_inner());
+                *lock != Some(cur_db_sig)
+            };
+            if GortexService::has_pending_tasks() || db_changed || config_changed_externally {
+                let _ = reconcile_tracks_once().await;
             }
-            let _ = reconcile_gortex_workspaces("default");
-            match reconcile_codex_global_limits() {
-                Ok(true) => info!("Codex 全局配置文件大小限制已自动恢复或补齐 (100 KiB)。"),
-                Ok(false) => {}
-                Err(e) => warn!("Codex 全局配置文件监测修复失败: {}", e),
+
+            // (d) 仅当总开关 == 1 时，执行全平台与全部已 track 项目的低耗能巡检
+            if GortexService::is_mcp_enabled_cached() {
+                let _ = reconcile_mcp_patrol_once();
+            } else {
+                clear_mcp_patrol_snapshots();
             }
         }
     });

@@ -1,6 +1,30 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+static APP_CONFIG_FILE_LOCK: Mutex<()> = Mutex::new(());
+
+pub fn app_config_file_lock() -> &'static Mutex<()> {
+    &APP_CONFIG_FILE_LOCK
+}
+
+fn deserialize_gortex_mcp_enabled<'de, D>(deserializer: D) -> Result<u8, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = serde_yaml::Value::deserialize(deserializer)?;
+    let enabled = match val {
+        serde_yaml::Value::Bool(b) => b,
+        serde_yaml::Value::Number(n) => n.as_i64().map(|v| v != 0).unwrap_or(false),
+        serde_yaml::Value::String(s) => {
+            let t = s.trim().to_ascii_lowercase();
+            matches!(t.as_str(), "1" | "true" | "yes" | "on")
+        }
+        _ => false,
+    };
+    Ok(if enabled { 1 } else { 0 })
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -30,6 +54,10 @@ pub struct AppConfig {
     pub retry_interval_seconds: String,
     #[serde(default = "default_retry_status_codes")]
     pub retry_status_codes: String,
+    #[serde(default, deserialize_with = "deserialize_gortex_mcp_enabled")]
+    pub gortex_mcp_enabled: u8,
+    #[serde(default)]
+    pub gortex_tracked_projects: Vec<String>,
 }
 
 pub const UPSTREAM_API_KEY_PLACEHOLDER: &str = "PUT_YOUR_UPSTREAM_API_KEY_HERE";
@@ -78,6 +106,8 @@ impl Default for AppConfig {
             retry_count: default_retry_count(),
             retry_interval_seconds: default_retry_interval(),
             retry_status_codes: default_retry_status_codes(),
+            gortex_mcp_enabled: 0,
+            gortex_tracked_projects: Vec::new(),
         }
     }
 }
@@ -213,11 +243,16 @@ pub fn validate_listen_address(raw: &str) -> Result<SocketAddr, String> {
 }
 
 impl AppConfig {
+    pub fn is_gortex_mcp_enabled(&self) -> bool {
+        self.gortex_mcp_enabled != 0
+    }
+
     pub fn load_or_default<P: AsRef<Path>>(path: P) -> Self {
         let p = path.as_ref();
         if let Ok(content) = std::fs::read_to_string(p) {
             if let Ok(mut cfg) = serde_yaml::from_str::<AppConfig>(&content) {
                 cfg.upstream_api_key = normalize_upstream_api_key(&cfg.upstream_api_key);
+                cfg.gortex_mcp_enabled = if cfg.gortex_mcp_enabled != 0 { 1 } else { 0 };
                 return cfg;
             }
         }
@@ -235,6 +270,33 @@ impl AppConfig {
             .map_err(|e| std::io::Error::other(e.to_string()))?;
         std::fs::write(p, serialized)
     }
+}
+
+pub fn update_app_config_file<F>(path: &Path, mutator: F) -> Result<AppConfig, String>
+where
+    F: FnOnce(&mut AppConfig),
+{
+    let _guard = APP_CONFIG_FILE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut cfg = if path.is_file() {
+        let content =
+            std::fs::read_to_string(path).map_err(|e| format!("读取 config.yaml 失败: {}", e))?;
+        if content.trim().is_empty() {
+            AppConfig::default()
+        } else {
+            serde_yaml::from_str::<AppConfig>(&content)
+                .map_err(|e| format!("解析 config.yaml 失败: {}", e))?
+        }
+    } else {
+        AppConfig::default()
+    };
+    cfg.upstream_api_key = normalize_upstream_api_key(&cfg.upstream_api_key);
+    mutator(&mut cfg);
+    cfg.gortex_mcp_enabled = if cfg.gortex_mcp_enabled != 0 { 1 } else { 0 };
+    cfg.save(path)
+        .map_err(|e| format!("保存 config.yaml 失败: {}", e))?;
+    Ok(cfg)
 }
 
 #[cfg(test)]
@@ -302,5 +364,41 @@ mod tests {
         assert!(validate_listen_address("127.0.0.1:0").is_err());
         assert!(validate_listen_address("127.0.0.1:99999").is_err());
         assert!(validate_listen_address("::1:7788").is_err());
+    }
+
+    #[test]
+    fn test_app_config_gortex_switch_and_tracked_projects_roundtrip() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("app_cfg_gortex_{}_{}", std::process::id(), nonce));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.yaml");
+
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.gortex_mcp_enabled, 0);
+        assert!(!cfg.is_gortex_mcp_enabled());
+        cfg.save(&cfg_path).unwrap();
+
+        let updated = update_app_config_file(&cfg_path, |c| {
+            c.gortex_mcp_enabled = 1;
+            c.gortex_tracked_projects = vec![r"C:\repo\alpha".to_string()];
+        })
+        .unwrap();
+        assert_eq!(updated.gortex_mcp_enabled, 1);
+        assert!(updated.is_gortex_mcp_enabled());
+        assert_eq!(updated.gortex_tracked_projects, vec![r"C:\repo\alpha".to_string()]);
+
+        // Verify YAML accepts both numeric 1/0 and boolean true/false
+        let raw = std::fs::read_to_string(&cfg_path).unwrap();
+        assert!(raw.contains("gortex_mcp_enabled: 1"));
+        let bool_yaml = raw.replace("gortex_mcp_enabled: 1", "gortex_mcp_enabled: true");
+        std::fs::write(&cfg_path, bool_yaml).unwrap();
+        let reloaded = AppConfig::load_or_default(&cfg_path);
+        assert_eq!(reloaded.gortex_mcp_enabled, 1);
+        assert!(reloaded.is_gortex_mcp_enabled());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

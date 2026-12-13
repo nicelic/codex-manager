@@ -188,11 +188,24 @@ pub async fn update_setting(
         }
     }
 
-    if let Err(e) = cfg.save(&state.config_path) {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "saved": false, "message": format!("保存配置文件失败: {}", e) })),
-        ).into_response();
+    {
+        let _guard = crate::common::config::app_config_file_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if state.config_path.is_file() {
+            if let Ok(content) = std::fs::read_to_string(&state.config_path) {
+                if let Ok(disk_cfg) = serde_yaml::from_str::<crate::common::AppConfig>(&content) {
+                    cfg.gortex_mcp_enabled = disk_cfg.gortex_mcp_enabled;
+                    cfg.gortex_tracked_projects = disk_cfg.gortex_tracked_projects;
+                }
+            }
+        }
+        if let Err(e) = cfg.save(&state.config_path) {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "saved": false, "message": format!("保存配置文件失败: {}", e) })),
+            ).into_response();
+        }
     }
     drop(cfg);
 
