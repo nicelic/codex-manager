@@ -3188,8 +3188,8 @@ onBeforeUnmount(() => {
         </div>
         <div v-if="gortexDiagnostics.doctorOutput || gortexDiagnostics.statusOutput" class="llmtrim-control gortex-diagnostics">
           <label><strong>Gortex 验证结果</strong><span>doctor 负责检查 MCP、Hook 与运行证据；status 展示 daemon 的全部 tracked repositories。</span></label>
-          <pre v-if="gortexDiagnostics.doctorOutput">doctor {{ gortexDiagnostics.doctorOk ? '通过' : '返回诊断' }}\n{{ gortexDiagnostics.doctorOutput }}</pre>
-          <pre v-if="gortexDiagnostics.statusOutput">status {{ gortexDiagnostics.statusOk ? '通过' : '不可用' }}\n{{ gortexDiagnostics.statusOutput }}</pre>
+          <pre v-if="gortexDiagnostics.doctorOutput">{{ `doctor ${gortexDiagnostics.doctorOk ? '通过' : '返回诊断'}\n${gortexDiagnostics.doctorOutput}` }}</pre>
+          <pre v-if="gortexDiagnostics.statusOutput">{{ `status ${gortexDiagnostics.statusOk ? '通过' : '不可用'}\n${gortexDiagnostics.statusOutput}` }}</pre>
           <p v-if="gortexDiagnostics.doctorError" class="notice">doctor：{{ gortexDiagnostics.doctorError }}</p>
           <p v-if="gortexDiagnostics.statusError" class="notice">status：{{ gortexDiagnostics.statusError }}</p>
         </div>
