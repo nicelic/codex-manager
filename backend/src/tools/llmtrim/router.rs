@@ -281,13 +281,13 @@ pub(crate) async fn stop_managed_llmtrim(state: &AppState) -> Result<String, Str
     stop_llmtrim_status_viewer(state).await;
     let _operation = state.llmtrim_operation_lock.lock().await;
     let was_selected = route_was_selected(state);
-    crate::server::proxy::activate_llmtrim_route(&state);
+    crate::server::proxy::activate_llmtrim_route(state);
     let path = {
         let cfg = state.config.read().await;
         cfg.llmtrim_path.clone()
     };
 
-    crate::server::proxy::clear_llmtrim_clients(&state).await;
+    crate::server::proxy::clear_llmtrim_clients(state).await;
 
     let stop_path = path.clone();
     let mut result = tokio::task::spawn_blocking(move || LlmtrimService::stop(&stop_path))
@@ -300,13 +300,13 @@ pub(crate) async fn stop_managed_llmtrim(state: &AppState) -> Result<String, Str
         result = persist_llmtrim_route_intent(&path, false);
     }
     if result.is_ok() {
-        crate::server::proxy::deactivate_llmtrim_route(&state);
+        crate::server::proxy::deactivate_llmtrim_route(state);
     } else {
-        crate::server::proxy::finish_llmtrim_route_transition(&state);
+        crate::server::proxy::finish_llmtrim_route_transition(state);
         if !was_selected {
-            crate::server::proxy::deactivate_llmtrim_route(&state);
+            crate::server::proxy::deactivate_llmtrim_route(state);
         } else {
-            crate::server::proxy::refresh_llmtrim_route(&state, &path);
+            crate::server::proxy::refresh_llmtrim_route(state, &path);
         }
     }
     result.map(|()| path)

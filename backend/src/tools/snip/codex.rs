@@ -125,7 +125,7 @@ pub fn locate_codex_executable() -> Result<PathBuf, String> {
             }
         }
         if !candidates.is_empty() {
-            candidates.sort_by(|a, b| b.1.cmp(&a.1));
+            candidates.sort_by_key(|a| std::cmp::Reverse(a.1));
             return Ok(candidates[0].0.clone());
         }
     }
@@ -249,7 +249,7 @@ pub fn codex_snip_hook_identities(data: &[u8]) -> Result<Vec<CodexSnipHookIdenti
             let additional_context_limit = handler
                 .get("additionalContextLimit")
                 .and_then(|l| l.as_u64())
-                .and_then(|l| if l == CODEX_DEFAULT_CONTEXT_LIMIT { None } else { Some(l) });
+                .filter(|&l| l != CODEX_DEFAULT_CONTEXT_LIMIT);
 
             identities.push(CodexSnipHookIdentity {
                 group_index: group_idx,
@@ -494,7 +494,7 @@ pub fn detect_snip_codex_trust() -> Result<SnipCodexTrustInfo, String> {
         }
     };
 
-    if let Some(_) = find_codex_feature_hook_toggle(&config_text, false) {
+    if find_codex_feature_hook_toggle(&config_text, false).is_some() {
         info.status = SNIP_TRUST_DISABLED.to_string();
         info.notice = "Codex Hook 已明确关闭，请先在 Codex 配置中开启，再进行信任审核。".to_string();
         return Ok(info);

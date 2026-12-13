@@ -61,6 +61,8 @@ async fn restore_llmtrim_if_requested(state: AppState) {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let _ = common::tls::ensure_rustls_provider();
+
     let log_path = common::config::runtime_config_dir().join("code-Manager-rust.log");
     if let Some(parent) = log_path.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -68,7 +70,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if let Ok(file) = std::fs::OpenOptions::new()
         .create(true)
-        .write(true)
         .append(true)
         .open(&log_path)
     {

@@ -143,51 +143,6 @@ pub async fn download_and_install_snip(
     install_result
 }
 
-#[cfg(test)]
-mod release_tests {
-    use super::*;
-
-    fn asset(name: &str) -> GithubReleaseAsset {
-        GithubReleaseAsset {
-            name: name.to_string(),
-            browser_download_url: String::new(),
-            size: None,
-        }
-    }
-
-    #[test]
-    fn chooses_only_the_requested_version_and_architecture() {
-        let release = GithubRelease {
-            tag_name: "v0.26.0".to_string(),
-            name: None,
-            published_at: None,
-            prerelease: None,
-            body: None,
-            assets: vec![
-                asset("snip_other_0.26.0_windows_amd64.zip"),
-                asset("snip_0.26.0_windows_arm64.zip"),
-                asset("snip_0.26.0_windows_amd64.zip"),
-            ],
-        };
-
-        assert_eq!(
-            pick_snip_asset_for_arch(&release, "x86_64").unwrap().name,
-            "snip_0.26.0_windows_amd64.zip"
-        );
-        assert_eq!(
-            pick_snip_asset_for_arch(&release, "aarch64").unwrap().name,
-            "snip_0.26.0_windows_arm64.zip"
-        );
-        assert!(pick_snip_asset_for_arch(&release, "x86").is_none());
-
-        let wrong_version = GithubRelease {
-            tag_name: "v0.25.0".to_string(),
-            ..release
-        };
-        assert!(pick_snip_asset_for_arch(&wrong_version, "x86_64").is_none());
-    }
-}
-
 fn install_snip_zip(zip_path: &Path, install_dir: &Path) -> Result<(), String> {
     let file = File::open(zip_path).map_err(|e| format!("打开 snip ZIP 失败: {}", e))?;
     let mut archive = ZipArchive::new(BufReader::new(file))
@@ -256,4 +211,49 @@ pub fn remove_owned_snip_directory(directory: &Path) -> Result<(), String> {
         return Err(format!("拒绝删除非 Snip 专属目录: {}", canonical.display()));
     }
     fs::remove_dir_all(&canonical).map_err(|e| format!("删除 Snip 目录失败: {}", e))
+}
+
+#[cfg(test)]
+mod release_tests {
+    use super::*;
+
+    fn asset(name: &str) -> GithubReleaseAsset {
+        GithubReleaseAsset {
+            name: name.to_string(),
+            browser_download_url: String::new(),
+            size: None,
+        }
+    }
+
+    #[test]
+    fn chooses_only_the_requested_version_and_architecture() {
+        let release = GithubRelease {
+            tag_name: "v0.26.0".to_string(),
+            name: None,
+            published_at: None,
+            prerelease: None,
+            body: None,
+            assets: vec![
+                asset("snip_other_0.26.0_windows_amd64.zip"),
+                asset("snip_0.26.0_windows_arm64.zip"),
+                asset("snip_0.26.0_windows_amd64.zip"),
+            ],
+        };
+
+        assert_eq!(
+            pick_snip_asset_for_arch(&release, "x86_64").unwrap().name,
+            "snip_0.26.0_windows_amd64.zip"
+        );
+        assert_eq!(
+            pick_snip_asset_for_arch(&release, "aarch64").unwrap().name,
+            "snip_0.26.0_windows_arm64.zip"
+        );
+        assert!(pick_snip_asset_for_arch(&release, "x86").is_none());
+
+        let wrong_version = GithubRelease {
+            tag_name: "v0.25.0".to_string(),
+            ..release
+        };
+        assert!(pick_snip_asset_for_arch(&wrong_version, "x86_64").is_none());
+    }
 }

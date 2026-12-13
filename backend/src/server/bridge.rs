@@ -96,7 +96,7 @@ impl Drop for ActiveWsSessionGuard {
 }
 
 pub enum PreparedLocalWs {
-    Tunnel(UpstreamWsConnection),
+    Tunnel(Box<UpstreamWsConnection>),
     BridgeHttp,
     HttpError {
         status: StatusCode,
@@ -383,6 +383,7 @@ pub async fn relay_ws_to_ws(
 }
 
 /// Bridge a local WebSocket session into upstream HTTP/3 / HTTP/2 SSE (or fallback non-streaming HTTPS).
+#[allow(clippy::too_many_arguments)]
 pub async fn handle_ws_to_http_bridge(
     local_ws: AxumWebSocket,
     transport: Arc<UpstreamTransport>,

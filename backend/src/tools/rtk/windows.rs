@@ -256,7 +256,7 @@ pub fn configure_rtk_path(install_dir: &Path) -> Result<(bool, bool), String> {
         if !u || !s {
             return Err("用户或系统 PATH 写入后仍未检测到 RTK-AI 目录".to_string());
         }
-        return Ok((u, s));
+        Ok((u, s))
     }
 
     #[cfg(not(target_os = "windows"))]

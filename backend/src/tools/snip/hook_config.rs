@@ -460,9 +460,8 @@ pub fn split_snip_hook_command(command: &str) -> Option<(String, Vec<String>)> {
         return None;
     }
 
-    let (executable, remaining) = if s.starts_with(r#"\""#) {
+    let (executable, remaining) = if let Some(after_prefix) = s.strip_prefix(r#"\""#) {
         // Handle Windows escaped quote: \"C:/Program Files/.../snip.exe\"
-        let after_prefix = &s[2..];
         let closing = after_prefix.find(r#"\""#)?;
         let exe = &after_prefix[..closing];
         let rem = after_prefix[closing + 2..].trim();

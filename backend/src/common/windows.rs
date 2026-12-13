@@ -87,7 +87,7 @@ pub fn strip_windows_verbatim_prefix<P: AsRef<Path>>(path: P) -> PathBuf {
         return PathBuf::from(format!(r"\\{}", &s[8..]));
     }
     if s.starts_with("//?/UNC/") || s.starts_with("/??/UNC/") {
-        return PathBuf::from(format!(r"\\{}", &s[8..].replace('/', "\\")));
+        return PathBuf::from(format!(r"\\{}", s[8..].replace('/', "\\")));
     }
     if s.starts_with(r"\\?\")
         || s.starts_with(r"\??\")
@@ -334,7 +334,7 @@ pub fn open_log_viewer(title: &str, log_path: &Path) -> Result<u32, String> {
         let child = cmd
             .spawn()
             .map_err(|e| format!("启动日志 CMD 窗口失败: {}", e))?;
-        return Ok(child.id());
+        Ok(child.id())
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -398,8 +398,7 @@ pub fn refresh_shortcut_icons() {
             }
         };
 
-        type HRESULT = i32;
-        use windows_sys::core::GUID;
+        use windows_sys::core::{GUID, HRESULT};
 
         const CLSID_SHELL_LINK: GUID = GUID {
             data1: 0x00021401,

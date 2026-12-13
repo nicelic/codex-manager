@@ -234,9 +234,11 @@ impl RtkService {
         let tag = tag_name.unwrap_or_default();
         download_and_install_rtk(&tag, &install_dir, proxy_url).await?;
 
-        let mut init_state = ManagedToolState::default();
-        init_state.desired_running = false;
-        init_state.running = false;
+        let init_state = ManagedToolState {
+            desired_running: false,
+            running: false,
+            ..Default::default()
+        };
         Self::write_state(&init_state)?;
 
         let status = Self::get_status();
@@ -282,9 +284,7 @@ impl RtkService {
         let (user_path_before, system_path_before, _) = query_rtk_path_status(&install_dir);
 
         // 1. 配置 PATH
-        if let Err(e) = configure_rtk_path(&install_dir) {
-            return Err(e);
-        }
+        configure_rtk_path(&install_dir)?;
 
         // 2. 写入内置命令文档
         let _ = fs::write(install_dir.join("RTK-Codex-commands.md"), RTK_CODEX_COMMANDS);

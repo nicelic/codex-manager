@@ -343,9 +343,11 @@ impl SnipService {
         download_and_install_snip(&selected_tag, &install_dir, proxy_url).await?;
         Self::write_version(&install_dir, &selected_tag)?;
 
-        let mut new_state = ManagedToolState::default();
-        new_state.desired_running = false;
-        new_state.running = false;
+        let new_state = ManagedToolState {
+            desired_running: false,
+            running: false,
+            ..Default::default()
+        };
         Self::write_state(&new_state)?;
 
         Ok(SnipInstallResponse {

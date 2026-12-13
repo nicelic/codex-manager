@@ -29,7 +29,7 @@ pub struct UpdateRequest {
 /// 语义化版本对比：返回 Ordering (Greater / Equal / Less)
 pub fn compare_versions(v1: &str, v2: &str) -> Ordering {
     fn parse_parts(v: &str) -> (Vec<u64>, Option<String>) {
-        let clean = v.trim().trim_start_matches(|c| c == 'v' || c == 'V');
+        let clean = v.trim().trim_start_matches(['v', 'V']);
         let (num_part, pre_part) = match clean.split_once('-') {
             Some((num, pre)) => (num, Some(pre.to_string())),
             None => (clean, None),

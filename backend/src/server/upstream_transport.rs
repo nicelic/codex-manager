@@ -4,7 +4,7 @@ use std::io;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock, RwLock as PoolLock};
+use std::sync::{Arc, RwLock as PoolLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -189,7 +189,7 @@ impl Drop for SessionStreamGuard {
 pub enum UpstreamHttpBody {
     H3 {
         _send_req: H3SendRequest<h3_quinn::OpenStreams, Bytes>,
-        stream: h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+        stream: Box<h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>>,
         _guard: SessionStreamGuard,
     },
     H2 {
@@ -549,7 +549,7 @@ pub struct UpstreamWsConnection {
 }
 
 pub enum UpstreamWsOutcome {
-    Connected(UpstreamWsConnection),
+    Connected(Box<UpstreamWsConnection>),
     Rejected {
         status: reqwest::StatusCode,
         headers: HeaderMap,
@@ -1472,7 +1472,7 @@ impl TransportInner {
             headers,
             body: UpstreamHttpBody::H3 {
                 _send_req: send_req,
-                stream,
+                stream: Box::new(stream),
                 _guard: guard,
             },
         })
@@ -1670,11 +1670,11 @@ impl TransportInner {
             Some(permit),
         ));
 
-        UpstreamWsOutcome::Connected(UpstreamWsConnection {
+        UpstreamWsOutcome::Connected(Box::new(UpstreamWsConnection {
             kind: UpstreamWsKind::H2ExtendedConnect,
             negotiated_protocol,
             ws: WebSocketStream::from_raw_socket(UpstreamWsIo::H2(io), Role::Client, None).await,
-        })
+        }))
     }
 
     async fn connect_h3_extended_connect(
@@ -1740,20 +1740,15 @@ impl TransportInner {
         let headers = response.headers().clone();
         if status != reqwest::StatusCode::OK {
             let mut body = Vec::new();
-            loop {
-                match stream.recv_data().await {
-                    Ok(Some(mut chunk)) => {
-                        let remaining = MAX_RESPONSE_ERROR_BODY.saturating_sub(body.len());
-                        if remaining == 0 {
-                            break;
-                        }
-                        let take = chunk.remaining().min(remaining);
-                        body.extend_from_slice(&chunk.copy_to_bytes(take));
-                        if body.len() >= MAX_RESPONSE_ERROR_BODY {
-                            break;
-                        }
-                    }
-                    _ => break,
+            while let Ok(Some(mut chunk)) = stream.recv_data().await {
+                let remaining = MAX_RESPONSE_ERROR_BODY.saturating_sub(body.len());
+                if remaining == 0 {
+                    break;
+                }
+                let take = chunk.remaining().min(remaining);
+                body.extend_from_slice(&chunk.copy_to_bytes(take));
+                if body.len() >= MAX_RESPONSE_ERROR_BODY {
+                    break;
                 }
             }
             return UpstreamWsOutcome::Rejected {
@@ -1775,11 +1770,11 @@ impl TransportInner {
             Some(permit),
         );
         let io = bridge_h3_websocket_stream(stream, guard);
-        UpstreamWsOutcome::Connected(UpstreamWsConnection {
+        UpstreamWsOutcome::Connected(Box::new(UpstreamWsConnection {
             kind: UpstreamWsKind::H3ExtendedConnect,
             negotiated_protocol,
             ws: WebSocketStream::from_raw_socket(UpstreamWsIo::H3(io), Role::Client, None).await,
-        })
+        }))
     }
 
     async fn get_quic_endpoint_for(
@@ -1978,13 +1973,8 @@ impl TransportInner {
     }
 }
 
-static RUSTLS_PROVIDER_INIT: OnceLock<()> = OnceLock::new();
-
 fn rustls_provider() -> Arc<rustls::crypto::CryptoProvider> {
-    RUSTLS_PROVIDER_INIT.get_or_init(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    });
-    Arc::new(rustls::crypto::ring::default_provider())
+    crate::common::tls::ensure_rustls_provider()
 }
 
 pub fn build_rustls_client_config(
@@ -2018,6 +2008,8 @@ fn build_plain_reqwest_client(
     timeout: Duration,
     extra_root_certs: &[CertificateDer<'static>],
 ) -> Result<reqwest::Client, UpstreamTransportError> {
+    let _ = rustls_provider();
+
     let mut builder = reqwest::Client::builder()
         .connect_timeout(timeout)
         .pool_idle_timeout(Duration::from_secs(90))

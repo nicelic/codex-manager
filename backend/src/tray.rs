@@ -194,7 +194,7 @@ unsafe extern "system" fn wnd_proc(
     let ctx = &mut *ctx_ptr;
 
     if msg == ctx.wm_taskbar_created && ctx.wm_taskbar_created != 0 {
-        let _ = Shell_NotifyIconW(NIM_ADD, &mut ctx.nid);
+        let _ = Shell_NotifyIconW(NIM_ADD, &ctx.nid);
         return 0;
     }
 
@@ -240,7 +240,7 @@ unsafe extern "system" fn wnd_proc(
             }
         }
         WM_COMMAND => {
-            let id = wparam as usize;
+            let id = wparam;
             if id == IDM_OPEN_WEB {
                 let _ = open::that(&ctx.url);
             } else if id == IDM_EXIT {
@@ -283,7 +283,7 @@ unsafe extern "system" fn wnd_proc(
                 return 0;
             }
             if !ctx.nid.hIcon.is_null() {
-                Shell_NotifyIconW(NIM_DELETE, &mut ctx.nid);
+                Shell_NotifyIconW(NIM_DELETE, &ctx.nid);
             }
             PostQuitMessage(0);
             0
@@ -390,11 +390,11 @@ pub fn start_tray(
                 let tip_len = tip.len().min(nid.szTip.len() - 1);
                 nid.szTip[..tip_len].copy_from_slice(&tip[..tip_len]);
 
-                let mut added = Shell_NotifyIconW(NIM_ADD, &mut nid) != 0;
+                let mut added = Shell_NotifyIconW(NIM_ADD, &nid) != 0;
                 if !added {
                     for _ in 1..=5 {
                         std::thread::sleep(std::time::Duration::from_millis(100));
-                        if Shell_NotifyIconW(NIM_ADD, &mut nid) != 0 {
+                        if Shell_NotifyIconW(NIM_ADD, &nid) != 0 {
                             added = true;
                             break;
                         }
@@ -509,10 +509,10 @@ mod tests {
             let tip_len = tip.len().min(nid.szTip.len() - 1);
             nid.szTip[..tip_len].copy_from_slice(&tip[..tip_len]);
 
-            let add_ret = Shell_NotifyIconW(NIM_ADD, &mut nid);
+            let add_ret = Shell_NotifyIconW(NIM_ADD, &nid);
             assert_ne!(add_ret, 0, "Shell_NotifyIconW NIM_ADD should succeed on Default desktop");
 
-            let del_ret = Shell_NotifyIconW(NIM_DELETE, &mut nid);
+            let del_ret = Shell_NotifyIconW(NIM_DELETE, &nid);
             assert_ne!(del_ret, 0, "Shell_NotifyIconW NIM_DELETE should succeed");
 
             DestroyWindow(hwnd);

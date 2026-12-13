@@ -32,8 +32,10 @@ const GORTEX_WINDOWS_ASSET_NAME: &str = "gortex_windows_amd64.zip";
 const GORTEX_PROCESS_STOP_TIMEOUT: Duration = Duration::from_secs(15);
 const GORTEX_UNTRACK_TIMEOUT: Duration = Duration::from_secs(600);
 
+type TrackedStatusCache = (Instant, Vec<GortexProjectInfo>, String, bool, Option<u32>);
+
 static CACHED_VERSION: Mutex<Option<(Instant, String)>> = Mutex::new(None);
-static CACHED_TRACKED_STATUS: Mutex<Option<(Instant, Vec<GortexProjectInfo>, String, bool, Option<u32>)>> = Mutex::new(None);
+static CACHED_TRACKED_STATUS: Mutex<Option<TrackedStatusCache>> = Mutex::new(None);
 static ACTIVE_TASK: Mutex<Option<GortexActiveTask>> = Mutex::new(None);
 static INSTALLING: Mutex<bool> = Mutex::new(false);
 static GORTEX_LIFECYCLE_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
@@ -403,7 +405,7 @@ pub fn build_gortex_project_infos(
         }
     }
 
-    tracked_details.sort_by(|a, b| a.path.to_lowercase().cmp(&b.path.to_lowercase()));
+    tracked_details.sort_by_key(|a| a.path.to_lowercase());
     tracked_details
 }
 
@@ -1493,6 +1495,7 @@ impl GortexService {
             .find(|a| a.name == "checksums.txt")
             .ok_or_else(|| format!("版本 {} 缺少 checksums.txt，无法校验 Gortex 安装包", target_release.tag_name))?;
 
+        let _ = crate::common::tls::ensure_rustls_provider();
         let client = reqwest::Client::builder();
         let client = if let Some(p) = proxy_url {
             client.proxy(reqwest::Proxy::all(p).map_err(|e| format!("代理配置错误: {}", e))?)
@@ -1668,7 +1671,7 @@ impl GortexService {
             if let Some(state) = Self::read_daemon_state() {
                 let phase = state.startup_phase.unwrap_or_default();
                 if (phase == "migrating" || phase == "opening_store")
-                    && state.pid.map(|p| is_pid_alive(p)).unwrap_or(false)
+                    && state.pid.map(is_pid_alive).unwrap_or(false)
                 {
                     info!("检测到 Gortex 守护进程正在启动初始化 ({})，无需重复启动，进入就绪等待...", phase);
                     return Self::wait_for_daemon_ready(&exe);
@@ -2381,10 +2384,10 @@ impl GortexService {
                     UntrackCliOutcome::Blocked(msg) => {
                         return Err(format!("Gortex 离线 untrack 失败: {}", msg));
                     }
-                    UntrackCliOutcome::Failed(msg) => {
-                        if !msg.to_ascii_lowercase().contains("repository not found") {
-                            return Err(format!("Gortex 离线 untrack 失败: {}", msg));
-                        }
+                    UntrackCliOutcome::Failed(msg)
+                        if !msg.to_ascii_lowercase().contains("repository not found") =>
+                    {
+                        return Err(format!("Gortex 离线 untrack 失败: {}", msg));
                     }
                     _ => {}
                 }

@@ -96,7 +96,7 @@ pub(super) fn listener_pid_for_executable(executable: &Path, port: u16) -> Optio
         }
         // u32 storage keeps the variable-length Windows table properly aligned.
         let capacity = (size as usize).max(std::mem::size_of::<MIB_TCPTABLE_OWNER_PID>());
-        let mut buffer = vec![0u32; (capacity + 3) / 4];
+        let mut buffer = vec![0u32; capacity.div_ceil(4)];
         size = (buffer.len() * 4) as u32;
         if GetExtendedTcpTable(
             buffer.as_mut_ptr().cast(),
@@ -248,7 +248,7 @@ fn launch_llmtrim_status_console(working_dir: &Path) -> Result<u32, String> {
         let child = cmd
             .spawn()
             .map_err(|e| format!("启动 llmtrim 状态窗口失败: {}", e))?;
-        return Ok(child.id());
+        Ok(child.id())
     }
 
     #[cfg(not(target_os = "windows"))]

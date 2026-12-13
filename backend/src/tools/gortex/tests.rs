@@ -1,4 +1,5 @@
 #[cfg(test)]
+#[allow(clippy::module_inception)]
 mod tests {
     use crate::tools::gortex::ownership::*;
     use crate::tools::gortex::reconcile::*;
@@ -13,8 +14,10 @@ mod tests {
 
     #[test]
     fn test_ownership_ledger_roundtrip() {
-        let mut ownership = GortexMCPOwnership::default();
-        ownership.project_mcp_enabled = true;
+        let mut ownership = GortexMCPOwnership {
+            project_mcp_enabled: true,
+            ..Default::default()
+        };
         ownership.platforms.insert(
             "codex".to_string(),
             GortexOwnedMCP {
@@ -37,7 +40,7 @@ mod tests {
 
         let json_str = serde_json::to_string(&ownership).expect("serialize");
         let parsed: GortexMCPOwnership = serde_json::from_str(&json_str).expect("deserialize");
-        assert_eq!(parsed.project_mcp_enabled, true);
+        assert!(parsed.project_mcp_enabled);
         assert_eq!(parsed.platforms.len(), 1);
         assert_eq!(parsed.artifacts.len(), 1);
     }
@@ -303,8 +306,8 @@ sandbox = "elevated"
         assert_eq!(st.tracked_repos[0].path, "C:\\EXEXX\\edit-rust");
         assert_eq!(st.tracked_repos[0].files, 92);
         assert_eq!(st.tracked_repos[0].nodes, 3186);
-        assert_eq!(st.tracked_repos[0].loading, false);
-        assert_eq!(st.tracked_repos[1].loading, true);
+        assert!(!st.tracked_repos[0].loading);
+        assert!(st.tracked_repos[1].loading);
     }
 
     #[test]
@@ -489,25 +492,21 @@ projects:
             .any(|p| p.eq_ignore_ascii_case("C:\\work\\seeded")));
 
         // Upsert helper is idempotent and remove only removes top-level repos.
-        assert_eq!(
+        assert!(
             upsert_project_in_gortex_config(&config_path, "default", "C:\\work\\upserted")
-                .expect("first upsert"),
-            true
+                .expect("first upsert")
         );
-        assert_eq!(
-            upsert_project_in_gortex_config(&config_path, "default", "C:\\work\\upserted")
-                .expect("second upsert"),
-            false
+        assert!(
+            !upsert_project_in_gortex_config(&config_path, "default", "C:\\work\\upserted")
+                .expect("second upsert")
         );
-        assert_eq!(
+        assert!(
             remove_project_from_gortex_config(&config_path, "c:/work/app-a")
-                .expect("remove top-level"),
-            true
+                .expect("remove top-level")
         );
-        assert_eq!(
-            remove_project_from_gortex_config(&config_path, "C:\\work\\in-project-repo")
-                .expect("remove projects.* should not alter projects section"),
-            false
+        assert!(
+            !remove_project_from_gortex_config(&config_path, "C:\\work\\in-project-repo")
+                .expect("remove projects.* should not alter projects section")
         );
 
         let final_paths = read_gortex_config_repo_paths(&config_path);
@@ -1499,7 +1498,7 @@ projects:
             let mut wsa: WSADATA = std::mem::zeroed();
             assert_eq!(WSAStartup(0x0202, &mut wsa), 0);
 
-            let listener = socket(AF_UNIX as i32, SOCK_STREAM as i32, 0);
+            let listener = socket(AF_UNIX as i32, SOCK_STREAM, 0);
             assert_ne!(listener, INVALID_SOCKET);
 
             let mut addr: SOCKADDR_UN = std::mem::zeroed();

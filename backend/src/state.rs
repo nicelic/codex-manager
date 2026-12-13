@@ -47,6 +47,8 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(config: AppConfig, config_path: PathBuf) -> Self {
+        let _ = crate::common::tls::ensure_rustls_provider();
+
         let (event_sender, _) = broadcast::channel(100);
         let (shutdown_sender, _) = broadcast::channel(1);
         let (proxy_route_changed, _) = watch::channel(0);

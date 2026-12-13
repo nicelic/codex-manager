@@ -56,7 +56,7 @@ pub fn gortex_embedded_prompt_docs() -> Vec<(String, Vec<u8>)> {
         }
     }
     for &required in GORTEX_DEFAULT_PROMPT_FILES {
-        map.entry(required.to_string()).or_insert_with(Vec::new);
+        map.entry(required.to_string()).or_default();
     }
     map.into_iter().collect()
 }
@@ -825,12 +825,13 @@ pub fn remove_gortex_prompt(path: &Path, _fingerprint: &str) -> Result<bool, Str
 fn cleanup_empty_prompt_parent_dirs(path: &Path) {
     if let Some(parent) = path.parent() {
         let name = parent.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if matches!(name, "rules" | ".cursor" | ".github") {
-            if fs::remove_dir(parent).is_ok() && name == "rules" {
-                if let Some(grand) = parent.parent() {
-                    if grand.file_name().and_then(|s| s.to_str()) == Some(".cursor") {
-                        let _ = fs::remove_dir(grand);
-                    }
+        if matches!(name, "rules" | ".cursor" | ".github")
+            && fs::remove_dir(parent).is_ok()
+            && name == "rules"
+        {
+            if let Some(grand) = parent.parent() {
+                if grand.file_name().and_then(|s| s.to_str()) == Some(".cursor") {
+                    let _ = fs::remove_dir(grand);
                 }
             }
         }

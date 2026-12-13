@@ -46,8 +46,9 @@
 
 ### 环境要求
 - **操作系统**：Windows 10 / 11
-- **Rust**：MSVC 工具链（推荐使用 `rustup` 安装最新稳定版）
-- **Node.js**：用于构建 `frontend/` Vite 前端产物
+- **Rust**：最新稳定版（同时适配 `x86_64-pc-windows-msvc` 与 `x86_64-pc-windows-gnu` MinGW-W64 工具链）
+- **本地构建依赖**：`CMake`（以及 GNU 环境下所需的 `gcc` / `windres`；全栈 TLS 统一基于 `rustls` + `aws-lc-rs` 编译）
+- **Node.js & pnpm**：用于构建 `frontend/` Vite 前端产物（推荐使用 Node.js LTS 稳定版配合 `pnpm`；若在 Windows PowerShell 5.1 下遇到 `pnpm.ps1` 垫片无输出，可改用 `cmd /c pnpm ...` 或通过 `build.bat` 构建）
 
 ### 一键构建
 在仓库根目录执行：
@@ -57,13 +58,14 @@ build.bat
 ```
 
 脚本将依次完成：
-1. 构建 `frontend/` Vue 3 静态产物至 `frontend/dist`；
+1. 优先使用 `pnpm`（若未安装则回退至 `npm`）构建 `frontend/` Vue 3 静态产物至 `frontend/dist`；
 2. 编译 `backend/` Release 二进制（内嵌前端产物与 `gortex/` 提示词资源）；
 3. 输出可执行文件至 `releases\code-Manager-rust.exe`。
 
-### 运行测试
+### 运行测试与检查
 ```powershell
-cargo test --manifest-path backend/Cargo.toml
+cargo test --manifest-path backend/Cargo.toml --no-fail-fast
+cargo clippy --manifest-path backend/Cargo.toml --all-targets
 ```
 
 ---

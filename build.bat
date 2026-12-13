@@ -1,5 +1,6 @@
 @echo off
 setlocal
+chcp 65001 >nul
 
 echo ==================================================
 echo   Building code-Manager-rust (One-Click Release)
@@ -11,29 +12,42 @@ set "RELEASE_EXE=%~dp0releases\code-Manager-rust.exe"
 
 echo [1/3] Building frontend assets (Vite)...
 cd frontend
+set "PKG_MGR=npm"
+where pnpm >nul 2>nul
+if not errorlevel 1 (
+    set "PKG_MGR=pnpm"
+)
+
 if not exist "node_modules" (
-    echo Installing frontend dependencies...
-    call npm install
+    echo Installing frontend dependencies with %PKG_MGR%...
+    if "%PKG_MGR%"=="pnpm" (
+        call pnpm install --frozen-lockfile
+        if errorlevel 1 (
+            call pnpm install
+        )
+    ) else (
+        call npm install
+    )
     if errorlevel 1 (
-        echo [ERROR] npm install failed!
+        echo [ERROR] Frontend dependency install failed!
         cd ..
-        pause
+        call :maybe_pause
         exit /b 1
     )
 )
 
-call npm run build
+call %PKG_MGR% run build
 if errorlevel 1 (
     echo [ERROR] Frontend build failed!
     cd ..
-    pause
+    call :maybe_pause
     exit /b 1
 )
 cd ..
 
 if not exist "frontend\dist\index.html" (
     echo [ERROR] frontend\dist\index.html not found!
-    pause
+    call :maybe_pause
     exit /b 1
 )
 echo [1/3] Frontend build complete.
@@ -44,15 +58,16 @@ cd backend
 cargo build --release
 if errorlevel 1 (
     echo [ERROR] Cargo build --release failed!
+    echo Note: aws-lc-rs requires CMake and a C compiler ^(MSVC or MinGW-W64 GCC + windres^).
     cd ..
-    pause
+    call :maybe_pause
     exit /b 1
 )
 cd ..
 
 if not exist "backend\target\release\code-Manager-rust.exe" (
     echo [ERROR] backend\target\release\code-Manager-rust.exe not found!
-    pause
+    call :maybe_pause
     exit /b 1
 )
 echo [2/3] Backend compilation complete.
@@ -77,7 +92,7 @@ if errorlevel 1 (
 if errorlevel 1 (
     echo [ERROR] Copying to releases\code-Manager-rust.exe failed!
     echo Please make sure code-Manager-rust.exe is closed and not locked.
-    pause
+    call :maybe_pause
     exit /b 1
 )
 
@@ -89,8 +104,12 @@ echo Output File: %~dp0releases\code-Manager-rust.exe
 echo Frontend is fully embedded into the standalone executable.
 echo ==================================================
 echo.
-pause
+call :maybe_pause
 goto :build_success_end
+
+:maybe_pause
+if /i not "%BUILD_NO_PAUSE%"=="1" pause
+exit /b 0
 
 :stop_local_release_process
 powershell -NoProfile -ExecutionPolicy Bypass -Command "$target = [System.IO.Path]::GetFullPath($env:RELEASE_EXE); Get-Process -Name code-Manager-rust -ErrorAction SilentlyContinue | Where-Object Path -eq $target | Stop-Process -Force"

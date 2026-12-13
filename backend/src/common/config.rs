@@ -232,7 +232,7 @@ impl AppConfig {
             let _ = std::fs::create_dir_all(parent);
         }
         let serialized = serde_yaml::to_string(self)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
         std::fs::write(p, serialized)
     }
 }

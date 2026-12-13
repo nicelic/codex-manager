@@ -116,7 +116,7 @@ pub type PlainClient = Client<LlmtrimConnector, Full<Bytes>>;
 
 #[derive(Clone)]
 pub enum LlmtrimTransport {
-    Plain(PlainClient),
+    Plain(Box<PlainClient>),
     /// Test-only and compatibility transport for a local HTTP proxy fixture.
     Reqwest(reqwest::Client),
 }
@@ -136,7 +136,7 @@ impl LlmtrimTransport {
             .pool_timer(TokioTimer::new())
             .pool_idle_timeout(Duration::from_secs(300))
             .pool_max_idle_per_host(16);
-        Self::Plain(builder.build(LlmtrimConnector { address }))
+        Self::Plain(Box::new(builder.build(LlmtrimConnector { address })))
     }
 
     pub fn from_reqwest(client: reqwest::Client) -> Self {

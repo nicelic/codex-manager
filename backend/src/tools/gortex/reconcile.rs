@@ -50,7 +50,7 @@ pub struct ReconcilePauseGuard;
 
 impl Drop for ReconcilePauseGuard {
     fn drop(&mut self) {
-        let _ = RECONCILE_PAUSE_COUNT.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+        let _ = RECONCILE_PAUSE_COUNT.try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
             Some(v.saturating_sub(1))
         });
     }
@@ -302,7 +302,7 @@ pub fn ensure_gortex_global_config_workspaces_at_path(
             for item in existing_repos {
                 if let Some(item_map) = item.as_mapping() {
                     let raw_path = item_map
-                        .get(&serde_yaml::Value::String("path".to_string()))
+                        .get(serde_yaml::Value::String("path".to_string()))
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
                         .trim();
@@ -417,7 +417,7 @@ pub fn read_gortex_config_repo_paths(path: &Path) -> Vec<String> {
                 continue;
             };
             let raw_path = item_map
-                .get(&serde_yaml::Value::String("path".to_string()))
+                .get(serde_yaml::Value::String("path".to_string()))
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .trim();
@@ -433,20 +433,20 @@ pub fn read_gortex_config_repo_paths(path: &Path) -> Vec<String> {
     };
 
     if let Some(repos) = root_map
-        .get(&serde_yaml::Value::String("repos".to_string()))
+        .get(serde_yaml::Value::String("repos".to_string()))
         .and_then(|v| v.as_sequence())
     {
         push_repo_seq(repos);
     }
 
     if let Some(projects) = root_map
-        .get(&serde_yaml::Value::String("projects".to_string()))
+        .get(serde_yaml::Value::String("projects".to_string()))
         .and_then(|v| v.as_mapping())
     {
         for (_, proj_val) in projects {
             if let Some(repos) = proj_val
                 .as_mapping()
-                .and_then(|m| m.get(&serde_yaml::Value::String("repos".to_string())))
+                .and_then(|m| m.get(serde_yaml::Value::String("repos".to_string())))
                 .and_then(|v| v.as_sequence())
             {
                 push_repo_seq(repos);
@@ -498,7 +498,7 @@ pub fn upsert_project_in_gortex_config(
         for item in repos.iter_mut() {
             if let Some(item_map) = item.as_mapping_mut() {
                 let raw_path = item_map
-                    .get(&serde_yaml::Value::String("path".to_string()))
+                    .get(serde_yaml::Value::String("path".to_string()))
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .trim();
@@ -583,7 +583,7 @@ pub fn remove_project_from_gortex_config(path: &Path, project_path: &str) -> Res
             for item in existing {
                 let matched = item
                     .as_mapping()
-                    .and_then(|m| m.get(&serde_yaml::Value::String("path".to_string())))
+                    .and_then(|m| m.get(serde_yaml::Value::String("path".to_string())))
                     .and_then(|v| v.as_str())
                     .map(|raw| clean_path_str(raw).eq_ignore_ascii_case(&clean))
                     .unwrap_or(false);

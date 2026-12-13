@@ -70,47 +70,6 @@ pub fn compute_file_sha256(path: &Path) -> Result<String, String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
-#[cfg(test)]
-mod release_tests {
-    use super::*;
-
-    fn asset(name: &str) -> GithubReleaseAsset {
-        GithubReleaseAsset {
-            name: name.to_string(),
-            browser_download_url: String::new(),
-            size: None,
-        }
-    }
-
-    #[test]
-    fn selects_the_exact_windows_architecture() {
-        assert_eq!(windows_asset_for_arch("x86_64"), "llmtrim-x86_64-pc-windows-msvc.zip");
-        assert_eq!(windows_asset_for_arch("aarch64"), "llmtrim-aarch64-pc-windows-msvc.zip");
-        assert_eq!(windows_asset_for_arch("x86"), "");
-        assert!(!is_windows_zip_asset("llmtrim-x86_64-unknown-linux.zip"));
-        if !target_windows_asset_name().is_empty() {
-            assert!(is_windows_zip_asset(target_windows_asset_name()));
-        }
-    }
-
-    #[test]
-    fn checksum_selection_is_bound_to_the_chosen_zip() {
-        let assets = vec![
-            asset("llmtrim-aarch64-apple-darwin.sha256"),
-            asset("llmtrim-aarch64-pc-windows-msvc.sha256"),
-            asset("llmtrim-x86_64-pc-windows-msvc.sha256"),
-        ];
-        let x64 = "llmtrim-x86_64-pc-windows-msvc.zip";
-        let arm = "llmtrim-aarch64-pc-windows-msvc.zip";
-        assert_eq!(checksum_asset_for_zip(&assets, x64).unwrap().name, "llmtrim-x86_64-pc-windows-msvc.sha256");
-        assert_eq!(checksum_asset_for_zip(&assets, arm).unwrap().name, "llmtrim-aarch64-pc-windows-msvc.sha256");
-        assert!(checksum_asset_for_zip(&assets[..1], x64).is_none());
-
-        let legacy = vec![asset("llmtrim-x86_64-pc-windows-msvc.zip.sha256")];
-        assert_eq!(checksum_asset_for_zip(&legacy, x64).unwrap().name, legacy[0].name);
-    }
-}
-
 pub async fn fetch_llmtrim_releases(
     page: usize,
     proxy_url: Option<&str>,
@@ -300,4 +259,45 @@ pub async fn download_and_install_llmtrim(
     info!("LLMTrim {} 已成功安装至 {:?}", version_tag, install_dir);
 
     Ok(version_tag)
+}
+
+#[cfg(test)]
+mod release_tests {
+    use super::*;
+
+    fn asset(name: &str) -> GithubReleaseAsset {
+        GithubReleaseAsset {
+            name: name.to_string(),
+            browser_download_url: String::new(),
+            size: None,
+        }
+    }
+
+    #[test]
+    fn selects_the_exact_windows_architecture() {
+        assert_eq!(windows_asset_for_arch("x86_64"), "llmtrim-x86_64-pc-windows-msvc.zip");
+        assert_eq!(windows_asset_for_arch("aarch64"), "llmtrim-aarch64-pc-windows-msvc.zip");
+        assert_eq!(windows_asset_for_arch("x86"), "");
+        assert!(!is_windows_zip_asset("llmtrim-x86_64-unknown-linux.zip"));
+        if !target_windows_asset_name().is_empty() {
+            assert!(is_windows_zip_asset(target_windows_asset_name()));
+        }
+    }
+
+    #[test]
+    fn checksum_selection_is_bound_to_the_chosen_zip() {
+        let assets = vec![
+            asset("llmtrim-aarch64-apple-darwin.sha256"),
+            asset("llmtrim-aarch64-pc-windows-msvc.sha256"),
+            asset("llmtrim-x86_64-pc-windows-msvc.sha256"),
+        ];
+        let x64 = "llmtrim-x86_64-pc-windows-msvc.zip";
+        let arm = "llmtrim-aarch64-pc-windows-msvc.zip";
+        assert_eq!(checksum_asset_for_zip(&assets, x64).unwrap().name, "llmtrim-x86_64-pc-windows-msvc.sha256");
+        assert_eq!(checksum_asset_for_zip(&assets, arm).unwrap().name, "llmtrim-aarch64-pc-windows-msvc.sha256");
+        assert!(checksum_asset_for_zip(&assets[..1], x64).is_none());
+
+        let legacy = vec![asset("llmtrim-x86_64-pc-windows-msvc.zip.sha256")];
+        assert_eq!(checksum_asset_for_zip(&legacy, x64).unwrap().name, legacy[0].name);
+    }
 }

@@ -255,7 +255,7 @@ pub fn configure_gortex_path(bin_dir: &Path) -> Result<(bool, bool), String> {
         if !u || !s {
             return Err("用户或系统 PATH 写入后仍未检测到 Gortex 目录".to_string());
         }
-        return Ok((u, s));
+        Ok((u, s))
     }
 
     #[cfg(not(target_os = "windows"))]

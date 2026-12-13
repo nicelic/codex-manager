@@ -163,7 +163,7 @@ pub async fn update_setting(
         }
         "retry_interval_seconds" => {
             let parsed: u64 = val.parse().unwrap_or(1);
-            let clamped = parsed.max(1).min(3600);
+            let clamped = parsed.clamp(1, 3600);
             val = clamped.to_string();
             cfg.retry_interval_seconds = val.clone();
             message = "重试间隔已更新".to_string();

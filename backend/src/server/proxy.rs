@@ -152,7 +152,7 @@ fn is_upstream_credential_candidate(name: &str) -> bool {
     }
 
     let parts = normalized
-        .split(|ch: char| ch == '-' || ch == '_' || ch == '.')
+        .split(['-', '_', '.'])
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>();
     let has_marker = parts.iter().any(|part| {
@@ -207,7 +207,7 @@ fn authorization_value_with_key(existing: Option<&HeaderValue>, upstream_api_key
     let rendered = scheme
         .map(|scheme| format!("{scheme} {}", upstream_api_key))
         .unwrap_or_else(|| format!("Bearer {}", upstream_api_key));
-    HeaderValue::from_str(&rendered).ok()
+    HeaderValue::from_bytes(rendered.as_bytes()).ok()
 }
 
 fn is_signed_authorization_value(value: &str) -> bool {
@@ -259,7 +259,7 @@ fn rewrite_upstream_auth_headers(headers: &mut HeaderMap, upstream_api_key: &str
         return false;
     }
 
-    let raw_value = match HeaderValue::from_str(&upstream_api_key) {
+    let raw_value = match HeaderValue::from_bytes(upstream_api_key.as_bytes()) {
         Ok(value) => value,
         Err(_) => return false,
     };
@@ -283,7 +283,7 @@ fn rewrite_upstream_auth_headers(headers: &mut HeaderMap, upstream_api_key: &str
         return false;
     }
 
-    let authorization_value = if auth_names.iter().any(|name| name == header::AUTHORIZATION) {
+    let authorization_value = if auth_names.contains(&header::AUTHORIZATION) {
         match authorization_value_with_key(authorization_template.as_ref(), &upstream_api_key) {
             Some(value) => Some(value),
             None => return false,
@@ -317,7 +317,9 @@ fn replace_upstream_auth_headers(headers: &mut HeaderMap, upstream_api_key: &str
     }
 
     if !rewrite_upstream_auth_headers(headers, &upstream_api_key) {
-        if let Ok(auth_value) = HeaderValue::from_str(&format!("Bearer {}", upstream_api_key)) {
+        if let Ok(auth_value) =
+            HeaderValue::from_bytes(format!("Bearer {}", upstream_api_key).as_bytes())
+        {
             headers.insert(header::AUTHORIZATION, auth_value);
         }
     }
@@ -373,7 +375,9 @@ fn replace_upstream_auth(headers: &mut HeaderMap, target_url: &mut String, upstr
     let header_found = rewrite_upstream_auth_headers(headers, &upstream_api_key);
     let query_found = replace_upstream_auth_query(target_url, &upstream_api_key);
     if !header_found && !query_found {
-        if let Ok(auth_value) = HeaderValue::from_str(&format!("Bearer {}", upstream_api_key)) {
+        if let Ok(auth_value) =
+            HeaderValue::from_bytes(format!("Bearer {}", upstream_api_key).as_bytes())
+        {
             headers.insert(header::AUTHORIZATION, auth_value);
         }
     }
@@ -774,16 +778,30 @@ fn build_llmtrim_proxy_client_configured(
     ca_path: &std::path::Path,
     http1_only: bool,
 ) -> Result<reqwest::Client, String> {
+    use rustls::pki_types::pem::PemObject;
+
+    let _ = crate::common::tls::ensure_rustls_provider();
     let pem = read_llmtrim_ca(ca_path)?;
-    let cert = reqwest::Certificate::from_pem(&pem)
+    let certs = rustls::pki_types::CertificateDer::pem_slice_iter(&pem)
+        .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("解析 llmtrim CA 证书 {} 失败: {}", ca_path.display(), e))?;
+    if certs.is_empty() {
+        return Err(format!(
+            "解析 llmtrim CA 证书 {} 失败: 未找到有效 PEM 证书",
+            ca_path.display()
+        ));
+    }
     let proxy = reqwest::Proxy::all(proxy_url)
         .map_err(|e| format!("创建 llmtrim 代理失败: {}", e))?;
     let mut builder = reqwest::Client::builder()
         .proxy(proxy)
-        .add_root_certificate(cert)
         .pool_idle_timeout(Duration::from_secs(300))
         .pool_max_idle_per_host(16);
+    for cert_der in certs {
+        let cert = reqwest::Certificate::from_der(cert_der.as_ref())
+            .map_err(|e| format!("解析 llmtrim CA 证书 {} 失败: {}", ca_path.display(), e))?;
+        builder = builder.add_root_certificate(cert);
+    }
     if http1_only {
         builder = builder.http1_only();
     }
@@ -824,6 +842,7 @@ async fn select_upstream_client_with_ca(
 
     *state.llmtrim_client.write().await = None;
     if !outbound_proxy.trim().is_empty() {
+        let _ = crate::common::tls::ensure_rustls_provider();
         if let Ok(proxy) = reqwest::Proxy::all(outbound_proxy.trim()) {
             return Ok(reqwest::Client::builder()
                 .proxy(proxy)
@@ -1330,6 +1349,7 @@ pub async fn forward_handler(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn forward_via_llmtrim(
     state: AppState,
     method: Method,
@@ -1375,10 +1395,10 @@ async fn forward_via_llmtrim(
                         .and_then(|value| value.trim().parse::<u64>().ok())
                         .map(|value| value.clamp(1, 60));
                     let base_delay = retry_after_secs.unwrap_or_else(|| retry_interval.max(1));
-                    let jitter_ms = (std::time::SystemTime::now()
+                    let jitter_ms = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|duration| u64::from(duration.subsec_millis() % 100 + 50))
-                        .unwrap_or(50)) as u64;
+                        .unwrap_or(50);
                     let total_delay = Duration::from_millis(base_delay * 1000 + jitter_ms);
                     warn!(
                         "LLMTrim 上游返回状态码 {}，命中重试规则，等待 {:.2}s 后进行第 {} 次重试...",
@@ -1416,10 +1436,10 @@ async fn forward_via_llmtrim(
             }
             Err(err) => {
                 if retry_enabled && attempts <= retry_count {
-                    let jitter_ms = (std::time::SystemTime::now()
+                    let jitter_ms = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|duration| u64::from(duration.subsec_millis() % 100 + 50))
-                        .unwrap_or(50)) as u64;
+                        .unwrap_or(50);
                     let total_delay = Duration::from_millis(retry_interval.max(1) * 1000 + jitter_ms);
                     warn!(
                         "请求 LLMTrim/上游发生网络错误: {}，等待 {:.2}s 进行第 {} 次重试...",
@@ -1580,7 +1600,7 @@ async fn forward_handler_selected(
                 ws.on_upgrade(move |socket| async move {
                     super::bridge::relay_ws_to_ws(
                         socket,
-                        upstream_conn,
+                        *upstream_conn,
                         active_ws,
                         route_changed,
                         shutdown_rx,
@@ -1798,6 +1818,7 @@ mod tests {
     }
 
     fn mock_proxy_client(address: std::net::SocketAddr) -> reqwest::Client {
+        let _ = crate::common::tls::ensure_rustls_provider();
         reqwest::Client::builder()
             .proxy(reqwest::Proxy::all(format!("http://{}", address)).unwrap())
             .build()
@@ -2246,7 +2267,8 @@ mod tests {
         let upstream = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut request = [0; 2048];
-            socket.read(&mut request).await.unwrap();
+            let read_len = socket.read(&mut request).await.unwrap();
+            assert!(read_len > 0);
             let _ = accepted.send(());
             let mut byte = [0; 1];
             let _ = socket.read(&mut byte).await;
@@ -2272,7 +2294,8 @@ mod tests {
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut request = [0; 2048];
-            socket.read(&mut request).await.unwrap();
+            let read_len = socket.read(&mut request).await.unwrap();
+            assert!(read_len > 0);
             socket.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n").await.unwrap();
             let mut byte = [0; 1];
             let _ = socket.read(&mut byte).await;
@@ -2712,13 +2735,12 @@ mod tests {
         tokio_rustls::TlsAcceptor,
         rustls::pki_types::CertificateDer<'static>,
     ) {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let provider = crate::common::tls::ensure_rustls_provider();
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
         let cert_der = cert.cert.der().clone();
         let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
             rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()),
         );
-        let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
         let mut srv_cfg = rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()

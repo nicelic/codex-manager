@@ -204,7 +204,7 @@ fn run_elevated_snip_path_update(entry: &str, add: bool) -> Result<(), String> {
                 file.as_ptr(),
                 params.as_ptr(),
                 std::ptr::null(),
-                SW_HIDE as i32,
+                SW_HIDE,
             )
         };
 

@@ -35,12 +35,10 @@ pub fn clean_codex_hooks(path: &Path) -> Result<bool, String> {
         let trimmed = line.trim();
 
         // 识别到新的段落开头
-        if trimmed.starts_with('[') {
-            if trimmed.starts_with("[[hooks.") {
-                skipping_hook_block = false;
-            } else if !trimmed.starts_with("[hooks") {
-                skipping_hook_block = false;
-            }
+        if trimmed.starts_with('[')
+            && (trimmed.starts_with("[[hooks.") || !trimmed.starts_with("[hooks"))
+        {
+            skipping_hook_block = false;
         }
 
         // 判定是否是 gortex hook 的 command 行

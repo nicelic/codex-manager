@@ -53,6 +53,8 @@ pub fn parse_sha256_manifest(text: &str, asset_name: &str) -> Result<String, Str
 }
 
 pub fn build_http_client(proxy_url: Option<&str>) -> Client {
+    let _ = crate::common::tls::ensure_rustls_provider();
+
     let mut builder = Client::builder()
         .user_agent(concat!("code-Manager/", env!("CARGO_PKG_VERSION"), " (Windows NT 10.0; Win64; x64)"))
         .timeout(std::time::Duration::from_secs(60));
@@ -229,6 +231,25 @@ pub fn extract_zip<P: AsRef<Path>, D: AsRef<Path>>(zip_path: P, dest_dir: D) -> 
     Ok(())
 }
 
+pub async fn download_and_extract_zip(
+    download_url: &str,
+    dest_dir: &Path,
+    proxy_url: Option<&str>,
+) -> Result<(), String> {
+    let temp_dir = std::env::temp_dir();
+    let temp_zip = temp_dir.join(format!("cm_download_{}.zip", chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)));
+
+    info!("Downloading {} to {:?}", download_url, temp_zip);
+    download_file(download_url, &temp_zip, proxy_url).await?;
+
+    info!("Extracting {:?} to {:?}", temp_zip, dest_dir);
+    let result = extract_zip(&temp_zip, dest_dir);
+
+    // Clean up temporary zip file
+    let _ = fs::remove_file(&temp_zip);
+    result
+}
+
 #[cfg(test)]
 mod checksum_tests {
     use super::parse_sha256_manifest;
@@ -263,23 +284,4 @@ mod checksum_tests {
             asset,
         ).is_err());
     }
-}
-
-pub async fn download_and_extract_zip(
-    download_url: &str,
-    dest_dir: &Path,
-    proxy_url: Option<&str>,
-) -> Result<(), String> {
-    let temp_dir = std::env::temp_dir();
-    let temp_zip = temp_dir.join(format!("cm_download_{}.zip", chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)));
-
-    info!("Downloading {} to {:?}", download_url, temp_zip);
-    download_file(download_url, &temp_zip, proxy_url).await?;
-
-    info!("Extracting {:?} to {:?}", temp_zip, dest_dir);
-    let result = extract_zip(&temp_zip, dest_dir);
-
-    // Clean up temporary zip file
-    let _ = fs::remove_file(&temp_zip);
-    result
 }

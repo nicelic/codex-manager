@@ -69,24 +69,26 @@ jobs:
           "TAG_NAME=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding UTF8
           "RAW_VERSION=$rawVersion" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding UTF8
 
-      - name: "Setup Node.js (Latest)"
+      - name: "Setup Node.js (LTS)"
         uses: actions/setup-node@v4
         with:
-          node-version: 'latest'
+          node-version: 'lts/*'
 
       - name: "Setup Rust (Latest Stable)"
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable
+          components: clippy
 
-      - name: "Build Frontend (Vue Latest)"
+      - name: "Build Frontend (Vue + Vite)"
         shell: pwsh
         run: |
           cd frontend
-          Write-Host "Installing frontend dependencies..."
-          npm ci || npm install
+          Write-Host "Installing pnpm and frontend dependencies..."
+          npm install -g pnpm
+          pnpm install --frozen-lockfile
           Write-Host "Building frontend assets with Vite..."
-          npm run build
+          pnpm run build
           if (-not (Test-Path "dist/index.html")) {
             Write-Error "frontend/dist/index.html not generated!"
             exit 1
@@ -102,6 +104,15 @@ jobs:
           }
           Write-Host "Embedded Gortex prompt files:"
           Get-ChildItem -Path "gortex" -Filter "*.md" | ForEach-Object { Write-Host " - $($_.Name) ($($_.Length) bytes)" }
+
+      - name: "Run Backend Tests & Clippy"
+        shell: pwsh
+        run: |
+          cd backend
+          Write-Host "Running cargo clippy..."
+          cargo clippy --all-targets
+          Write-Host "Running cargo test..."
+          cargo test --no-fail-fast
 
       - name: "Build Rust Backend (code-Manager-rust.exe)"
         shell: pwsh

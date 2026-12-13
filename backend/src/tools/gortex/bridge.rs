@@ -674,13 +674,12 @@ pub fn build_enriched_payload(
     host_cwd_hint: Option<&str>,
 ) -> Value {
     let repo_names: Vec<String> = inventory.repos.iter().map(|r| r.name.clone()).collect();
-    let workspace_label = if inventory.workspaces.len() == 1 {
-        Value::String(inventory.workspaces[0].clone())
-    } else if !inventory.workspaces.is_empty() {
-        Value::String(inventory.workspaces[0].clone())
-    } else {
-        Value::Null
-    };
+    let workspace_label = inventory
+        .workspaces
+        .first()
+        .cloned()
+        .map(Value::String)
+        .unwrap_or(Value::Null);
 
     let host_cwd_val = host_cwd_hint
         .map(clean_path_str)
@@ -857,7 +856,7 @@ mod sock_impl {
                 return Err(format!("无效的 AF_UNIX socket 路径长度: {}", path_str));
             }
 
-            let raw = unsafe { socket(AF_UNIX as i32, SOCK_STREAM as i32, 0) };
+            let raw = unsafe { socket(AF_UNIX as i32, SOCK_STREAM, 0) };
             if raw == INVALID_SOCKET {
                 let err = unsafe { WSAGetLastError() };
                 return Err(format!("创建 AF_UNIX socket 失败 (WSA {})", err));
@@ -1338,10 +1337,12 @@ fn spawn_socket_reader_thread(
                 }
                 Ok(_) => {
                     let trimmed = line.trim_end_matches(['\r', '\n']);
-                    if !trimmed.is_empty() {
-                        if tx.send(RelayEvent::FromDaemon(conn_id, trimmed.to_string())).is_err() {
-                            break;
-                        }
+                    if !trimmed.is_empty()
+                        && tx
+                            .send(RelayEvent::FromDaemon(conn_id, trimmed.to_string()))
+                            .is_err()
+                    {
+                        break;
                     }
                 }
                 Err(_) => {
@@ -1417,10 +1418,12 @@ fn run_unbound_global_relay(
                 }
                 Ok(_) => {
                     let trimmed = line.trim_end_matches(['\r', '\n']);
-                    if !trimmed.is_empty() {
-                        if stdin_tx.send(RelayEvent::FromClient(trimmed.to_string())).is_err() {
-                            break;
-                        }
+                    if !trimmed.is_empty()
+                        && stdin_tx
+                            .send(RelayEvent::FromClient(trimmed.to_string()))
+                            .is_err()
+                    {
+                        break;
                     }
                 }
                 Err(_) => {

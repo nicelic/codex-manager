@@ -18,7 +18,9 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-static PROCESS_CACHE: Mutex<Option<(Instant, Vec<(String, u32)>)>> = Mutex::new(None);
+type ProcessCacheEntry = (Instant, Vec<(String, u32)>);
+
+static PROCESS_CACHE: Mutex<Option<ProcessCacheEntry>> = Mutex::new(None);
 
 pub fn invalidate_process_cache() {
     if let Ok(mut guard) = PROCESS_CACHE.lock() {
@@ -150,9 +152,9 @@ pub fn executable_path_for_pid(pid: u32) -> Option<PathBuf> {
         if !ok || length == 0 {
             return None;
         }
-        return Some(PathBuf::from(String::from_utf16_lossy(
+        Some(PathBuf::from(String::from_utf16_lossy(
             &buffer[..length as usize],
-        )));
+        )))
     }
 
     #[cfg(not(target_os = "windows"))]
