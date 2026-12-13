@@ -2696,5 +2696,128 @@ projects:
         let _ = gortex_agent_config_evidence("codex");
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn test_prompt_doc_switches_filtering_cleanup_status_and_patrol() {
+        use crate::tools::gortex::integrations::normalize_gortex_prompt_doc_name;
+        use crate::tools::gortex::ownership::read_gortex_ownership;
+        use crate::tools::gortex::project_mcp::{
+            ensure_project_gortex_docs_mode_with_filter, gortex_project_dir,
+            inspect_project_gortex_status_with_prompt_docs, remove_project_prompt_docs_by_names,
+        };
+        use crate::tools::gortex::reconcile::{
+            reconcile_mcp_patrol_at_paths_with_prompt_docs, McpPatrolSnapshots,
+            ProjectMcpPatrolTarget,
+        };
+        use std::collections::BTreeSet;
+
+        assert_eq!(
+            normalize_gortex_prompt_doc_name("READ.MD"),
+            Some("read.md")
+        );
+        assert_eq!(normalize_gortex_prompt_doc_name("unknown.md"), None);
+
+        let base = std::env::temp_dir().join(format!(
+            "gortex_prompt_filter_test_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let install_root = base.join("Gortex");
+        let proj = base.join("repo");
+        std::fs::create_dir_all(&install_root).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+        let proj_str = proj.to_string_lossy().to_string();
+        let gortex_dir = gortex_project_dir(&proj_str);
+
+        let mut enabled: BTreeSet<String> = BTreeSet::new();
+        enabled.insert("search.md".to_string());
+        enabled.insert("edit.md".to_string());
+
+        let warns = ensure_project_gortex_docs_mode_with_filter(
+            &proj_str,
+            &install_root,
+            true,
+            Some(&enabled),
+        );
+        assert!(warns.is_empty(), "warns: {:?}", warns);
+        assert!(gortex_dir.join("search.md").is_file());
+        assert!(gortex_dir.join("edit.md").is_file());
+        assert!(!gortex_dir.join("read.md").exists());
+        assert!(!gortex_dir.join("使用gortex-mcp前必读内容.md").exists());
+
+        let st = inspect_project_gortex_status_with_prompt_docs(
+            &proj_str,
+            Some(&install_root),
+            None,
+            Some(&enabled),
+        );
+        assert!(st.gortex_dir_exists);
+        assert!(st.prompt_configured);
+        assert!(st.prompt_complete);
+        assert_eq!(st.prompt_file_count, 2);
+
+        // Uncheck edit.md -> delete only edit.md & its ownership record
+        enabled.remove("edit.md");
+        let rm_warns = remove_project_prompt_docs_by_names(
+            &proj_str,
+            &install_root,
+            &["edit.md".to_string()],
+        );
+        assert!(rm_warns.is_empty(), "rm_warns: {:?}", rm_warns);
+        assert!(gortex_dir.join("search.md").is_file());
+        assert!(!gortex_dir.join("edit.md").exists());
+
+        let own = read_gortex_ownership(&install_root).unwrap();
+        assert_eq!(own.project_prompts.len(), 1);
+        assert!(own
+            .project_prompts
+            .values()
+            .any(|v| v.path.ends_with("search.md")));
+
+        // Leftover disabled doc triggers incomplete until patrol removes it
+        std::fs::write(gortex_dir.join("read.md"), "stale").unwrap();
+        let st_stale = inspect_project_gortex_status_with_prompt_docs(
+            &proj_str,
+            Some(&install_root),
+            None,
+            Some(&enabled),
+        );
+        assert!(!st_stale.prompt_complete);
+
+        let mut snapshots = McpPatrolSnapshots::default();
+        let proj_targets = vec![ProjectMcpPatrolTarget {
+            project_path: proj_str.clone(),
+            enabled: true,
+        }];
+        let exe_str = install_root
+            .join("bin")
+            .join("gortex.exe")
+            .to_string_lossy()
+            .to_string();
+        let _ = reconcile_mcp_patrol_at_paths_with_prompt_docs(
+            &exe_str,
+            &install_root,
+            &proj_targets,
+            &[],
+            &[],
+            &mut snapshots,
+            Some(&enabled),
+        );
+        assert!(gortex_dir.join("search.md").is_file());
+        assert!(!gortex_dir.join("read.md").exists());
+        assert!(!gortex_dir.join("edit.md").exists());
+
+        let st_clean = inspect_project_gortex_status_with_prompt_docs(
+            &proj_str,
+            Some(&install_root),
+            None,
+            Some(&enabled),
+        );
+        assert!(st_clean.prompt_complete);
+        assert_eq!(st_clean.prompt_file_count, 1);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
 

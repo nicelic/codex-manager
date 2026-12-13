@@ -1,5 +1,5 @@
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -14,10 +14,11 @@ use super::integrations::{
 };
 use super::ownership::{
     gortex_artifact_fingerprint, gortex_delete_project_mcp_record,
-    gortex_delete_project_prompt_records, gortex_json_artifact_fingerprint,
-    gortex_mcp_entry_looks_managed, gortex_mcp_registration_allowed,
-    gortex_opencode_entry_looks_managed, gortex_project_mcp_key, gortex_project_mcp_record,
-    gortex_project_prompt_record, read_gortex_ownership, write_gortex_ownership,
+    gortex_delete_project_prompt_record_for_path, gortex_delete_project_prompt_records,
+    gortex_json_artifact_fingerprint, gortex_mcp_entry_looks_managed,
+    gortex_mcp_registration_allowed, gortex_opencode_entry_looks_managed,
+    gortex_project_mcp_key, gortex_project_mcp_record, gortex_project_prompt_record,
+    read_gortex_ownership, write_gortex_ownership,
 };
 use super::types::GortexOwnedMCP;
 use crate::common::windows::clean_path_str;
@@ -661,6 +662,15 @@ pub fn ensure_project_gortex_docs_mode(
     install_root: &Path,
     overwrite_existing: bool,
 ) -> Vec<String> {
+    ensure_project_gortex_docs_mode_with_filter(project, install_root, overwrite_existing, None)
+}
+
+pub fn ensure_project_gortex_docs_mode_with_filter(
+    project: &str,
+    install_root: &Path,
+    overwrite_existing: bool,
+    enabled_docs: Option<&BTreeSet<String>>,
+) -> Vec<String> {
     let mut warnings = Vec::new();
     let project_clean = clean_path_str(project);
     let proj_path = Path::new(&project_clean);
@@ -670,19 +680,48 @@ pub fn ensure_project_gortex_docs_mode(
 
     let gortex_dir = gortex_project_dir(&project_clean);
     let embedded_docs = gortex_embedded_prompt_docs();
+    let is_doc_enabled = |name: &str| enabled_docs.map(|set| set.contains(name)).unwrap_or(true);
 
-    if !overwrite_existing && gortex_dir.is_dir() {
-        let all_present = embedded_docs
+    let mut enabled_entries: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut disabled_names: BTreeSet<String> = BTreeSet::new();
+    for &default_name in GORTEX_DEFAULT_PROMPT_FILES {
+        if !is_doc_enabled(default_name) {
+            disabled_names.insert(default_name.to_string());
+        }
+    }
+    for (name, bytes) in embedded_docs {
+        if is_doc_enabled(&name) {
+            enabled_entries.push((name, bytes));
+        } else {
+            disabled_names.insert(name);
+        }
+    }
+
+    if !overwrite_existing {
+        let all_enabled_present = enabled_entries
             .iter()
             .all(|(name, _)| gortex_dir.join(name).is_file());
-        if all_present {
+        let no_disabled_present = !gortex_dir.is_dir()
+            || disabled_names
+                .iter()
+                .all(|name| !gortex_dir.join(name).is_file());
+        if (enabled_entries.is_empty() || gortex_dir.is_dir())
+            && all_enabled_present
+            && no_disabled_present
+        {
             return warnings;
         }
     }
 
-    if let Err(e) = fs::create_dir_all(&gortex_dir) {
-        warnings.push(format!("创建 .gortex 目录失败 ({}): {}", gortex_dir.display(), e));
+    if enabled_entries.is_empty() && !gortex_dir.is_dir() {
         return warnings;
+    }
+
+    if !enabled_entries.is_empty() {
+        if let Err(e) = fs::create_dir_all(&gortex_dir) {
+            warnings.push(format!("创建 .gortex 目录失败 ({}): {}", gortex_dir.display(), e));
+            return warnings;
+        }
     }
 
     let mut ownership = match read_gortex_ownership(install_root) {
@@ -701,8 +740,25 @@ pub fn ensure_project_gortex_docs_mode(
         });
     }
 
-    for (name, embedded_bytes) in embedded_docs {
-        let target = gortex_dir.join(&name);
+    if gortex_dir.is_dir() {
+        for disabled_name in &disabled_names {
+            let target = gortex_dir.join(disabled_name);
+            if target.is_file() {
+                if let Err(e) = fs::remove_file(&target) {
+                    warnings.push(format!("删除已禁用项目提示词 {} 失败: {}", target.display(), e));
+                    continue;
+                }
+            }
+            gortex_delete_project_prompt_record_for_path(
+                &mut ownership,
+                &project_clean,
+                &target.to_string_lossy(),
+            );
+        }
+    }
+
+    for (name, embedded_bytes) in &enabled_entries {
+        let target = gortex_dir.join(name);
         if !overwrite_existing && target.is_file() {
             continue;
         }
@@ -715,11 +771,11 @@ pub fn ensure_project_gortex_docs_mode(
                 continue;
             }
         }
-        if let Err(e) = fs::write(&target, &embedded_bytes) {
+        if let Err(e) = fs::write(&target, embedded_bytes) {
             warnings.push(format!("写入项目提示词 {} 失败: {}", target.display(), e));
             continue;
         }
-        let embedded_fp = gortex_artifact_fingerprint(&embedded_bytes);
+        let embedded_fp = gortex_artifact_fingerprint(embedded_bytes);
         gortex_project_prompt_record(
             &mut ownership,
             "gortex-doc",
@@ -729,8 +785,63 @@ pub fn ensure_project_gortex_docs_mode(
         );
     }
 
+    if enabled_entries.is_empty() && gortex_dir.is_dir() {
+        let _ = fs::remove_dir(&gortex_dir);
+    }
+
     if let Err(e) = write_gortex_ownership(install_root, &ownership) {
         warnings.push(e);
+    }
+
+    warnings
+}
+
+pub fn remove_project_prompt_docs_by_names(
+    project: &str,
+    install_root: &Path,
+    doc_names: &[String],
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let project_clean = clean_path_str(project);
+    if project_clean.is_empty() || doc_names.is_empty() {
+        return warnings;
+    }
+
+    let gortex_dir = gortex_project_dir(&project_clean);
+    let mut ownership = read_gortex_ownership(install_root).unwrap_or_default();
+    let before_count = ownership.project_prompts.len();
+
+    if gortex_dir.is_dir() {
+        for name in doc_names {
+            let target = gortex_dir.join(name);
+            if target.is_file() {
+                if let Err(e) = fs::remove_file(&target) {
+                    warnings.push(format!("删除项目提示词 {} 失败: {}", target.display(), e));
+                    continue;
+                }
+            }
+            gortex_delete_project_prompt_record_for_path(
+                &mut ownership,
+                &project_clean,
+                &target.to_string_lossy(),
+            );
+        }
+        let _ = fs::remove_dir(&gortex_dir);
+    } else {
+        for name in doc_names {
+            let target = gortex_dir.join(name);
+            gortex_delete_project_prompt_record_for_path(
+                &mut ownership,
+                &project_clean,
+                &target.to_string_lossy(),
+            );
+        }
+    }
+
+    if ownership.project_prompts.len() != before_count {
+        if let Err(e) = write_gortex_ownership(install_root, &ownership) {
+            warnings.push(e);
+        }
     }
 
     warnings
@@ -1231,6 +1342,15 @@ pub fn inspect_project_gortex_status_for_root(
     expected_install_root: Option<&Path>,
     expected_exe: Option<&str>,
 ) -> ProjectGortexStatus {
+    inspect_project_gortex_status_with_prompt_docs(project, expected_install_root, expected_exe, None)
+}
+
+pub fn inspect_project_gortex_status_with_prompt_docs(
+    project: &str,
+    expected_install_root: Option<&Path>,
+    expected_exe: Option<&str>,
+    enabled_docs: Option<&BTreeSet<String>>,
+) -> ProjectGortexStatus {
     let clean = clean_path_str(project);
     let p = Path::new(&clean);
     let mut status = ProjectGortexStatus::default();
@@ -1259,10 +1379,39 @@ pub fn inspect_project_gortex_status_for_root(
         }
     }
 
-    let required_doc_exists = gortex_dir.join(GORTEX_REQUIRED_PROMPT_FILE).is_file();
-    let default_docs_complete = GORTEX_DEFAULT_PROMPT_FILES
+    let enabled_target_docs: Vec<&str> = GORTEX_DEFAULT_PROMPT_FILES
         .iter()
-        .all(|name| gortex_dir.join(name).is_file());
+        .copied()
+        .filter(|&name| enabled_docs.map(|set| set.contains(name)).unwrap_or(true))
+        .collect();
+    let disabled_target_docs: Vec<&str> = GORTEX_DEFAULT_PROMPT_FILES
+        .iter()
+        .copied()
+        .filter(|&name| !enabled_docs.map(|set| set.contains(name)).unwrap_or(true))
+        .collect();
+
+    let (prompt_configured, prompt_complete) = if enabled_target_docs.is_empty() {
+        (false, false)
+    } else {
+        let required_doc_exists = if enabled_target_docs.contains(&GORTEX_REQUIRED_PROMPT_FILE) {
+            gortex_dir.join(GORTEX_REQUIRED_PROMPT_FILE).is_file()
+        } else {
+            enabled_target_docs
+                .iter()
+                .any(|name| gortex_dir.join(name).is_file())
+        };
+        let enabled_docs_complete = enabled_target_docs
+            .iter()
+            .all(|name| gortex_dir.join(name).is_file());
+        let no_disabled_leftover = !status.gortex_dir_exists
+            || disabled_target_docs
+                .iter()
+                .all(|name| !gortex_dir.join(name).is_file());
+        (
+            required_doc_exists,
+            status.gortex_dir_exists && enabled_docs_complete && no_disabled_leftover,
+        )
+    };
 
     let expected_rule_block = normalize_gortex_line_endings(&gortex_prompt_block(
         gortex_builtin_prompt_body(),
@@ -1289,8 +1438,8 @@ pub fn inspect_project_gortex_status_for_root(
         .rule_status_by_agent
         .insert("cursor".to_string(), (cursor_present, cursor_complete));
 
-    status.prompt_configured = required_doc_exists;
-    status.prompt_complete = status.gortex_dir_exists && default_docs_complete;
+    status.prompt_configured = prompt_configured;
+    status.prompt_complete = prompt_complete;
 
     let mut all_mcp_complete = true;
     for agent in GORTEX_PROJECT_MCP_AGENTS {

@@ -9,7 +9,9 @@ use serde::Deserialize;
 use serde_json::json;
 use crate::state::AppState;
 use super::service::GortexService;
-use super::types::{GortexInstallRequest, GortexPlatformActionRequest, GortexTrackRequest};
+use super::types::{
+    GortexInstallRequest, GortexPlatformActionRequest, GortexPromptDocsRequest, GortexTrackRequest,
+};
 
 #[derive(Debug, Deserialize)]
 pub struct PageQuery {
@@ -243,6 +245,29 @@ pub async fn remove_project(
     }
 }
 
+pub async fn set_prompt_docs(
+    State(state): State<AppState>,
+    Json(payload): Json<GortexPromptDocsRequest>,
+) -> impl IntoResponse {
+    match GortexService::set_prompt_doc_switches(payload.switches).await {
+        Ok(res) => {
+            GortexService::sync_app_state_config(&state).await;
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "message": res.message,
+                    "warnings": res.warnings,
+                    "success": true
+                })),
+            )
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "message": err, "success": false })),
+        ),
+    }
+}
+
 pub async fn trust() -> impl IntoResponse {
     match GortexService::trust_codex() {
         Ok(res) => (
@@ -342,6 +367,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/gortex/remove", post(remove))
         .route("/api/gortex/project/register", post(register_project))
         .route("/api/gortex/project/remove", post(remove_project))
+        .route("/api/gortex/prompt-docs", post(set_prompt_docs))
         .route("/api/gortex/trust", post(trust))
         .route("/api/gortex/diagnostics", post(diagnostics))
         .route("/api/gortex/track", post(track))

@@ -7,13 +7,14 @@ use std::time::{Duration, SystemTime};
 use tracing::{info, warn};
 
 use super::integrations::{
-    ensure_codex_global_limits_at_path, global_mcp_entry_exists_at_path, gortex_builtin_prompt_body,
-    gortex_config_path, gortex_cursor_rule_path, gortex_prompt_paths, prompt_markers_exist_at_path,
+    enabled_gortex_prompt_doc_set, ensure_codex_global_limits_at_path,
+    global_mcp_entry_exists_at_path, gortex_builtin_prompt_body, gortex_config_path,
+    gortex_cursor_rule_path, gortex_prompt_paths, prompt_markers_exist_at_path,
     update_codex_mcp_config_owned_at_path, update_json_mcp_config_owned_at_path,
     upsert_gortex_prompt, GORTEX_AGENTS,
 };
 use super::project_mcp::{
-    ensure_project_gortex_docs_mode, gortex_project_mcp_config_path,
+    ensure_project_gortex_docs_mode_with_filter, gortex_project_mcp_config_path,
     gortex_register_project_mcp_for_single_agent, project_cursor_rule_markers_exist,
     project_git_exclude_markers_exist, project_mcp_entry_exists, resolve_git_info_exclude_path,
     sync_project_git_exclude, upsert_project_cursor_rule_owned, GORTEX_PROJECT_MCP_AGENTS,
@@ -890,6 +891,26 @@ pub fn reconcile_mcp_patrol_at_paths(
     global_prompt_targets: &[GlobalPromptPatrolTarget],
     snapshots: &mut McpPatrolSnapshots,
 ) -> McpPatrolOutcome {
+    reconcile_mcp_patrol_at_paths_with_prompt_docs(
+        exe_str,
+        install_root,
+        project_targets,
+        global_mcp_targets,
+        global_prompt_targets,
+        snapshots,
+        None,
+    )
+}
+
+pub fn reconcile_mcp_patrol_at_paths_with_prompt_docs(
+    exe_str: &str,
+    install_root: &Path,
+    project_targets: &[ProjectMcpPatrolTarget],
+    global_mcp_targets: &[GlobalMcpPatrolTarget],
+    global_prompt_targets: &[GlobalPromptPatrolTarget],
+    snapshots: &mut McpPatrolSnapshots,
+    enabled_prompt_docs: Option<&BTreeSet<String>>,
+) -> McpPatrolOutcome {
     let mut outcome = McpPatrolOutcome::default();
     let any_active = global_mcp_targets.iter().any(|t| t.enabled)
         || global_prompt_targets.iter().any(|t| t.active)
@@ -976,8 +997,13 @@ pub fn reconcile_mcp_patrol_at_paths(
             continue;
         }
 
-        // 3a. `.gortex/` 目录与 10 个 `.md` 文档（仅检查文件存在，不核对文件内容）
-        let doc_warns = ensure_project_gortex_docs_mode(proj, install_root, false);
+        // 3a. `.gortex/` 目录与已启用 `.md` 文档（仅检查文件存在，缺失补写、已禁用清理）
+        let doc_warns = ensure_project_gortex_docs_mode_with_filter(
+            proj,
+            install_root,
+            false,
+            enabled_prompt_docs,
+        );
         outcome.warnings.extend(doc_warns);
 
         // 3b. `.gortex.yaml`
@@ -1171,15 +1197,17 @@ pub fn reconcile_mcp_patrol_once() -> McpPatrolOutcome {
     let (global_mcp_targets, global_prompt_targets, project_targets) =
         collect_live_patrol_targets(&cfg, &projects);
 
+    let enabled_prompt_docs = enabled_gortex_prompt_doc_set(&cfg);
     let mut lock = PATROL_SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner());
     let snaps = lock.get_or_insert_with(McpPatrolSnapshots::default);
-    let outcome = reconcile_mcp_patrol_at_paths(
+    let outcome = reconcile_mcp_patrol_at_paths_with_prompt_docs(
         &exe_str,
         &install_root,
         &project_targets,
         &global_mcp_targets,
         &global_prompt_targets,
         snaps,
+        Some(&enabled_prompt_docs),
     );
     drop(lock);
 

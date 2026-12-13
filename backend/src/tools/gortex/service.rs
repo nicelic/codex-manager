@@ -1127,10 +1127,7 @@ impl GortexService {
         CACHED_PATROL_ACTIVE.store(cfg.has_any_patrol_target(), Ordering::SeqCst);
         if let Some((lock, _)) = APP_CONFIG_HANDLE.get() {
             if let Ok(mut guard) = lock.try_write() {
-                guard.gortex_mcp_enabled = cfg.gortex_mcp_enabled;
-                guard.gortex_tracked_projects = cfg.gortex_tracked_projects.clone();
-                guard.gortex_platform_switches = cfg.gortex_platform_switches.clone();
-                guard.gortex_project_mcp_switches = cfg.gortex_project_mcp_switches.clone();
+                guard.copy_gortex_fields_from(cfg);
             }
         }
     }
@@ -1236,10 +1233,8 @@ impl GortexService {
         let cfg = Self::read_app_config();
         let tracked = Self::get_tracked_projects();
         let mut guard = state.config.write().await;
-        guard.gortex_mcp_enabled = cfg.gortex_mcp_enabled;
+        guard.copy_gortex_fields_from(&cfg);
         guard.gortex_tracked_projects = tracked;
-        guard.gortex_platform_switches = cfg.gortex_platform_switches;
-        guard.gortex_project_mcp_switches = cfg.gortex_project_mcp_switches;
     }
 
     fn read_legacy_projects_json_only() -> Vec<String> {
@@ -1353,10 +1348,8 @@ impl GortexService {
             let tracked = updated_cfg.gortex_tracked_projects.clone();
             {
                 let mut guard = state.config.write().await;
-                guard.gortex_mcp_enabled = updated_cfg.gortex_mcp_enabled;
+                guard.copy_gortex_fields_from(&updated_cfg);
                 guard.gortex_tracked_projects = tracked.clone();
-                guard.gortex_platform_switches = updated_cfg.gortex_platform_switches.clone();
-                guard.gortex_project_mcp_switches = updated_cfg.gortex_project_mcp_switches.clone();
             }
             // 同步一份到 Gortex/config/projects.json（供 gortex-bridge 读取）与 mcp-ownership.json
             if install_root.is_dir() || Self::get_project_registry_path().is_file() {
@@ -1486,10 +1479,7 @@ impl GortexService {
         CACHED_MCP_ENABLED.store(disk_cfg.is_gortex_mcp_enabled(), Ordering::SeqCst);
         CACHED_PATROL_ACTIVE.store(disk_cfg.has_any_patrol_target(), Ordering::SeqCst);
         let mut guard = lock.write().await;
-        guard.gortex_mcp_enabled = disk_cfg.gortex_mcp_enabled;
-        guard.gortex_tracked_projects = disk_cfg.gortex_tracked_projects;
-        guard.gortex_platform_switches = disk_cfg.gortex_platform_switches;
-        guard.gortex_project_mcp_switches = disk_cfg.gortex_project_mcp_switches;
+        guard.copy_gortex_fields_from(&disk_cfg);
     }
 
     pub fn upsert_pending_task(path: &str, action: &str, message: Option<String>) {
@@ -1833,6 +1823,15 @@ impl GortexService {
             .filter(|&&a| app_cfg.is_platform_mcp_enabled(a))
             .count();
 
+        let enabled_prompt_docs = enabled_gortex_prompt_doc_set(&app_cfg);
+        let prompt_doc_switches: Vec<GortexPromptDocOption> = GORTEX_DEFAULT_PROMPT_FILES
+            .iter()
+            .map(|&name| GortexPromptDocOption {
+                name: name.to_string(),
+                enabled: enabled_prompt_docs.contains(name),
+            })
+            .collect();
+
         let mut per_project_statuses = Vec::new();
         let mut project_prompt_ready_count = 0usize;
         let mut project_prompt_total_count = 0usize;
@@ -1841,10 +1840,11 @@ impl GortexService {
         let mut detected_project_mcp_projects = Vec::new();
 
         for proj in &mut tracked_details {
-            let st = inspect_project_gortex_status_for_root(
+            let st = inspect_project_gortex_status_with_prompt_docs(
                 &proj.path,
                 Some(&install_root),
                 managed_exe_str.as_deref(),
+                Some(&enabled_prompt_docs),
             );
             proj.project_mcp_enabled = app_cfg.is_project_mcp_enabled(&proj.path);
             proj.project_dir_exists = st.project_dir_exists;
@@ -2107,6 +2107,7 @@ impl GortexService {
             project_prompt_ready_count,
             project_prompt_total_count,
             gortex_dir_ready_count,
+            prompt_doc_switches,
             legacy_global_prompt_present,
             default_project,
             integration_present,
@@ -2505,10 +2506,12 @@ impl GortexService {
         if let Err(e) = ensure_gortex_watch_config(project) {
             warnings.push(format!("自动监视配置: {}", e));
         }
-        warnings.extend(ensure_project_gortex_docs_mode(
+        let enabled_docs = enabled_gortex_prompt_doc_set(&Self::read_app_config());
+        warnings.extend(ensure_project_gortex_docs_mode_with_filter(
             project,
             install_root,
             overwrite_docs,
+            Some(&enabled_docs),
         ));
         warnings.extend(upsert_project_cursor_rule_owned(project, install_root));
         warnings.extend(gortex_register_project_mcp_for_project(
@@ -3110,6 +3113,99 @@ impl GortexService {
         if need_reload {
             reload_gortex_daemon_async();
         }
+        Ok(resp)
+    }
+
+    pub async fn set_prompt_doc_switches(
+        switches: std::collections::BTreeMap<String, bool>,
+    ) -> Result<GortexOperationResponse, String> {
+        if switches.is_empty() {
+            return Err("未提供需要更新的提示词文档开关".to_string());
+        }
+        let mut normalized: Vec<(String, bool)> = Vec::with_capacity(switches.len());
+        for (raw_name, enabled) in switches {
+            let canonical = normalize_gortex_prompt_doc_name(&raw_name)
+                .ok_or_else(|| format!("不支持的项目提示词文档: {}", raw_name.trim()))?;
+            normalized.push((canonical.to_string(), enabled));
+        }
+
+        let _op_guard = gortex_lifecycle_lock().lock().await;
+        let resp = tokio::task::spawn_blocking(move || -> Result<GortexOperationResponse, String> {
+            let _pause_guard = pause_reconcile();
+            let exe = Self::get_executable_path();
+            let exe_opt = if exe.is_file() {
+                Some(exe.to_string_lossy().to_string())
+            } else {
+                None
+            };
+            let install_root = Self::get_install_dir();
+            let config_path = install_root.join("config").join("gortex").join("config.yaml");
+
+            let updated_cfg = Self::update_app_config_and_sync(|cfg| {
+                for (name, enabled) in &normalized {
+                    cfg.set_prompt_doc_enabled(name, *enabled);
+                }
+            })?;
+
+            let enabled_set = enabled_gortex_prompt_doc_set(&updated_cfg);
+            let disabled_names: Vec<String> = GORTEX_DEFAULT_PROMPT_FILES
+                .iter()
+                .filter(|&&name| !enabled_set.contains(name))
+                .map(|&name| name.to_string())
+                .collect();
+
+            let ownership_snapshot = read_gortex_ownership(&install_root).unwrap_or_default();
+            let mut all_projects =
+                Self::collect_all_known_project_paths(&config_path, exe_opt.as_deref());
+            for owned_proj in gortex_all_projects_from_ownership(&ownership_snapshot) {
+                if !path_list_contains(&all_projects, &owned_proj) {
+                    all_projects.push(owned_proj);
+                }
+            }
+
+            let mut warnings = Vec::new();
+            for proj in &all_projects {
+                if !disabled_names.is_empty() {
+                    for w in remove_project_prompt_docs_by_names(proj, &install_root, &disabled_names) {
+                        if !warnings.contains(&w) {
+                            warnings.push(w);
+                        }
+                    }
+                }
+                if updated_cfg.is_project_mcp_enabled(proj)
+                    && Path::new(proj).is_dir()
+                    && !enabled_set.is_empty()
+                {
+                    for w in ensure_project_gortex_docs_mode_with_filter(
+                        proj,
+                        &install_root,
+                        false,
+                        Some(&enabled_set),
+                    ) {
+                        if !warnings.contains(&w) {
+                            warnings.push(w);
+                        }
+                    }
+                }
+            }
+
+            refresh_watch_enforcer_snapshots(&config_path, &Self::get_project_registry_path());
+            if updated_cfg.has_any_patrol_target() {
+                warm_mcp_patrol_snapshots(&all_projects);
+            }
+
+            Ok(GortexOperationResponse {
+                message: format!(
+                    "已保存项目提示词开关（启用 {}/{} 个文档）。",
+                    enabled_set.len(),
+                    GORTEX_DEFAULT_PROMPT_FILES.len()
+                ),
+                warnings: if warnings.is_empty() { None } else { Some(warnings) },
+            })
+        })
+        .await
+        .map_err(|e| format!("更新项目提示词开关失败: {}", e))??;
+
         Ok(resp)
     }
 

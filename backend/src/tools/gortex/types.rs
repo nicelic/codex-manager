@@ -120,6 +120,8 @@ pub struct GortexStatusResponse {
     #[serde(default)]
     pub gortex_dir_ready_count: usize,
     #[serde(default)]
+    pub prompt_doc_switches: Vec<GortexPromptDocOption>,
+    #[serde(default)]
     pub legacy_global_prompt_present: bool,
     pub default_project: String,
     pub integration_present: bool,
@@ -318,6 +320,18 @@ where
         }
         _ => Ok(None),
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct GortexPromptDocOption {
+    pub name: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct GortexPromptDocsRequest {
+    #[serde(default)]
+    pub switches: BTreeMap<String, bool>,
 }
 
 #[derive(Debug, Deserialize, Default)]

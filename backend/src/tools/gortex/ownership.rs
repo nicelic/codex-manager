@@ -240,3 +240,16 @@ pub fn gortex_delete_project_prompt_records(ownership: &mut GortexMCPOwnership, 
         v.project.replace('/', "\\").to_ascii_lowercase() != norm_proj
     });
 }
+
+pub fn gortex_delete_project_prompt_record_for_path(
+    ownership: &mut GortexMCPOwnership,
+    project: &str,
+    path: &str,
+) {
+    let norm_proj = project.replace('/', "\\").to_ascii_lowercase();
+    let norm_path = path.replace('/', "\\").to_ascii_lowercase();
+    ownership.project_prompts.retain(|_, v| {
+        !(v.project.replace('/', "\\").to_ascii_lowercase() == norm_proj
+            && v.path.replace('/', "\\").to_ascii_lowercase() == norm_path)
+    });
+}

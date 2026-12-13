@@ -61,6 +61,24 @@ pub fn gortex_embedded_prompt_docs() -> Vec<(String, Vec<u8>)> {
     map.into_iter().collect()
 }
 
+pub fn normalize_gortex_prompt_doc_name(raw: &str) -> Option<&'static str> {
+    let target = raw.trim().to_ascii_lowercase();
+    GORTEX_DEFAULT_PROMPT_FILES
+        .iter()
+        .copied()
+        .find(|name| name.to_ascii_lowercase() == target)
+}
+
+pub fn enabled_gortex_prompt_doc_set(
+    cfg: &crate::common::AppConfig,
+) -> std::collections::BTreeSet<String> {
+    GORTEX_DEFAULT_PROMPT_FILES
+        .iter()
+        .filter(|&&name| cfg.is_prompt_doc_enabled(name))
+        .map(|&name| name.to_string())
+        .collect()
+}
+
 pub const GORTEX_AGENTS: &[&str] = &[
     "codex",
     "claude",

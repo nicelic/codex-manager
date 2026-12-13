@@ -85,6 +85,8 @@ pub struct AppConfig {
     pub gortex_platform_switches: BTreeMap<String, bool>,
     #[serde(default, deserialize_with = "deserialize_gortex_switch_map")]
     pub gortex_project_mcp_switches: BTreeMap<String, bool>,
+    #[serde(default, deserialize_with = "deserialize_gortex_switch_map")]
+    pub gortex_prompt_doc_switches: BTreeMap<String, bool>,
 }
 
 pub const UPSTREAM_API_KEY_PLACEHOLDER: &str = "PUT_YOUR_UPSTREAM_API_KEY_HERE";
@@ -137,6 +139,7 @@ impl Default for AppConfig {
             gortex_tracked_projects: Vec::new(),
             gortex_platform_switches: BTreeMap::new(),
             gortex_project_mcp_switches: BTreeMap::new(),
+            gortex_prompt_doc_switches: BTreeMap::new(),
         }
     }
 }
@@ -337,6 +340,37 @@ impl AppConfig {
             .retain(|k, _| normalize_project_switch_compare_key(k) != target);
     }
 
+    pub fn is_prompt_doc_enabled(&self, doc_name: &str) -> bool {
+        let target = doc_name.trim().to_ascii_lowercase();
+        if target.is_empty() {
+            return false;
+        }
+        self.gortex_prompt_doc_switches
+            .iter()
+            .find(|(k, _)| k.trim().to_ascii_lowercase() == target)
+            .map(|(_, &v)| v)
+            .unwrap_or(true)
+    }
+
+    pub fn set_prompt_doc_enabled(&mut self, doc_name: &str, enabled: bool) {
+        let trimmed = doc_name.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        let target = trimmed.to_ascii_lowercase();
+        self.gortex_prompt_doc_switches
+            .retain(|k, _| k.trim().to_ascii_lowercase() != target);
+        self.gortex_prompt_doc_switches.insert(trimmed, enabled);
+    }
+
+    pub fn copy_gortex_fields_from(&mut self, other: &AppConfig) {
+        self.gortex_mcp_enabled = other.gortex_mcp_enabled;
+        self.gortex_tracked_projects = other.gortex_tracked_projects.clone();
+        self.gortex_platform_switches = other.gortex_platform_switches.clone();
+        self.gortex_project_mcp_switches = other.gortex_project_mcp_switches.clone();
+        self.gortex_prompt_doc_switches = other.gortex_prompt_doc_switches.clone();
+    }
+
     pub fn has_any_patrol_target(&self) -> bool {
         self.gortex_platform_switches.values().any(|&v| v)
             || self.gortex_project_mcp_switches.values().any(|&v| v)
@@ -370,6 +404,23 @@ impl AppConfig {
             seen_compare.insert(cmp_key, clean);
         }
         self.gortex_project_mcp_switches = norm_projects;
+
+        let mut norm_prompt_docs: BTreeMap<String, bool> = BTreeMap::new();
+        let mut seen_docs: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        for (k, v) in std::mem::take(&mut self.gortex_prompt_doc_switches) {
+            let trimmed = k.trim().to_string();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let cmp = trimmed.to_ascii_lowercase();
+            if let Some(prev_key) = seen_docs.remove(&cmp) {
+                norm_prompt_docs.remove(&prev_key);
+            }
+            seen_docs.insert(cmp, trimmed.clone());
+            norm_prompt_docs.insert(trimmed, v);
+        }
+        self.gortex_prompt_doc_switches = norm_prompt_docs;
     }
 
     pub fn load_or_default<P: AsRef<Path>>(path: P) -> Self {
@@ -539,6 +590,16 @@ mod tests {
         assert!(with_switches.is_project_mcp_enabled(r"c:/repo/alpha"));
         assert!(!with_switches.is_project_mcp_enabled(r"C:\repo\beta"));
         assert!(with_switches.has_any_patrol_target());
+
+        assert!(with_switches.is_prompt_doc_enabled("read.md"));
+        let with_doc_switches = update_app_config_file(&cfg_path, |c| {
+            c.set_prompt_doc_enabled("read.md", false);
+            c.set_prompt_doc_enabled("search.md", true);
+        })
+        .unwrap();
+        assert!(!with_doc_switches.is_prompt_doc_enabled("READ.md"));
+        assert!(with_doc_switches.is_prompt_doc_enabled("search.md"));
+        assert!(with_doc_switches.is_prompt_doc_enabled("edit.md"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
