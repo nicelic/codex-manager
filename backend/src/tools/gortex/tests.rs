@@ -2819,5 +2819,127 @@ projects:
 
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn test_bridge_edit_schema_hardening_and_error_hints() {
+        use crate::tools::gortex::bridge::{
+            classify_outbound_mcp_rewrite, inject_tool_call_error_hint,
+            rewrite_mcp_tools_list_response, HandshakeRewriteKind, ToolErrorTarget,
+        };
+
+        let edit_call = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": { "name": "edit", "arguments": {} }
+        });
+        assert_eq!(
+            classify_outbound_mcp_rewrite(&edit_call),
+            Some((
+                "11".to_string(),
+                HandshakeRewriteKind::ToolErrorHint(ToolErrorTarget::Edit)
+            ))
+        );
+        let cap_call = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": { "name": "capabilities", "arguments": {} }
+        });
+        assert_eq!(classify_outbound_mcp_rewrite(&cap_call), None);
+
+        // Hardens edit top-level description and field schemas in tools/list
+        let resp_tools = r#"{
+            "jsonrpc":"2.0",
+            "id":2,
+            "result":{
+                "tools":[{
+                    "name":"edit",
+                    "description":"Apply guarded edits.",
+                    "inputSchema":{
+                        "type":"object",
+                        "properties":{
+                            "operation":{"type":"string"},
+                            "target":{"type":"object"},
+                            "match":{"type":"string"},
+                            "replacement":{"type":"string"},
+                            "content":{"type":"string"},
+                            "changes":{"type":"array"},
+                            "guard":{"type":"object"},
+                            "options":{"type":"object"},
+                            "output":{"type":"object"},
+                            "view":{"type":"object"}
+                        }
+                    }
+                }]
+            }
+        }"#;
+        let rewritten = rewrite_mcp_tools_list_response(resp_tools).unwrap();
+        let vt: serde_json::Value = serde_json::from_str(&rewritten).unwrap();
+        let edit_tool = &vt["result"]["tools"][0];
+        let edit_desc = edit_tool["description"].as_str().unwrap();
+        assert!(edit_desc.contains(".gortex/edit.md"));
+        assert!(edit_desc.contains("operation:'batch'"));
+        assert!(edit_desc.contains("FORBIDDEN: top-level old_string/new_string"));
+        let props = &edit_tool["inputSchema"]["properties"];
+        assert!(props.get("view").is_none());
+        assert!(props["target"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("FORBIDDEN for operation='batch'"));
+        assert!(props["match"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("Do NOT use old_string"));
+        assert!(props["guard"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("expected_occurrences"));
+        assert!(props["options"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("FORBIDDEN: repo"));
+        assert!(props["output"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("FORBIDDEN: output.format"));
+
+        // Non-error tool result passes through untouched
+        let ok_resp = r#"{"jsonrpc":"2.0","id":11,"result":{"content":[{"type":"text","text":"applied"}]}}"#;
+        assert!(inject_tool_call_error_hint(ok_resp, ToolErrorTarget::Edit).is_none());
+
+        // Parameter validation error gets 4-op schema cheat sheet & is idempotent
+        let param_err = r#"{"jsonrpc":"2.0","id":11,"result":{"isError":true,"content":[{"type":"text","text":"invalid_argument: unexpected old_string"}]}}"#;
+        let hinted_param = inject_tool_call_error_hint(param_err, ToolErrorTarget::Edit).unwrap();
+        let vp: serde_json::Value = serde_json::from_str(&hinted_param).unwrap();
+        let param_txt = vp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(param_txt.contains("[Gortex 纠偏]"));
+        assert!(param_txt.contains("禁顶层 old_string/new_string"));
+        assert!(param_txt.contains(".gortex/edit.md"));
+        assert!(inject_tool_call_error_hint(&hinted_param, ToolErrorTarget::Edit).is_none());
+
+        // Match anchor failure gets read-first & <repo>/ guidance
+        let match_err = r#"{"jsonrpc":"2.0","id":11,"result":{"isError":true,"content":[{"type":"text","text":"match string not found in file"}]}}"#;
+        let hinted_match = inject_tool_call_error_hint(match_err, ToolErrorTarget::Edit).unwrap();
+        let vm: serde_json::Value = serde_json::from_str(&hinted_match).unwrap();
+        assert!(vm["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("read(operation:\"file\""));
+
+        // Mode lock failure gets planning_mode unlock command
+        let mode_err = r#"{"jsonrpc":"2.0","id":11,"result":{"isError":true,"content":[{"type":"text","text":"tool_blocked_by_mode"}]}}"#;
+        let hinted_mode = inject_tool_call_error_hint(mode_err, ToolErrorTarget::Edit).unwrap();
+        assert!(hinted_mode.contains("planning_mode"));
+
+        // JSON-RPC protocol error object also gets hint
+        let rpc_err = r#"{"jsonrpc":"2.0","id":11,"error":{"code":-32602,"message":"Invalid params"}}"#;
+        let hinted_rpc = inject_tool_call_error_hint(rpc_err, ToolErrorTarget::Edit).unwrap();
+        let vr: serde_json::Value = serde_json::from_str(&hinted_rpc).unwrap();
+        assert!(vr["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("[Gortex 纠偏]"));
+    }
 }
 
