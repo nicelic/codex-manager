@@ -103,14 +103,19 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           cd frontend
           Write-Host "Installing pnpm@12.29.0 and frontend dependencies..."
-          npm install -g pnpm@12.29.0
+          npm install -g --allow-scripts=pnpm pnpm@12.29.0
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Write-Host "Node version: $(node -v)"
-          Write-Host "pnpm version: $(pnpm -v)"
-          pnpm install --frozen-lockfile
+          $pnpmVer = (& pnpm.cmd -v | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or -not $pnpmVer) {
+            Write-Error "Failed to query pnpm@12.29.0 version via pnpm.cmd!"
+            exit 1
+          }
+          Write-Host "pnpm version: $pnpmVer"
+          pnpm.cmd install --frozen-lockfile
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Write-Host "Building frontend assets with Vite..."
-          pnpm run build
+          pnpm.cmd run build
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Test-Path "dist/index.html")) {
             Write-Error "frontend/dist/index.html not generated!"
