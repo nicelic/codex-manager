@@ -197,6 +197,8 @@ pub async fn update_setting(
                 if let Ok(disk_cfg) = serde_yaml::from_str::<crate::common::AppConfig>(&content) {
                     cfg.gortex_mcp_enabled = disk_cfg.gortex_mcp_enabled;
                     cfg.gortex_tracked_projects = disk_cfg.gortex_tracked_projects;
+                    cfg.gortex_platform_switches = disk_cfg.gortex_platform_switches;
+                    cfg.gortex_project_mcp_switches = disk_cfg.gortex_project_mcp_switches;
                 }
             }
         }

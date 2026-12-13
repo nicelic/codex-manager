@@ -385,6 +385,9 @@ sandbox = "elevated"
             daemon_health: Some("serving".to_string()),
             project_mcp_enabled: true,
             mcp_enabled: true,
+            patrol_active: true,
+            enabled_platform_count: 2,
+            enabled_project_count: 1,
             has_mcp_artifacts: true,
             project_mcp_projects: None,
             project_prompt_ready_count: 1,
@@ -400,6 +403,7 @@ sandbox = "elevated"
             takeover_state: Some("managed_adopted".to_string()),
             mcp_client_count: 1,
             gortex_process_count: 2,
+            ..Default::default()
         };
         let s = serde_json::to_string(&resp).expect("serialize");
         assert!(s.contains("\"takeover_state\":\"managed_adopted\""));
@@ -1936,6 +1940,9 @@ projects:
             gortex_project_dir, gortex_project_mcp_config_path, gortex_remove_project_mcp,
             remove_project_gortex_prompt_docs, sync_project_git_exclude,
         };
+        use crate::tools::gortex::reconcile::{
+            GlobalMcpPatrolTarget, GlobalPromptPatrolTarget, ProjectMcpPatrolTarget,
+        };
         use std::sync::Mutex;
         use std::time::SystemTime;
 
@@ -1976,17 +1983,41 @@ projects:
             home_dir.join(".gemini").join("GEMINI.md"),
         ];
 
+        let make_targets = |enabled: bool| {
+            let mcps: Vec<GlobalMcpPatrolTarget> = global_mcp_paths
+                .iter()
+                .map(|(a, p)| GlobalMcpPatrolTarget {
+                    agent: (*a).to_string(),
+                    config_path: p.clone(),
+                    enabled,
+                    available: true,
+                })
+                .collect();
+            let prompts: Vec<GlobalPromptPatrolTarget> = global_prompt_paths
+                .iter()
+                .map(|p| GlobalPromptPatrolTarget {
+                    path: p.clone(),
+                    active: enabled,
+                })
+                .collect();
+            let projs = vec![ProjectMcpPatrolTarget {
+                project_path: proj_str.clone(),
+                enabled,
+            }];
+            (mcps, prompts, projs)
+        };
+
         let mut snapshots = McpPatrolSnapshots::default();
         let codex_snap: Mutex<Option<(SystemTime, u64)>> = Mutex::new(None);
 
-        // 1. Switch == 0: MCP patrol is inert, while Codex 2 global limit params still work
+        // 1. All switches disabled: MCP patrol is inert, while Codex 2 global limit params still work
+        let (off_mcps, off_prompts, off_projs) = make_targets(false);
         let off_outcome = reconcile_mcp_patrol_at_paths(
-            false,
             exe_str,
             &install_root,
-            std::slice::from_ref(&proj_str),
-            &global_mcp_paths,
-            &global_prompt_paths,
+            &off_projs,
+            &off_mcps,
+            &off_prompts,
             &mut snapshots,
         );
         assert_eq!(off_outcome.healed_global, 0);
@@ -2008,14 +2039,14 @@ projects:
         );
         assert!(parsed_codex_off.get("mcp_servers").is_none());
 
-        // 2. Switch == 1: heals all 7 platforms, global prompts, .gortex/, .gortex.yaml, project MCPs, git exclude
+        // 2. All switches enabled & available: heals all 7 platforms, global prompts, .gortex/, .gortex.yaml, project MCPs, git exclude
+        let (on_mcps, on_prompts, on_projs) = make_targets(true);
         let on_outcome = reconcile_mcp_patrol_at_paths(
-            true,
             exe_str,
             &install_root,
-            std::slice::from_ref(&proj_str),
-            &global_mcp_paths,
-            &global_prompt_paths,
+            &on_projs,
+            &on_mcps,
+            &on_prompts,
             &mut snapshots,
         );
         assert!(on_outcome.healed_global >= 12, "outcome: {:?}", on_outcome);
@@ -2037,12 +2068,11 @@ projects:
 
         // 3. Steady state: 2nd tick heals nothing
         let steady = reconcile_mcp_patrol_at_paths(
-            true,
             exe_str,
             &install_root,
-            std::slice::from_ref(&proj_str),
-            &global_mcp_paths,
-            &global_prompt_paths,
+            &on_projs,
+            &on_mcps,
+            &on_prompts,
             &mut snapshots,
         );
         assert_eq!(steady.healed_global, 0);
@@ -2064,12 +2094,11 @@ projects:
         std::fs::write(&proj_mcp, serde_json::to_string_pretty(&proj_mcp_json).unwrap()).unwrap();
 
         let no_overwrite = reconcile_mcp_patrol_at_paths(
-            true,
             exe_str,
             &install_root,
-            std::slice::from_ref(&proj_str),
-            &global_mcp_paths,
-            &global_prompt_paths,
+            &on_projs,
+            &on_mcps,
+            &on_prompts,
             &mut snapshots,
         );
         assert_eq!(no_overwrite.healed_global, 0);
@@ -2096,12 +2125,11 @@ projects:
         assert!(ensure_codex_global_limits_at_path(&codex_cfg).is_ok());
 
         let healed = reconcile_mcp_patrol_at_paths(
-            true,
             exe_str,
             &install_root,
-            std::slice::from_ref(&proj_str),
-            &global_mcp_paths,
-            &global_prompt_paths,
+            &on_projs,
+            &on_mcps,
+            &on_prompts,
             &mut snapshots,
         );
         assert!(healed.healed_global >= 3, "healed: {:?}", healed);
@@ -2412,6 +2440,202 @@ projects:
 
         GortexService::remove_pending_task(test_path, None);
         assert!(!GortexService::is_path_pending_action(test_path, "tracking"));
+    }
+
+    #[test]
+    fn test_patrol_skips_disabled_and_unavailable_platforms_and_handles_shared_gemini_prompt() {
+        use crate::tools::gortex::reconcile::{
+            GlobalMcpPatrolTarget, GlobalPromptPatrolTarget,
+        };
+
+        let base = std::env::temp_dir().join(format!(
+            "gortex_patrol_selective_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let install_root = base.join("Gortex");
+        let home_dir = base.join("home");
+        std::fs::create_dir_all(&install_root).unwrap();
+        std::fs::create_dir_all(home_dir.join(".codex")).unwrap();
+
+        let exe_str = r"C:\Gortex\bin\gortex.exe";
+        let codex_cfg = home_dir.join(".codex").join("config.toml");
+        std::fs::write(&codex_cfg, "model = \"gpt-5-codex\"\n").unwrap();
+        let cursor_cfg = home_dir.join(".cursor").join("mcp.json");
+        let claude_cfg = home_dir.join(".claude.json");
+        let antigravity_cfg = home_dir.join(".gemini").join("config").join("mcp_config.json");
+        let gemini_cfg = home_dir.join(".gemini").join("settings.json");
+
+        let codex_prompt = home_dir.join(".codex").join("AGENTS.md");
+        let claude_prompt = home_dir.join(".claude").join("CLAUDE.md");
+        let shared_gemini_prompt = home_dir.join(".gemini").join("GEMINI.md");
+
+        let mut snapshots = McpPatrolSnapshots::default();
+
+        // Codex enabled + available; Cursor enabled + NOT available; Antigravity enabled + available; Gemini & Claude disabled
+        let global_mcps = vec![
+            GlobalMcpPatrolTarget {
+                agent: "codex".to_string(),
+                config_path: codex_cfg.clone(),
+                enabled: true,
+                available: true,
+            },
+            GlobalMcpPatrolTarget {
+                agent: "claude".to_string(),
+                config_path: claude_cfg.clone(),
+                enabled: false,
+                available: true,
+            },
+            GlobalMcpPatrolTarget {
+                agent: "cursor".to_string(),
+                config_path: cursor_cfg.clone(),
+                enabled: true,
+                available: false,
+            },
+            GlobalMcpPatrolTarget {
+                agent: "antigravity".to_string(),
+                config_path: antigravity_cfg.clone(),
+                enabled: true,
+                available: true,
+            },
+            GlobalMcpPatrolTarget {
+                agent: "gemini".to_string(),
+                config_path: gemini_cfg.clone(),
+                enabled: false,
+                available: true,
+            },
+        ];
+        let global_prompts = vec![
+            GlobalPromptPatrolTarget {
+                path: codex_prompt.clone(),
+                active: true,
+            },
+            GlobalPromptPatrolTarget {
+                path: claude_prompt.clone(),
+                active: false,
+            },
+            GlobalPromptPatrolTarget {
+                path: shared_gemini_prompt.clone(),
+                active: true, // antigravity active keeps shared GEMINI.md alive
+            },
+        ];
+
+        let outcome1 = reconcile_mcp_patrol_at_paths(
+            exe_str,
+            &install_root,
+            &[],
+            &global_mcps,
+            &global_prompts,
+            &mut snapshots,
+        );
+        assert_eq!(outcome1.healed_global, 4); // codex mcp + antigravity mcp + codex prompt + gemini shared prompt
+        assert!(codex_prompt.is_file());
+        assert!(antigravity_cfg.is_file());
+        assert!(shared_gemini_prompt.is_file());
+        assert!(!cursor_cfg.exists(), "unavailable cursor must not be created");
+        assert!(!claude_cfg.exists(), "disabled claude must be skipped");
+        assert!(!claude_prompt.exists(), "disabled claude prompt must be skipped");
+        assert!(!gemini_cfg.exists(), "disabled gemini must be skipped");
+
+        // Later Cursor gets installed (available flips true while switch remained enabled) -> patrol auto-heals it!
+        let mut global_mcps_after_install = global_mcps.clone();
+        global_mcps_after_install[2].available = true;
+        let outcome2 = reconcile_mcp_patrol_at_paths(
+            exe_str,
+            &install_root,
+            &[],
+            &global_mcps_after_install,
+            &global_prompts,
+            &mut snapshots,
+        );
+        assert_eq!(outcome2.healed_global, 1);
+        assert!(cursor_cfg.is_file(), "newly available enabled cursor must auto-heal");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_patrol_per_project_independence() {
+        use crate::tools::gortex::project_mcp::{gortex_project_dir, gortex_project_mcp_config_path};
+        use crate::tools::gortex::reconcile::{GlobalMcpPatrolTarget, ProjectMcpPatrolTarget};
+
+        let base = std::env::temp_dir().join(format!(
+            "gortex_patrol_proj_indep_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let install_root = base.join("Gortex");
+        let home_dir = base.join("home");
+        let proj_a = base.join("proj_a");
+        let proj_b = base.join("proj_b");
+        std::fs::create_dir_all(&install_root).unwrap();
+        std::fs::create_dir_all(&home_dir).unwrap();
+        std::fs::create_dir_all(proj_a.join(".git").join("info")).unwrap();
+        std::fs::create_dir_all(proj_b.join(".git").join("info")).unwrap();
+
+        let exe_str = r"C:\Gortex\bin\gortex.exe";
+        let proj_a_str = proj_a.to_string_lossy().to_string();
+        let proj_b_str = proj_b.to_string_lossy().to_string();
+        let codex_global_cfg = home_dir.join(".codex").join("config.toml");
+
+        let mut snapshots = McpPatrolSnapshots::default();
+        let global_mcps = vec![GlobalMcpPatrolTarget {
+            agent: "codex".to_string(),
+            config_path: codex_global_cfg.clone(),
+            enabled: false,
+            available: true,
+        }];
+        let project_targets = vec![
+            ProjectMcpPatrolTarget {
+                project_path: proj_a_str.clone(),
+                enabled: true,
+            },
+            ProjectMcpPatrolTarget {
+                project_path: proj_b_str.clone(),
+                enabled: false,
+            },
+        ];
+
+        let outcome = reconcile_mcp_patrol_at_paths(
+            exe_str,
+            &install_root,
+            &project_targets,
+            &global_mcps,
+            &[],
+            &mut snapshots,
+        );
+        assert!(outcome.healed_projects >= 8);
+        assert_eq!(outcome.healed_global, 0);
+        assert!(!codex_global_cfg.exists(), "global platforms must stay untouched");
+        assert!(gortex_project_dir(&proj_a_str).is_dir());
+        assert!(proj_a.join(".gortex.yaml").is_file());
+        assert!(gortex_project_mcp_config_path("claude", &proj_a_str).unwrap().is_file());
+        assert!(!gortex_project_dir(&proj_b_str).exists(), "disabled project B must not be provisioned");
+        assert!(!proj_b.join(".gortex.yaml").exists());
+        assert!(!gortex_project_mcp_config_path("claude", &proj_b_str).unwrap().exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_platform_detection_ignores_gortex_only_leftovers() {
+        use crate::tools::gortex::integrations::{dir_has_platform_entries, gortex_agent_config_evidence};
+        let base = std::env::temp_dir().join(format!(
+            "gortex_detect_test_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let cursor_dir = base.join(".cursor");
+        std::fs::create_dir_all(&cursor_dir).unwrap();
+        std::fs::write(cursor_dir.join("mcp.json"), "{}").unwrap();
+        assert!(!dir_has_platform_entries(&cursor_dir, &["mcp.json"]));
+        std::fs::create_dir_all(cursor_dir.join("extensions")).unwrap();
+        assert!(dir_has_platform_entries(&cursor_dir, &["mcp.json"]));
+        let _ = gortex_agent_config_evidence("codex");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
 

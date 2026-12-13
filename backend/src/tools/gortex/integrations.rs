@@ -71,6 +71,11 @@ pub const GORTEX_AGENTS: &[&str] = &[
     "gemini",
 ];
 
+pub fn normalize_gortex_agent(raw: &str) -> Option<&'static str> {
+    let norm = raw.trim().to_ascii_lowercase();
+    GORTEX_AGENTS.iter().copied().find(|&a| a == norm)
+}
+
 pub fn gortex_absolute_env_path(name: &str) -> Option<PathBuf> {
     if let Ok(val) = std::env::var(name) {
         let cleaned = clean_path_str(&val);
@@ -431,6 +436,42 @@ fn gemini_config_has_platform_evidence(path: &Path) -> bool {
     false
 }
 
+pub fn gortex_cursor_installed() -> bool {
+    if gortex_command_available("cursor") {
+        return true;
+    }
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let p = PathBuf::from(local).join("Programs").join("cursor").join("Cursor.exe");
+        if p.is_file() {
+            return true;
+        }
+    }
+    if let Ok(prog) = std::env::var("ProgramFiles") {
+        let p = PathBuf::from(prog).join("Cursor").join("Cursor.exe");
+        if p.is_file() {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn dir_has_platform_entries(dir: &Path, ignore_names: &[&str]) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if ignore_names.iter().any(|&ign| name.eq_ignore_ascii_case(ign)) {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
 fn toml_config_has_platform_evidence(path: &Path) -> bool {
     if !path.is_file() {
         return false;
@@ -439,12 +480,29 @@ fn toml_config_has_platform_evidence(path: &Path) -> bool {
         Ok(d) => d,
         Err(_) => return false,
     };
+    let mut in_managed_section = false;
     for line in data.lines() {
-        let trimmed = line.trim();
+        let trimmed = toml_strip_comment_outside_strings(line).trim();
+        if trimmed.is_empty() {
+            continue;
+        }
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
             let sec = trimmed.trim_start_matches('[').trim_end_matches(']').trim();
-            if !sec.starts_with("mcp_servers.gortex") && !sec.starts_with("hooks.") {
-                return true;
+            if sec.starts_with("mcp_servers.gortex") || sec.starts_with("hooks.") {
+                in_managed_section = true;
+                continue;
+            }
+            return true;
+        }
+        if !in_managed_section {
+            if let Some((k_raw, _)) = trimmed.split_once('=') {
+                let key = unquote_toml_simple_key(k_raw);
+                if !matches!(
+                    key,
+                    "tool_output_token_limit" | "project_doc_max_bytes"
+                ) {
+                    return true;
+                }
             }
         }
     }
@@ -493,14 +551,54 @@ pub fn gortex_agent_config_evidence(agent: &str) -> bool {
 }
 
 pub fn gortex_agent_available(agent: &str) -> bool {
+    let profile = get_user_profile_dir();
     match agent {
-        "codex" => gortex_command_available("codex") || gortex_agent_config_evidence(agent),
-        "claude" => gortex_command_available("claude") || gortex_agent_config_evidence(agent),
-        "cursor" => gortex_command_available("cursor") || gortex_agent_config_evidence(agent),
-        "copilot" => gortex_command_available("copilot") || gortex_agent_config_evidence(agent),
-        "opencode" => gortex_command_available("opencode") || gortex_agent_config_evidence(agent),
-        "antigravity" => gortex_antigravity_installed() || gortex_agent_config_evidence(agent),
-        "gemini" => gortex_command_available("gemini") || gortex_agent_config_evidence(agent),
+        "codex" => {
+            gortex_command_available("codex")
+                || gortex_agent_config_evidence(agent)
+                || dir_has_platform_entries(&profile.join(".codex"), &["config.toml", "AGENTS.md"])
+        }
+        "claude" => {
+            gortex_command_available("claude")
+                || gortex_agent_config_evidence(agent)
+                || dir_has_platform_entries(&gortex_claude_config_dir(), &["CLAUDE.md"])
+        }
+        "cursor" => {
+            gortex_cursor_installed()
+                || gortex_agent_config_evidence(agent)
+                || dir_has_platform_entries(&profile.join(".cursor"), &["mcp.json"])
+        }
+        "copilot" => {
+            gortex_command_available("copilot")
+                || gortex_agent_config_evidence(agent)
+                || dir_has_platform_entries(
+                    &gortex_copilot_config_dir(),
+                    &["mcp-config.json", "copilot-instructions.md"],
+                )
+        }
+        "opencode" => {
+            gortex_command_available("opencode")
+                || gortex_agent_config_evidence(agent)
+                || dir_has_platform_entries(
+                    &gortex_opencode_config_dir(),
+                    &["opencode.json", "AGENTS.md"],
+                )
+        }
+        "antigravity" => {
+            gortex_antigravity_installed()
+                || gortex_agent_config_evidence(agent)
+                || dir_has_platform_entries(
+                    &profile.join(".gemini").join("antigravity"),
+                    &["mcp_config.json"],
+                )
+        }
+        "gemini" => {
+            let gemini_dir = gortex_gemini_config_dir();
+            gortex_command_available("gemini")
+                || gortex_agent_config_evidence(agent)
+                || gemini_dir.join("oauth_creds.json").is_file()
+                || gemini_dir.join("google_accounts.json").is_file()
+        }
         _ => false,
     }
 }

@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct GortexStatusResponse {
     pub path: String,
     pub managed_root: String,
@@ -24,24 +24,38 @@ pub struct GortexStatusResponse {
     pub codex_available: bool,
     pub codex_configured: bool,
     pub codex_complete: bool,
+    #[serde(default)]
+    pub codex_enabled: bool,
     pub claude_available: bool,
     pub claude_configured: bool,
     pub claude_complete: bool,
+    #[serde(default)]
+    pub claude_enabled: bool,
     pub cursor_available: bool,
     pub cursor_configured: bool,
     pub cursor_complete: bool,
+    #[serde(default)]
+    pub cursor_enabled: bool,
     pub copilot_available: bool,
     pub copilot_configured: bool,
     pub copilot_complete: bool,
+    #[serde(default)]
+    pub copilot_enabled: bool,
     pub opencode_available: bool,
     pub opencode_configured: bool,
     pub opencode_complete: bool,
+    #[serde(default)]
+    pub opencode_enabled: bool,
     pub antigravity_available: bool,
     pub antigravity_configured: bool,
     pub antigravity_complete: bool,
+    #[serde(default)]
+    pub antigravity_enabled: bool,
     pub gemini_available: bool,
     pub gemini_configured: bool,
     pub gemini_complete: bool,
+    #[serde(default)]
+    pub gemini_enabled: bool,
 
     pub codex_prompt: bool,
     pub codex_prompt_complete: bool,
@@ -89,6 +103,12 @@ pub struct GortexStatusResponse {
     pub project_mcp_enabled: bool,
     #[serde(default)]
     pub mcp_enabled: bool,
+    #[serde(default)]
+    pub patrol_active: bool,
+    #[serde(default)]
+    pub enabled_platform_count: usize,
+    #[serde(default)]
+    pub enabled_project_count: usize,
     #[serde(default)]
     pub has_mcp_artifacts: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -145,6 +165,8 @@ pub struct GortexProjectInfo {
     pub prompt_complete: bool,
     #[serde(default)]
     pub prompt_file_count: usize,
+    #[serde(default)]
+    pub project_mcp_enabled: bool,
     #[serde(default)]
     pub project_mcp_configured: bool,
     #[serde(default)]

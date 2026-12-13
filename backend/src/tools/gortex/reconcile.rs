@@ -717,19 +717,98 @@ pub fn clear_mcp_patrol_snapshots() {
     }
 }
 
-pub fn invalidate_project_patrol_snapshots(project: &str) {
+fn remove_project_snapshots_from(snaps: &mut McpPatrolSnapshots, project: &str) {
     let clean = clean_path_str(project);
     if clean.is_empty() {
         return;
     }
-    let prefix = clean.replace('/', "\\").to_ascii_lowercase();
+    let prefix = clean
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase();
+    let prefix_with_sep = format!("{}\\", prefix);
+    snaps.files.retain(|p, _| {
+        let s = clean_path_str(&p.to_string_lossy()).to_ascii_lowercase();
+        s != prefix && !s.starts_with(&prefix_with_sep)
+    });
+}
+
+pub fn invalidate_project_patrol_snapshots(project: &str) {
     if let Ok(mut lock) = PATROL_SNAPSHOTS.lock() {
         if let Some(ref mut snaps) = *lock {
-            snaps.files.retain(|p, _| {
-                let s = clean_path_str(&p.to_string_lossy()).to_ascii_lowercase();
-                !s.starts_with(&prefix)
-            });
+            remove_project_snapshots_from(snaps, project);
         }
+    }
+}
+
+pub fn invalidate_global_agent_patrol_snapshots(agent: &str) {
+    let mut targets: Vec<PathBuf> = Vec::new();
+    if let Some(p) = gortex_config_path(agent) {
+        targets.push(p);
+    }
+    for p in gortex_prompt_paths(agent) {
+        targets.push(p);
+    }
+    if let Ok(mut lock) = PATROL_SNAPSHOTS.lock() {
+        if let Some(ref mut snaps) = *lock {
+            for t in targets {
+                snaps.files.remove(&t);
+            }
+        }
+    }
+}
+
+pub fn warm_global_agent_patrol_snapshots(agent: &str) {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    if let Some(p) = gortex_config_path(agent) {
+        paths.push(p);
+    }
+    for p in gortex_prompt_paths(agent) {
+        paths.push(p);
+    }
+    if let Ok(mut lock) = PATROL_SNAPSHOTS.lock() {
+        let snaps = lock.get_or_insert_with(McpPatrolSnapshots::default);
+        for p in paths {
+            if let Some(sig) = file_stat_sig(&p) {
+                snaps.files.insert(p, sig);
+            } else {
+                snaps.files.remove(&p);
+            }
+        }
+    }
+}
+
+fn insert_project_snapshots(snaps: &mut McpPatrolSnapshots, proj: &str) {
+    if !Path::new(proj).is_dir() {
+        return;
+    }
+    let yaml_path = Path::new(proj).join(".gortex.yaml");
+    if let Some(sig) = file_stat_sig(&yaml_path) {
+        snaps.files.insert(yaml_path, sig);
+    }
+    let cursor_rule = gortex_cursor_rule_path(proj);
+    if let Some(sig) = file_stat_sig(&cursor_rule) {
+        snaps.files.insert(cursor_rule, sig);
+    }
+    for agent in GORTEX_PROJECT_MCP_AGENTS {
+        if let Some(p) = gortex_project_mcp_config_path(agent, proj) {
+            if let Some(sig) = file_stat_sig(&p) {
+                snaps.files.insert(p, sig);
+            }
+        }
+    }
+    if let Some(exclude_path) = resolve_git_info_exclude_path(proj) {
+        if let Some(sig) = file_stat_sig(&exclude_path) {
+            snaps.files.insert(exclude_path, sig);
+        }
+    }
+}
+
+pub fn warm_project_patrol_snapshots(project: &str) {
+    if let Ok(mut lock) = PATROL_SNAPSHOTS.lock() {
+        let snaps = lock.get_or_insert_with(McpPatrolSnapshots::default);
+        remove_project_snapshots_from(snaps, project);
+        insert_project_snapshots(snaps, project);
     }
 }
 
@@ -749,33 +828,31 @@ pub fn warm_mcp_patrol_snapshots(tracked_projects: &[String]) {
         }
     }
     for proj in tracked_projects {
-        if !Path::new(proj).is_dir() {
-            continue;
-        }
-        let yaml_path = Path::new(proj).join(".gortex.yaml");
-        if let Some(sig) = file_stat_sig(&yaml_path) {
-            next.files.insert(yaml_path, sig);
-        }
-        let cursor_rule = gortex_cursor_rule_path(proj);
-        if let Some(sig) = file_stat_sig(&cursor_rule) {
-            next.files.insert(cursor_rule, sig);
-        }
-        for agent in GORTEX_PROJECT_MCP_AGENTS {
-            if let Some(p) = gortex_project_mcp_config_path(agent, proj) {
-                if let Some(sig) = file_stat_sig(&p) {
-                    next.files.insert(p, sig);
-                }
-            }
-        }
-        if let Some(exclude_path) = resolve_git_info_exclude_path(proj) {
-            if let Some(sig) = file_stat_sig(&exclude_path) {
-                next.files.insert(exclude_path, sig);
-            }
-        }
+        insert_project_snapshots(&mut next, proj);
     }
     if let Ok(mut lock) = PATROL_SNAPSHOTS.lock() {
         *lock = Some(next);
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct GlobalMcpPatrolTarget {
+    pub agent: String,
+    pub config_path: PathBuf,
+    pub enabled: bool,
+    pub available: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct GlobalPromptPatrolTarget {
+    pub path: PathBuf,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProjectMcpPatrolTarget {
+    pub project_path: String,
+    pub enabled: bool,
 }
 
 pub fn gortex_watch_yaml_keys_exist(yaml_path: &Path) -> bool {
@@ -799,28 +876,36 @@ pub fn gortex_watch_yaml_keys_exist(yaml_path: &Path) -> bool {
     has_watch && has_exclude
 }
 
-/// 极低耗能巡检（纯路径参数化版本，便于单测）：
-/// - `mcp_enabled == false` 时直接清空快照返回，零磁盘读写；
-/// - `mcp_enabled == true` 时对文件先做 `(mtime, len)` 快照短路，未变更零读取；
+/// 极低耗能按项独立巡检（纯路径参数化版本，便于单测）：
+/// - 各平台开关、各项目级开关完全独立：未开启的平台或项目直接跳过；
+/// - 仅对 `enabled && available` 的平台巡检并自愈其全局 MCP 与提示词（未安装/无默认配置的平台不擅自新建文件）；
+/// - 开启项对文件先做 `(mtime, len)` 快照短路，未变更零读取；
 /// - 仅在文件消失或 `(mtime, len)` 变化且 Gortex 条目/标记被移除时补上（不核对正文内容）；
 /// - `.gortex/*.md` 仅做 `is_file()` 存在性检查，缺失才补写。
 pub fn reconcile_mcp_patrol_at_paths(
-    mcp_enabled: bool,
     exe_str: &str,
     install_root: &Path,
-    tracked_projects: &[String],
-    global_mcp_paths: &[(&str, PathBuf)],
-    global_prompt_paths: &[PathBuf],
+    project_targets: &[ProjectMcpPatrolTarget],
+    global_mcp_targets: &[GlobalMcpPatrolTarget],
+    global_prompt_targets: &[GlobalPromptPatrolTarget],
     snapshots: &mut McpPatrolSnapshots,
 ) -> McpPatrolOutcome {
     let mut outcome = McpPatrolOutcome::default();
-    if !mcp_enabled {
+    let any_active = global_mcp_targets.iter().any(|t| t.enabled)
+        || global_prompt_targets.iter().any(|t| t.active)
+        || project_targets.iter().any(|p| p.enabled);
+    if !any_active {
         snapshots.files.clear();
         return outcome;
     }
 
-    // 1. 全平台全局 MCP 配置巡检
-    for (agent, cfg_path) in global_mcp_paths {
+    // 1. 各平台全局 MCP 配置独立巡检（仅当平台已开启且本机检测到平台存在时巡检）
+    for target in global_mcp_targets {
+        if !target.enabled || !target.available {
+            snapshots.files.remove(&target.config_path);
+            continue;
+        }
+        let cfg_path = &target.config_path;
         let current_sig = file_stat_sig(cfg_path);
         let need_check = match (current_sig, snapshots.files.get(cfg_path)) {
             (None, _) => true,
@@ -830,16 +915,16 @@ pub fn reconcile_mcp_patrol_at_paths(
         if !need_check {
             continue;
         }
-        let exists = global_mcp_entry_exists_at_path(agent, cfg_path);
+        let exists = global_mcp_entry_exists_at_path(&target.agent, cfg_path);
         if !exists {
-            let res = if *agent == "codex" {
+            let res = if target.agent == "codex" {
                 update_codex_mcp_config_owned_at_path(cfg_path, exe_str, install_root, false)
             } else {
-                update_json_mcp_config_owned_at_path(agent, cfg_path, exe_str, install_root, false)
+                update_json_mcp_config_owned_at_path(&target.agent, cfg_path, exe_str, install_root, false)
             };
             match res {
                 Ok(_) => outcome.healed_global += 1,
-                Err(e) => outcome.warnings.push(format!("{} 全局 MCP 自愈: {}", agent, e)),
+                Err(e) => outcome.warnings.push(format!("{} 全局 MCP 自愈: {}", target.agent, e)),
             }
         }
         if let Some(after_sig) = file_stat_sig(cfg_path) {
@@ -849,9 +934,14 @@ pub fn reconcile_mcp_patrol_at_paths(
         }
     }
 
-    // 2. 全平台全局内置提示词巡检
+    // 2. 各平台全局内置提示词独立巡检（共享路径如 ~/.gemini/GEMINI.md 在任意一方激活时巡检）
     let builtin_body = gortex_builtin_prompt_body();
-    for prompt_path in global_prompt_paths {
+    for target in global_prompt_targets {
+        if !target.active {
+            snapshots.files.remove(&target.path);
+            continue;
+        }
+        let prompt_path = &target.path;
         let current_sig = file_stat_sig(prompt_path);
         let need_check = match (current_sig, snapshots.files.get(prompt_path)) {
             (None, _) => true,
@@ -875,8 +965,13 @@ pub fn reconcile_mcp_patrol_at_paths(
         }
     }
 
-    // 3. 已 track 项目级产物巡检
-    for proj in tracked_projects {
+    // 3. 已启用项目级 MCP 的项目独立巡检
+    for proj_target in project_targets {
+        let proj = proj_target.project_path.as_str();
+        if !proj_target.enabled {
+            remove_project_snapshots_from(snapshots, proj);
+            continue;
+        }
         if !Path::new(proj).is_dir() {
             continue;
         }
@@ -990,28 +1085,58 @@ pub fn reconcile_mcp_patrol_at_paths(
     outcome
 }
 
-fn collect_live_global_mcp_paths() -> Vec<(&'static str, PathBuf)> {
-    let mut out = Vec::new();
+fn collect_live_patrol_targets(
+    cfg: &crate::common::AppConfig,
+    projects: &[String],
+) -> (
+    Vec<GlobalMcpPatrolTarget>,
+    Vec<GlobalPromptPatrolTarget>,
+    Vec<ProjectMcpPatrolTarget>,
+) {
+    let mut availability: BTreeMap<&'static str, bool> = BTreeMap::new();
+    let mut global_mcp_targets = Vec::new();
     for &agent in GORTEX_AGENTS {
+        let enabled = cfg.is_platform_mcp_enabled(agent);
+        let available = if enabled {
+            super::integrations::gortex_agent_available(agent)
+        } else {
+            false
+        };
+        availability.insert(agent, available);
         if let Some(p) = gortex_config_path(agent) {
-            out.push((agent, p));
+            global_mcp_targets.push(GlobalMcpPatrolTarget {
+                agent: agent.to_string(),
+                config_path: p,
+                enabled,
+                available,
+            });
         }
     }
-    out
-}
 
-fn collect_live_global_prompt_paths() -> Vec<PathBuf> {
-    let mut out: Vec<PathBuf> = Vec::new();
-    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut prompt_map: BTreeMap<String, (PathBuf, bool)> = BTreeMap::new();
     for &agent in GORTEX_AGENTS {
+        let active = cfg.is_platform_mcp_enabled(agent)
+            && availability.get(agent).copied().unwrap_or(false);
         for p in gortex_prompt_paths(agent) {
             let key = clean_path_str(&p.to_string_lossy()).to_ascii_lowercase();
-            if seen.insert(key) {
-                out.push(p);
-            }
+            let entry = prompt_map.entry(key).or_insert((p, false));
+            entry.1 = entry.1 || active;
         }
     }
-    out
+    let global_prompt_targets: Vec<GlobalPromptPatrolTarget> = prompt_map
+        .into_values()
+        .map(|(path, active)| GlobalPromptPatrolTarget { path, active })
+        .collect();
+
+    let project_targets: Vec<ProjectMcpPatrolTarget> = projects
+        .iter()
+        .map(|p| ProjectMcpPatrolTarget {
+            project_path: p.clone(),
+            enabled: cfg.is_project_mcp_enabled(p),
+        })
+        .collect();
+
+    (global_mcp_targets, global_prompt_targets, project_targets)
 }
 
 pub fn reconcile_mcp_patrol_once() -> McpPatrolOutcome {
@@ -1025,8 +1150,8 @@ pub fn reconcile_mcp_patrol_once() -> McpPatrolOutcome {
         return McpPatrolOutcome::default();
     }
 
-    let enabled = GortexService::is_mcp_enabled();
-    if !enabled {
+    let cfg = GortexService::read_app_config();
+    if !cfg.has_any_patrol_target() {
         clear_mcp_patrol_snapshots();
         return McpPatrolOutcome::default();
     }
@@ -1036,20 +1161,24 @@ pub fn reconcile_mcp_patrol_once() -> McpPatrolOutcome {
     };
     let install_root = GortexService::get_install_dir();
     let exe_str = exe.to_string_lossy().to_string();
-    let mut tracked = GortexService::get_tracked_projects();
-    tracked.retain(|p| !GortexService::is_untrack_suppressed(p));
-    let global_mcp_paths = collect_live_global_mcp_paths();
-    let global_prompt_paths = collect_live_global_prompt_paths();
+    let mut projects = GortexService::get_tracked_projects();
+    for (proj_key, &enabled) in &cfg.gortex_project_mcp_switches {
+        if enabled && !path_list_contains(&projects, proj_key) {
+            projects.push(proj_key.clone());
+        }
+    }
+    projects.retain(|p| !GortexService::is_untrack_suppressed(p));
+    let (global_mcp_targets, global_prompt_targets, project_targets) =
+        collect_live_patrol_targets(&cfg, &projects);
 
     let mut lock = PATROL_SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner());
     let snaps = lock.get_or_insert_with(McpPatrolSnapshots::default);
     let outcome = reconcile_mcp_patrol_at_paths(
-        true,
         &exe_str,
         &install_root,
-        &tracked,
-        &global_mcp_paths,
-        &global_prompt_paths,
+        &project_targets,
+        &global_mcp_targets,
+        &global_prompt_targets,
         snaps,
     );
     drop(lock);
@@ -1375,9 +1504,12 @@ pub async fn reconcile_tracks_once() -> bool {
         };
         let plan = evaluate_managed_db_reconciliation(&reconcile_input, |p| Path::new(p).is_dir());
 
+        let cfg_snapshot = GortexService::read_app_config();
+        let master_enabled = cfg_snapshot.is_gortex_mcp_enabled();
         let mut changed_ui = false;
         let mut updated_tracked = tracked;
         let mut need_save = false;
+        let mut new_project_defaults: Vec<(String, bool)> = Vec::new();
         let mut to_provision: Vec<String> = Vec::new();
         let mut need_reload = false;
 
@@ -1403,7 +1535,15 @@ pub async fn reconcile_tracks_once() -> bool {
             if let Ok(true) = upsert_project_in_gortex_config(&config_clone, "default", &clean) {
                 need_reload = true;
             }
-            to_provision.push(clean);
+            let proj_enabled = if cfg_snapshot.has_project_mcp_switch_entry(&clean) {
+                cfg_snapshot.is_project_mcp_enabled(&clean)
+            } else {
+                new_project_defaults.push((clean.clone(), master_enabled));
+                master_enabled
+            };
+            if proj_enabled {
+                to_provision.push(clean);
+            }
         }
 
         if need_save {
@@ -1414,7 +1554,16 @@ pub async fn reconcile_tracks_once() -> bool {
             }
         }
 
-        if !to_provision.is_empty() && GortexService::is_mcp_enabled() {
+        if !new_project_defaults.is_empty() {
+            if let Err(e) = GortexService::ensure_project_mcp_defaults(&new_project_defaults) {
+                warn!("[Gortex Reconcile] 写入默认项目级 MCP 开关失败: {}", e);
+            } else {
+                need_save = true;
+                changed_ui = true;
+            }
+        }
+
+        if !to_provision.is_empty() {
             let mut warns = Vec::new();
             for proj in &to_provision {
                 GortexService::provision_project_gortex_artifacts(
@@ -1424,11 +1573,11 @@ pub async fn reconcile_tracks_once() -> bool {
                     true,
                     &mut warns,
                 );
+                warm_project_patrol_snapshots(proj);
             }
             for w in warns {
                 warn!("[Gortex Reconcile] 自动部署项目产物警告: {}", w);
             }
-            warm_mcp_patrol_snapshots(&updated_tracked);
             need_reload = true;
             changed_ui = true;
         }
@@ -1496,12 +1645,12 @@ pub fn start_gortex_watch_enforcer() {
         Err(e) => warn!("Codex 全局配置文件启动检测失败: {}", e),
     }
 
-    if GortexService::is_mcp_enabled() {
+    if GortexService::has_any_patrol_target() {
         let _ = reconcile_mcp_patrol_once();
-        info!("Gortex MCP 总开关已开启，已启动全平台及项目级产物低耗能巡检。");
+        info!("已启动按项独立配置的 Gortex 平台与项目级 MCP 低耗能巡检。");
     } else {
         clear_mcp_patrol_snapshots();
-        info!("Gortex MCP 总开关未开启，已跳过 MCP/提示词巡检（仅保留 Codex 参数监测）。");
+        info!("暂无开启的 Gortex 平台或项目级 MCP 开关，已跳过巡检（仅保留 Codex 参数监测）。");
     }
 
     // 2. 统一低耗能后台巡检循环（有进行中 track/untrack 任务时 2 秒快速确认，平时 5 秒基于 stat 零开销休眠）
@@ -1581,8 +1730,8 @@ pub fn start_gortex_watch_enforcer() {
                 let _ = reconcile_tracks_once().await;
             }
 
-            // (d) 仅当总开关 == 1 时，执行全平台与全部已 track 项目的低耗能巡检
-            if GortexService::is_mcp_enabled_cached() {
+            // (d) 只要存在任意开启的平台或项目级开关，即按各自开关状态执行低耗能独立巡检
+            if GortexService::is_patrol_active_cached() {
                 let _ = reconcile_mcp_patrol_once();
             } else {
                 clear_mcp_patrol_snapshots();

@@ -1,4 +1,5 @@
 use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -9,21 +10,43 @@ pub fn app_config_file_lock() -> &'static Mutex<()> {
     &APP_CONFIG_FILE_LOCK
 }
 
-fn deserialize_gortex_mcp_enabled<'de, D>(deserializer: D) -> Result<u8, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let val = serde_yaml::Value::deserialize(deserializer)?;
-    let enabled = match val {
-        serde_yaml::Value::Bool(b) => b,
+fn parse_yaml_switch_bool(val: &serde_yaml::Value) -> bool {
+    match val {
+        serde_yaml::Value::Bool(b) => *b,
         serde_yaml::Value::Number(n) => n.as_i64().map(|v| v != 0).unwrap_or(false),
         serde_yaml::Value::String(s) => {
             let t = s.trim().to_ascii_lowercase();
             matches!(t.as_str(), "1" | "true" | "yes" | "on")
         }
         _ => false,
-    };
-    Ok(if enabled { 1 } else { 0 })
+    }
+}
+
+fn deserialize_gortex_mcp_enabled<'de, D>(deserializer: D) -> Result<u8, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = serde_yaml::Value::deserialize(deserializer)?;
+    Ok(if parse_yaml_switch_bool(&val) { 1 } else { 0 })
+}
+
+fn deserialize_gortex_switch_map<'de, D>(
+    deserializer: D,
+) -> Result<BTreeMap<String, bool>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = Option::<BTreeMap<String, serde_yaml::Value>>::deserialize(deserializer)?;
+    let mut out = BTreeMap::new();
+    if let Some(map) = raw {
+        for (k, v) in map {
+            let key = k.trim().to_string();
+            if !key.is_empty() {
+                out.insert(key, parse_yaml_switch_bool(&v));
+            }
+        }
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -58,6 +81,10 @@ pub struct AppConfig {
     pub gortex_mcp_enabled: u8,
     #[serde(default)]
     pub gortex_tracked_projects: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_gortex_switch_map")]
+    pub gortex_platform_switches: BTreeMap<String, bool>,
+    #[serde(default, deserialize_with = "deserialize_gortex_switch_map")]
+    pub gortex_project_mcp_switches: BTreeMap<String, bool>,
 }
 
 pub const UPSTREAM_API_KEY_PLACEHOLDER: &str = "PUT_YOUR_UPSTREAM_API_KEY_HERE";
@@ -108,6 +135,8 @@ impl Default for AppConfig {
             retry_status_codes: default_retry_status_codes(),
             gortex_mcp_enabled: 0,
             gortex_tracked_projects: Vec::new(),
+            gortex_platform_switches: BTreeMap::new(),
+            gortex_project_mcp_switches: BTreeMap::new(),
         }
     }
 }
@@ -242,9 +271,105 @@ pub fn validate_listen_address(raw: &str) -> Result<SocketAddr, String> {
     Ok(socket_addr)
 }
 
+fn normalize_project_switch_compare_key(raw: &str) -> String {
+    crate::common::windows::clean_path_str(raw)
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
 impl AppConfig {
     pub fn is_gortex_mcp_enabled(&self) -> bool {
         self.gortex_mcp_enabled != 0
+    }
+
+    pub fn is_platform_mcp_enabled(&self, agent: &str) -> bool {
+        let key = agent.trim().to_ascii_lowercase();
+        self.gortex_platform_switches.get(&key).copied().unwrap_or(false)
+    }
+
+    pub fn set_platform_mcp_enabled(&mut self, agent: &str, enabled: bool) {
+        let key = agent.trim().to_ascii_lowercase();
+        if !key.is_empty() {
+            self.gortex_platform_switches.insert(key, enabled);
+        }
+    }
+
+    pub fn has_project_mcp_switch_entry(&self, project_path: &str) -> bool {
+        let target = normalize_project_switch_compare_key(project_path);
+        if target.is_empty() {
+            return false;
+        }
+        self.gortex_project_mcp_switches
+            .keys()
+            .any(|k| normalize_project_switch_compare_key(k) == target)
+    }
+
+    pub fn is_project_mcp_enabled(&self, project_path: &str) -> bool {
+        let target = normalize_project_switch_compare_key(project_path);
+        if target.is_empty() {
+            return false;
+        }
+        self.gortex_project_mcp_switches
+            .iter()
+            .find(|(k, _)| normalize_project_switch_compare_key(k) == target)
+            .map(|(_, &v)| v)
+            .unwrap_or(false)
+    }
+
+    pub fn set_project_mcp_enabled(&mut self, project_path: &str, enabled: bool) {
+        let clean = crate::common::windows::clean_path_str(project_path);
+        let target = normalize_project_switch_compare_key(&clean);
+        if target.is_empty() {
+            return;
+        }
+        self.gortex_project_mcp_switches
+            .retain(|k, _| normalize_project_switch_compare_key(k) != target);
+        self.gortex_project_mcp_switches.insert(clean, enabled);
+    }
+
+    pub fn remove_project_mcp_switch(&mut self, project_path: &str) {
+        let target = normalize_project_switch_compare_key(project_path);
+        if target.is_empty() {
+            return;
+        }
+        self.gortex_project_mcp_switches
+            .retain(|k, _| normalize_project_switch_compare_key(k) != target);
+    }
+
+    pub fn has_any_patrol_target(&self) -> bool {
+        self.gortex_platform_switches.values().any(|&v| v)
+            || self.gortex_project_mcp_switches.values().any(|&v| v)
+    }
+
+    pub fn normalize_gortex_switches(&mut self) {
+        let mut norm_platforms = BTreeMap::new();
+        for (k, v) in std::mem::take(&mut self.gortex_platform_switches) {
+            let key = k.trim().to_ascii_lowercase();
+            if !key.is_empty() {
+                norm_platforms.insert(key, v);
+            }
+        }
+        self.gortex_platform_switches = norm_platforms;
+
+        let mut norm_projects: BTreeMap<String, bool> = BTreeMap::new();
+        let mut seen_compare: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        for (k, v) in std::mem::take(&mut self.gortex_project_mcp_switches) {
+            let clean = crate::common::windows::clean_path_str(&k);
+            let cmp_key = normalize_project_switch_compare_key(&clean);
+            if cmp_key.is_empty() {
+                continue;
+            }
+            if let Some(prev_key) = seen_compare.get(&cmp_key) {
+                let prev_val = norm_projects.remove(prev_key).unwrap_or(false);
+                norm_projects.insert(clean.clone(), prev_val || v);
+            } else {
+                norm_projects.insert(clean.clone(), v);
+            }
+            seen_compare.insert(cmp_key, clean);
+        }
+        self.gortex_project_mcp_switches = norm_projects;
     }
 
     pub fn load_or_default<P: AsRef<Path>>(path: P) -> Self {
@@ -253,6 +378,7 @@ impl AppConfig {
             if let Ok(mut cfg) = serde_yaml::from_str::<AppConfig>(&content) {
                 cfg.upstream_api_key = normalize_upstream_api_key(&cfg.upstream_api_key);
                 cfg.gortex_mcp_enabled = if cfg.gortex_mcp_enabled != 0 { 1 } else { 0 };
+                cfg.normalize_gortex_switches();
                 return cfg;
             }
         }
@@ -294,6 +420,7 @@ where
     cfg.upstream_api_key = normalize_upstream_api_key(&cfg.upstream_api_key);
     mutator(&mut cfg);
     cfg.gortex_mcp_enabled = if cfg.gortex_mcp_enabled != 0 { 1 } else { 0 };
+    cfg.normalize_gortex_switches();
     cfg.save(path)
         .map_err(|e| format!("保存 config.yaml 失败: {}", e))?;
     Ok(cfg)
@@ -398,6 +525,20 @@ mod tests {
         let reloaded = AppConfig::load_or_default(&cfg_path);
         assert_eq!(reloaded.gortex_mcp_enabled, 1);
         assert!(reloaded.is_gortex_mcp_enabled());
+
+        // Per-platform and per-project switches persist independently in config.yaml
+        let with_switches = update_app_config_file(&cfg_path, |c| {
+            c.set_platform_mcp_enabled("codex", true);
+            c.set_platform_mcp_enabled("cursor", false);
+            c.set_project_mcp_enabled(r"C:\repo\alpha\", true);
+            c.set_project_mcp_enabled(r"C:\repo\beta", false);
+        })
+        .unwrap();
+        assert!(with_switches.is_platform_mcp_enabled("codex"));
+        assert!(!with_switches.is_platform_mcp_enabled("cursor"));
+        assert!(with_switches.is_project_mcp_enabled(r"c:/repo/alpha"));
+        assert!(!with_switches.is_project_mcp_enabled(r"C:\repo\beta"));
+        assert!(with_switches.has_any_patrol_target());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

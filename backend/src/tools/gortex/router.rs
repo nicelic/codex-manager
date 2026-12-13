@@ -110,16 +110,41 @@ pub async fn recover() -> impl IntoResponse {
     }
 }
 
+fn validate_optional_platform(raw: Option<String>) -> Result<Option<&'static str>, String> {
+    match raw {
+        None => Ok(None),
+        Some(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            super::integrations::normalize_gortex_agent(trimmed)
+                .map(Some)
+                .ok_or_else(|| format!("不支持的平台名称: {}", trimmed))
+        }
+    }
+}
+
 pub async fn register(
     State(state): State<AppState>,
     payload: Option<Json<GortexPlatformActionRequest>>,
 ) -> impl IntoResponse {
-    let platform = payload.and_then(|p| p.0.platform).filter(|s| !s.trim().is_empty());
-    let platform_ref = platform.as_deref();
-    match GortexService::register_mcp(platform_ref).await {
+    let platform = match validate_optional_platform(payload.and_then(|p| p.0.platform)) {
+        Ok(p) => p,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "message": err, "success": false })),
+            );
+        }
+    };
+    match GortexService::register_mcp(platform).await {
         Ok(warnings) => {
             GortexService::sync_app_state_config(&state).await;
-            let msg = "Gortex 全平台 MCP、内置提示词及已 track 项目提示词已注册（总开关=1）".to_string();
+            let msg = match platform {
+                Some(p) => format!("{} 平台 MCP 注册操作已完成并纳入巡检。", p),
+                None => "Gortex 全平台 MCP、内置提示词及已 track 项目提示词已注册（总开关=1）".to_string(),
+            };
             (
                 StatusCode::OK,
                 Json(json!({
@@ -140,12 +165,22 @@ pub async fn remove(
     State(state): State<AppState>,
     payload: Option<Json<GortexPlatformActionRequest>>,
 ) -> impl IntoResponse {
-    let platform = payload.and_then(|p| p.0.platform).filter(|s| !s.trim().is_empty());
-    let platform_ref = platform.as_deref();
-    match GortexService::remove_mcp(platform_ref).await {
+    let platform = match validate_optional_platform(payload.and_then(|p| p.0.platform)) {
+        Ok(p) => p,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "message": err, "success": false })),
+            );
+        }
+    };
+    match GortexService::remove_mcp(platform).await {
         Ok(warnings) => {
             GortexService::sync_app_state_config(&state).await;
-            let msg = "Gortex 平台与项目级 MCP 及提示词已彻底移除（总开关=0）".to_string();
+            let msg = match platform {
+                Some(p) => format!("{} 平台全局 MCP 与提示词已移除（巡检将跳过此平台）。", p),
+                None => "Gortex 平台与项目级 MCP 及提示词已彻底移除（总开关=0）".to_string(),
+            };
             (
                 StatusCode::OK,
                 Json(json!({
@@ -157,6 +192,52 @@ pub async fn remove(
         }
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "message": err, "success": false })),
+        ),
+    }
+}
+
+pub async fn register_project(
+    State(state): State<AppState>,
+    Json(payload): Json<super::types::GortexOperationRequest>,
+) -> impl IntoResponse {
+    match GortexService::register_project_mcp(&payload.path).await {
+        Ok(res) => {
+            GortexService::sync_app_state_config(&state).await;
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "message": res.message,
+                    "warnings": res.warnings,
+                    "success": true
+                })),
+            )
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "message": err, "success": false })),
+        ),
+    }
+}
+
+pub async fn remove_project(
+    State(state): State<AppState>,
+    Json(payload): Json<super::types::GortexOperationRequest>,
+) -> impl IntoResponse {
+    match GortexService::remove_project_mcp(&payload.path).await {
+        Ok(res) => {
+            GortexService::sync_app_state_config(&state).await;
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "message": res.message,
+                    "warnings": res.warnings,
+                    "success": true
+                })),
+            )
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
             Json(json!({ "message": err, "success": false })),
         ),
     }
@@ -259,6 +340,8 @@ pub fn router() -> Router<AppState> {
         .route("/api/gortex/recover", post(recover))
         .route("/api/gortex/register", post(register))
         .route("/api/gortex/remove", post(remove))
+        .route("/api/gortex/project/register", post(register_project))
+        .route("/api/gortex/project/remove", post(remove_project))
         .route("/api/gortex/trust", post(trust))
         .route("/api/gortex/diagnostics", post(diagnostics))
         .route("/api/gortex/track", post(track))

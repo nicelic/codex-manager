@@ -13,10 +13,12 @@ use super::integrations::*;
 use super::ownership::*;
 use super::project_mcp::*;
 use super::reconcile::{
-    clear_mcp_patrol_snapshots, ensure_gortex_watch_config, invalidate_project_patrol_snapshots,
+    clear_mcp_patrol_snapshots, ensure_gortex_watch_config,
+    invalidate_global_agent_patrol_snapshots, invalidate_project_patrol_snapshots,
     pause_reconcile, read_gortex_config_repo_paths, refresh_watch_enforcer_snapshots,
     reload_gortex_daemon_async, remove_managed_gortex_yaml, remove_project_from_gortex_config,
-    upsert_project_in_gortex_config, warm_mcp_patrol_snapshots,
+    upsert_project_in_gortex_config, warm_global_agent_patrol_snapshots,
+    warm_mcp_patrol_snapshots, warm_project_patrol_snapshots,
 };
 use super::types::*;
 use super::windows::{configure_gortex_path, query_gortex_path_status, remove_owned_gortex_path};
@@ -55,6 +57,7 @@ static APP_CONFIG_HANDLE: OnceLock<(Arc<tokio::sync::RwLock<crate::common::AppCo
     OnceLock::new();
 static EVENT_SENDER: OnceLock<tokio::sync::broadcast::Sender<serde_json::Value>> = OnceLock::new();
 static CACHED_MCP_ENABLED: AtomicBool = AtomicBool::new(false);
+static CACHED_PATROL_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 fn query_daemon_guard() -> &'static Mutex<()> {
     QUERY_DAEMON_LOCK.get_or_init(|| Mutex::new(()))
@@ -1103,8 +1106,69 @@ impl GortexService {
         crate::common::config::default_config_path()
     }
 
+    pub fn read_app_config() -> crate::common::AppConfig {
+        let cfg_path = Self::app_config_path();
+        if cfg_path.is_file() {
+            if let Ok(content) = fs::read_to_string(&cfg_path) {
+                if let Ok(mut cfg) = serde_yaml::from_str::<crate::common::AppConfig>(&content) {
+                    cfg.gortex_mcp_enabled = if cfg.gortex_mcp_enabled != 0 { 1 } else { 0 };
+                    cfg.normalize_gortex_switches();
+                    CACHED_MCP_ENABLED.store(cfg.is_gortex_mcp_enabled(), Ordering::SeqCst);
+                    CACHED_PATROL_ACTIVE.store(cfg.has_any_patrol_target(), Ordering::SeqCst);
+                    return cfg;
+                }
+            }
+        }
+        crate::common::AppConfig::default()
+    }
+
+    fn apply_config_to_caches(cfg: &crate::common::AppConfig) {
+        CACHED_MCP_ENABLED.store(cfg.is_gortex_mcp_enabled(), Ordering::SeqCst);
+        CACHED_PATROL_ACTIVE.store(cfg.has_any_patrol_target(), Ordering::SeqCst);
+        if let Some((lock, _)) = APP_CONFIG_HANDLE.get() {
+            if let Ok(mut guard) = lock.try_write() {
+                guard.gortex_mcp_enabled = cfg.gortex_mcp_enabled;
+                guard.gortex_tracked_projects = cfg.gortex_tracked_projects.clone();
+                guard.gortex_platform_switches = cfg.gortex_platform_switches.clone();
+                guard.gortex_project_mcp_switches = cfg.gortex_project_mcp_switches.clone();
+            }
+        }
+    }
+
+    pub fn update_app_config_and_sync<F>(mutator: F) -> Result<crate::common::AppConfig, String>
+    where
+        F: FnOnce(&mut crate::common::AppConfig),
+    {
+        let cfg_path = Self::app_config_path();
+        let updated = crate::common::config::update_app_config_file(&cfg_path, mutator)?;
+        Self::apply_config_to_caches(&updated);
+        Ok(updated)
+    }
+
     pub fn is_mcp_enabled_cached() -> bool {
         CACHED_MCP_ENABLED.load(Ordering::SeqCst)
+    }
+
+    pub fn is_patrol_active_cached() -> bool {
+        CACHED_PATROL_ACTIVE.load(Ordering::SeqCst)
+    }
+
+    pub fn has_any_patrol_target() -> bool {
+        Self::read_app_config().has_any_patrol_target()
+    }
+
+    pub fn ensure_project_mcp_defaults(entries: &[(String, bool)]) -> Result<(), String> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        Self::update_app_config_and_sync(|cfg| {
+            for (proj, default_enabled) in entries {
+                if !cfg.has_project_mcp_switch_entry(proj) {
+                    cfg.set_project_mcp_enabled(proj, *default_enabled);
+                }
+            }
+        })?;
+        Ok(())
     }
 
     pub fn is_mcp_enabled() -> bool {
@@ -1120,6 +1184,7 @@ impl GortexService {
                         if let Ok(cfg) = serde_yaml::from_str::<crate::common::AppConfig>(&content) {
                             let enabled = cfg.is_gortex_mcp_enabled();
                             CACHED_MCP_ENABLED.store(enabled, Ordering::SeqCst);
+                            CACHED_PATROL_ACTIVE.store(cfg.has_any_patrol_target(), Ordering::SeqCst);
                             return enabled;
                         }
                     }
@@ -1135,17 +1200,10 @@ impl GortexService {
     }
 
     pub fn set_mcp_enabled(enabled: bool) -> Result<(), String> {
-        let cfg_path = Self::app_config_path();
         let val = if enabled { 1 } else { 0 };
-        crate::common::config::update_app_config_file(&cfg_path, |cfg| {
+        Self::update_app_config_and_sync(|cfg| {
             cfg.gortex_mcp_enabled = val;
         })?;
-        CACHED_MCP_ENABLED.store(enabled, Ordering::SeqCst);
-        if let Some((lock, _)) = APP_CONFIG_HANDLE.get() {
-            if let Ok(mut guard) = lock.try_write() {
-                guard.gortex_mcp_enabled = val;
-            }
-        }
         let install_root = Self::get_install_dir();
         if install_root.is_dir() || gortex_ownership_path(&install_root).is_file() || enabled {
             if let Ok(mut ownership) = read_gortex_ownership(&install_root) {
@@ -1166,25 +1224,22 @@ impl GortexService {
         let Ok(content) = fs::read_to_string(&cfg_path) else {
             return;
         };
-        let Ok(cfg) = serde_yaml::from_str::<crate::common::AppConfig>(&content) else {
+        let Ok(mut cfg) = serde_yaml::from_str::<crate::common::AppConfig>(&content) else {
             return;
         };
-        let enabled = cfg.is_gortex_mcp_enabled();
-        CACHED_MCP_ENABLED.store(enabled, Ordering::SeqCst);
-        if let Some((lock, _)) = APP_CONFIG_HANDLE.get() {
-            if let Ok(mut guard) = lock.try_write() {
-                guard.gortex_mcp_enabled = cfg.gortex_mcp_enabled;
-                guard.gortex_tracked_projects = cfg.gortex_tracked_projects;
-            }
-        }
+        cfg.gortex_mcp_enabled = if cfg.gortex_mcp_enabled != 0 { 1 } else { 0 };
+        cfg.normalize_gortex_switches();
+        Self::apply_config_to_caches(&cfg);
     }
 
     pub async fn sync_app_state_config(state: &crate::state::AppState) {
-        let enabled = Self::is_mcp_enabled();
+        let cfg = Self::read_app_config();
         let tracked = Self::get_tracked_projects();
         let mut guard = state.config.write().await;
-        guard.gortex_mcp_enabled = if enabled { 1 } else { 0 };
+        guard.gortex_mcp_enabled = cfg.gortex_mcp_enabled;
         guard.gortex_tracked_projects = tracked;
+        guard.gortex_platform_switches = cfg.gortex_platform_switches;
+        guard.gortex_project_mcp_switches = cfg.gortex_project_mcp_switches;
     }
 
     fn read_legacy_projects_json_only() -> Vec<String> {
@@ -1220,22 +1275,25 @@ impl GortexService {
 
     pub async fn migrate_and_sync_app_config_on_startup(state: &crate::state::AppState) {
         let cfg_path = &state.config_path;
-        let (has_enabled_key, has_tracked_key) = if cfg_path.is_file() {
-            fs::read_to_string(cfg_path)
-                .ok()
-                .and_then(|s| serde_yaml::from_str::<serde_yaml::Value>(&s).ok())
-                .and_then(|v| {
-                    v.as_mapping().map(|m| {
-                        (
-                            m.contains_key(serde_yaml::Value::String("gortex_mcp_enabled".to_string())),
-                            m.contains_key(serde_yaml::Value::String("gortex_tracked_projects".to_string())),
-                        )
+        let (has_enabled_key, has_tracked_key, has_platform_switches_key, has_project_switches_key) =
+            if cfg_path.is_file() {
+                fs::read_to_string(cfg_path)
+                    .ok()
+                    .and_then(|s| serde_yaml::from_str::<serde_yaml::Value>(&s).ok())
+                    .and_then(|v| {
+                        v.as_mapping().map(|m| {
+                            (
+                                m.contains_key(serde_yaml::Value::String("gortex_mcp_enabled".to_string())),
+                                m.contains_key(serde_yaml::Value::String("gortex_tracked_projects".to_string())),
+                                m.contains_key(serde_yaml::Value::String("gortex_platform_switches".to_string())),
+                                m.contains_key(serde_yaml::Value::String("gortex_project_mcp_switches".to_string())),
+                            )
+                        })
                     })
-                })
-                .unwrap_or((false, false))
-        } else {
-            (false, false)
-        };
+                    .unwrap_or((false, false, false, false))
+            } else {
+                (false, false, false, false)
+            };
 
         let install_root = Self::get_install_dir();
         let legacy_tracked = if !has_tracked_key {
@@ -1270,14 +1328,35 @@ impl GortexService {
             if let Some(e) = legacy_enabled {
                 cfg.gortex_mcp_enabled = e;
             }
+            let master_on = cfg.is_gortex_mcp_enabled();
+            if !has_platform_switches_key {
+                for &agent in GORTEX_AGENTS {
+                    cfg.set_platform_mcp_enabled(agent, master_on);
+                }
+            } else {
+                for &agent in GORTEX_AGENTS {
+                    if !cfg.gortex_platform_switches.contains_key(agent) {
+                        cfg.set_platform_mcp_enabled(agent, false);
+                    }
+                }
+            }
+            if !has_project_switches_key {
+                let tracked_snapshot = cfg.gortex_tracked_projects.clone();
+                for proj in &tracked_snapshot {
+                    cfg.set_project_mcp_enabled(proj, master_on);
+                }
+            }
         }) {
             let enabled = updated_cfg.is_gortex_mcp_enabled();
             CACHED_MCP_ENABLED.store(enabled, Ordering::SeqCst);
+            CACHED_PATROL_ACTIVE.store(updated_cfg.has_any_patrol_target(), Ordering::SeqCst);
             let tracked = updated_cfg.gortex_tracked_projects.clone();
             {
                 let mut guard = state.config.write().await;
                 guard.gortex_mcp_enabled = updated_cfg.gortex_mcp_enabled;
                 guard.gortex_tracked_projects = tracked.clone();
+                guard.gortex_platform_switches = updated_cfg.gortex_platform_switches.clone();
+                guard.gortex_project_mcp_switches = updated_cfg.gortex_project_mcp_switches.clone();
             }
             // 同步一份到 Gortex/config/projects.json（供 gortex-bridge 读取）与 mcp-ownership.json
             if install_root.is_dir() || Self::get_project_registry_path().is_file() {
@@ -1399,14 +1478,18 @@ impl GortexService {
         let Ok(content) = fs::read_to_string(cfg_path) else {
             return;
         };
-        let Ok(disk_cfg) = serde_yaml::from_str::<crate::common::AppConfig>(&content) else {
+        let Ok(mut disk_cfg) = serde_yaml::from_str::<crate::common::AppConfig>(&content) else {
             return;
         };
-        let enabled = disk_cfg.is_gortex_mcp_enabled();
-        CACHED_MCP_ENABLED.store(enabled, Ordering::SeqCst);
+        disk_cfg.gortex_mcp_enabled = if disk_cfg.gortex_mcp_enabled != 0 { 1 } else { 0 };
+        disk_cfg.normalize_gortex_switches();
+        CACHED_MCP_ENABLED.store(disk_cfg.is_gortex_mcp_enabled(), Ordering::SeqCst);
+        CACHED_PATROL_ACTIVE.store(disk_cfg.has_any_patrol_target(), Ordering::SeqCst);
         let mut guard = lock.write().await;
         guard.gortex_mcp_enabled = disk_cfg.gortex_mcp_enabled;
         guard.gortex_tracked_projects = disk_cfg.gortex_tracked_projects;
+        guard.gortex_platform_switches = disk_cfg.gortex_platform_switches;
+        guard.gortex_project_mcp_switches = disk_cfg.gortex_project_mcp_switches;
     }
 
     pub fn upsert_pending_task(path: &str, action: &str, message: Option<String>) {
@@ -1737,10 +1820,24 @@ impl GortexService {
         tracked_details.sort_by_key(|a| a.path.to_lowercase());
         let tracked_projects: Vec<String> = tracked_details.iter().map(|d| d.path.clone()).collect();
 
+        let app_cfg = Self::read_app_config();
+        let codex_enabled = app_cfg.is_platform_mcp_enabled("codex");
+        let claude_enabled = app_cfg.is_platform_mcp_enabled("claude");
+        let cursor_enabled = app_cfg.is_platform_mcp_enabled("cursor");
+        let copilot_enabled = app_cfg.is_platform_mcp_enabled("copilot");
+        let opencode_enabled = app_cfg.is_platform_mcp_enabled("opencode");
+        let antigravity_enabled = app_cfg.is_platform_mcp_enabled("antigravity");
+        let gemini_enabled = app_cfg.is_platform_mcp_enabled("gemini");
+        let enabled_platform_count = GORTEX_AGENTS
+            .iter()
+            .filter(|&&a| app_cfg.is_platform_mcp_enabled(a))
+            .count();
+
         let mut per_project_statuses = Vec::new();
         let mut project_prompt_ready_count = 0usize;
         let mut project_prompt_total_count = 0usize;
         let mut gortex_dir_ready_count = 0usize;
+        let mut enabled_project_count = 0usize;
         let mut detected_project_mcp_projects = Vec::new();
 
         for proj in &mut tracked_details {
@@ -1749,6 +1846,7 @@ impl GortexService {
                 Some(&install_root),
                 managed_exe_str.as_deref(),
             );
+            proj.project_mcp_enabled = app_cfg.is_project_mcp_enabled(&proj.path);
             proj.project_dir_exists = st.project_dir_exists;
             proj.gortex_dir_exists = st.gortex_dir_exists;
             proj.prompt_configured = st.prompt_configured;
@@ -1758,8 +1856,11 @@ impl GortexService {
             proj.project_mcp_complete = st.project_mcp_complete;
             proj.project_mcp_agents = st.project_mcp_agents.clone();
 
-            if proj.tracked && !proj.is_external && st.project_dir_exists {
+            if proj.tracked && st.project_dir_exists {
                 project_prompt_total_count += 1;
+                if proj.project_mcp_enabled {
+                    enabled_project_count += 1;
+                }
                 if st.gortex_dir_exists {
                     gortex_dir_ready_count += 1;
                 }
@@ -1813,15 +1914,17 @@ impl GortexService {
         let (copilot_prompt, copilot_prompt_complete) = check_global_prompt("copilot");
         let (opencode_prompt, opencode_prompt_complete) = check_global_prompt("opencode");
         let (shared_gemini_prompt, shared_gemini_prompt_complete) = check_global_prompt("gemini");
-        // Antigravity 与 Gemini CLI 共用 ~/.gemini/GEMINI.md：仅一方注册时不误报另一方“已写入”，两者都未注册时仍允许清理残留
+        // Antigravity 与 Gemini CLI 共用 ~/.gemini/GEMINI.md：仅一方启用或注册时不误报另一方“已写入”，两者都未启用/注册时仍允许清理残留
+        let ag_active = antigravity_enabled || antigravity_configured;
+        let gem_active = gemini_enabled || gemini_configured;
         let (antigravity_prompt, antigravity_prompt_complete) =
-            if antigravity_configured || !gemini_configured {
+            if ag_active || !gem_active {
                 (shared_gemini_prompt, shared_gemini_prompt_complete)
             } else {
                 (false, false)
             };
         let (gemini_prompt, gemini_prompt_complete) =
-            if gemini_configured || !antigravity_configured {
+            if gem_active || !ag_active {
                 (shared_gemini_prompt, shared_gemini_prompt_complete)
             } else {
                 (false, false)
@@ -1857,12 +1960,13 @@ impl GortexService {
             }
         }
         project_mcp_projects.sort();
-        let mcp_enabled = Self::is_mcp_enabled();
-        let project_mcp_enabled = mcp_enabled;
+        let mcp_enabled = app_cfg.is_gortex_mcp_enabled();
+        let patrol_active = app_cfg.has_any_patrol_target();
+        let project_mcp_enabled = mcp_enabled || enabled_project_count > 0;
         let legacy_global_prompt_present = has_legacy_global_prompt_artifacts(&install_root);
         let any_project_yaml_present = tracked_details
             .iter()
-            .any(|p| p.tracked && !p.is_external && Path::new(&p.path).join(".gortex.yaml").is_file());
+            .any(|p| p.tracked && Path::new(&p.path).join(".gortex.yaml").is_file());
         let has_mcp_artifacts = codex_configured || claude_configured || cursor_configured || copilot_configured
             || opencode_configured || antigravity_configured || gemini_configured
             || codex_prompt || claude_prompt || cursor_prompt || copilot_prompt || opencode_prompt || antigravity_prompt || gemini_prompt
@@ -1870,7 +1974,7 @@ impl GortexService {
             || legacy_global_prompt_present || !ownership.platforms.is_empty()
             || !ownership.project_mcp.is_empty() || !ownership.project_prompts.is_empty() || !ownership.artifacts.is_empty();
 
-        let integration_present = has_mcp_artifacts || mcp_enabled || user_path || system_path || !tracked_projects.is_empty();
+        let integration_present = has_mcp_artifacts || mcp_enabled || patrol_active || user_path || system_path || !tracked_projects.is_empty();
 
         let activation_state = if running {
             "running".to_string()
@@ -1929,24 +2033,31 @@ impl GortexService {
             codex_available,
             codex_configured,
             codex_complete,
+            codex_enabled,
             claude_available,
             claude_configured,
             claude_complete,
+            claude_enabled,
             cursor_available,
             cursor_configured,
             cursor_complete,
+            cursor_enabled,
             copilot_available,
             copilot_configured,
             copilot_complete,
+            copilot_enabled,
             opencode_available,
             opencode_configured,
             opencode_complete,
+            opencode_enabled,
             antigravity_available,
             antigravity_configured,
             antigravity_complete,
+            antigravity_enabled,
             gemini_available,
             gemini_configured,
             gemini_complete,
+            gemini_enabled,
 
             codex_prompt,
             codex_prompt_complete,
@@ -1988,6 +2099,9 @@ impl GortexService {
             daemon_health: Some(daemon_health),
             project_mcp_enabled,
             mcp_enabled,
+            patrol_active,
+            enabled_platform_count,
+            enabled_project_count,
             has_mcp_artifacts,
             project_mcp_projects: Some(project_mcp_projects),
             project_prompt_ready_count,
@@ -2452,13 +2566,12 @@ impl GortexService {
         out
     }
 
-    fn register_global_mcp_config_only(
+    fn write_global_mcp_config_only(
         agent: &str,
         install_root: &Path,
         exe_str: &str,
         warnings: &mut Vec<String>,
     ) {
-        Self::remove_global_mcp_config_only(agent, install_root, warnings);
         match agent {
             "codex" => {
                 if let Err(e) = update_codex_mcp_config_owned(exe_str, install_root, false) {
@@ -2481,7 +2594,119 @@ impl GortexService {
         }
     }
 
-    pub async fn register_mcp(_platform: Option<&str>) -> Result<Vec<String>, String> {
+    fn register_global_mcp_config_only(
+        agent: &str,
+        install_root: &Path,
+        exe_str: &str,
+        warnings: &mut Vec<String>,
+    ) -> bool {
+        Self::remove_global_mcp_config_only(agent, install_root, warnings);
+        if !gortex_agent_available(agent) {
+            return false;
+        }
+        Self::write_global_mcp_config_only(agent, install_root, exe_str, warnings);
+        true
+    }
+
+    fn sync_global_prompt_for_agent(
+        agent: &str,
+        cfg: &crate::common::AppConfig,
+        agent_available: bool,
+        warnings: &mut Vec<String>,
+    ) {
+        let paths = gortex_prompt_paths(agent);
+        if paths.is_empty() {
+            return;
+        }
+        let builtin_body = gortex_builtin_prompt_body();
+        let is_shared_gemini = agent == "antigravity" || agent == "gemini";
+        let this_active = cfg.is_platform_mcp_enabled(agent) && agent_available;
+
+        if is_shared_gemini {
+            let other = if agent == "antigravity" {
+                "gemini"
+            } else {
+                "antigravity"
+            };
+            let other_active = cfg.is_platform_mcp_enabled(other) && gortex_agent_available(other);
+            for p in paths {
+                if this_active {
+                    if let Err(e) = remove_gortex_prompt(&p, "") {
+                        warnings.push(format!("清理全局提示词 ({}): {}", p.display(), e));
+                    }
+                    if let Err(e) = upsert_gortex_prompt(&p, builtin_body) {
+                        warnings.push(format!("写入全局提示词 ({}): {}", p.display(), e));
+                    }
+                } else if !other_active {
+                    if let Err(e) = remove_gortex_prompt(&p, "") {
+                        warnings.push(format!("移除全局提示词 ({}): {}", p.display(), e));
+                    }
+                }
+            }
+            return;
+        }
+
+        for p in paths {
+            if let Err(e) = remove_gortex_prompt(&p, "") {
+                warnings.push(format!("清理全局提示词 ({}): {}", p.display(), e));
+            }
+            if this_active {
+                if let Err(e) = upsert_gortex_prompt(&p, builtin_body) {
+                    warnings.push(format!("写入全局提示词 ({}): {}", p.display(), e));
+                }
+            }
+        }
+    }
+
+    fn collect_all_known_project_paths(
+        config_path: &Path,
+        exe_str: Option<&str>,
+    ) -> Vec<String> {
+        let mut projects = Self::get_tracked_projects();
+        let mut push_if_new = |raw: &str| {
+            let c = if Path::new(raw).is_dir() {
+                canonicalize_clean(Path::new(raw))
+                    .map(|p| clean_path_str(&p.to_string_lossy()))
+                    .unwrap_or_else(|_| clean_path_str(raw))
+            } else {
+                clean_path_str(raw)
+            };
+            if !c.is_empty() && !path_list_contains(&projects, &c) {
+                projects.push(c);
+            }
+        };
+
+        for p in read_gortex_config_repo_paths(config_path) {
+            push_if_new(&p);
+        }
+        if let Some(exe) = exe_str {
+            if Self::get_daemon_status().0 {
+                let (daemon_projs, _, alive, _) = Self::query_daemon_tracked_details(exe);
+                if alive {
+                    for dp in daemon_projs {
+                        push_if_new(&dp.path);
+                    }
+                }
+            }
+        }
+        let cfg = Self::read_app_config();
+        for p in cfg.gortex_project_mcp_switches.keys() {
+            if Path::new(p).is_dir() {
+                push_if_new(p);
+            }
+        }
+        projects
+    }
+
+    pub async fn register_mcp(platform: Option<&str>) -> Result<Vec<String>, String> {
+        let platform_owned = match platform {
+            Some(raw) if !raw.trim().is_empty() => {
+                let norm = normalize_gortex_agent(raw)
+                    .ok_or_else(|| format!("不支持的平台名称: {}", raw.trim()))?;
+                Some(norm.to_string())
+            }
+            _ => None,
+        };
         let _op_guard = gortex_lifecycle_lock().lock().await;
         let (warnings, need_reload) = tokio::task::spawn_blocking(move || -> Result<(Vec<String>, bool), String> {
             let _pause_guard = pause_reconcile();
@@ -2493,31 +2718,91 @@ impl GortexService {
             let install_root = Self::get_install_dir();
             let config_path = install_root.join("config").join("gortex").join("config.yaml");
 
-            Self::set_mcp_enabled(true)?;
+            if let Some(ref single_agent) = platform_owned {
+                let updated_cfg = Self::update_app_config_and_sync(|cfg| {
+                    cfg.set_platform_mcp_enabled(single_agent, true);
+                })?;
+                let mut warnings = Vec::new();
+                cleanup_legacy_global_prompts(&install_root);
+                let avail = Self::register_global_mcp_config_only(
+                    single_agent,
+                    &install_root,
+                    &exe_str,
+                    &mut warnings,
+                );
+                Self::sync_global_prompt_for_agent(single_agent, &updated_cfg, avail, &mut warnings);
+                if avail {
+                    warm_global_agent_patrol_snapshots(single_agent);
+                } else {
+                    invalidate_global_agent_patrol_snapshots(single_agent);
+                }
+                refresh_watch_enforcer_snapshots(&config_path, &Self::get_project_registry_path());
+                info!("已完成单平台 {} Gortex MCP 注册（已纳入独立巡检）", single_agent);
+                return Ok((warnings, false));
+            }
+
+            let all_projects = Self::collect_all_known_project_paths(&config_path, Some(&exe_str));
+            let _updated_cfg = Self::update_app_config_and_sync(|cfg| {
+                cfg.gortex_mcp_enabled = 1;
+                for &agent in GORTEX_AGENTS {
+                    cfg.set_platform_mcp_enabled(agent, true);
+                }
+                for proj in &all_projects {
+                    if Path::new(proj).is_dir() {
+                        cfg.set_project_mcp_enabled(proj, true);
+                    }
+                }
+            })?;
+            if install_root.is_dir() || gortex_ownership_path(&install_root).is_file() {
+                if let Ok(mut ownership) = read_gortex_ownership(&install_root) {
+                    if !ownership.project_mcp_enabled {
+                        ownership.project_mcp_enabled = true;
+                        let _ = write_gortex_ownership(&install_root, &ownership);
+                    }
+                }
+            }
 
             let mut warnings = Vec::new();
             cleanup_legacy_global_prompts(&install_root);
             let _ = crate::tools::gortex::legacy_hook_cleaner::clean_all_legacy_gortex_hooks(&install_root);
 
-            // 1. 全 7 个平台：先删后建，确保干净重装
-            for agent in GORTEX_AGENTS {
-                Self::register_global_mcp_config_only(agent, &install_root, &exe_str, &mut warnings);
+            // 1. 全 7 个平台：先删后建（未安装/无默认配置的平台仅清理残留，不擅自创建）
+            let mut agent_avail = std::collections::BTreeMap::new();
+            for &agent in GORTEX_AGENTS {
+                let avail = Self::register_global_mcp_config_only(
+                    agent,
+                    &install_root,
+                    &exe_str,
+                    &mut warnings,
+                );
+                agent_avail.insert(agent, avail);
             }
 
-            // 2. 全平台全局内置提示词：先删块再重新写入
+            // 2. 全平台全局内置提示词：先删块，再仅为已存在平台重新写入
             let builtin_body = gortex_builtin_prompt_body();
-            for p in Self::unique_all_global_prompt_paths() {
+            let mut prompt_targets: std::collections::BTreeMap<String, (PathBuf, bool)> =
+                std::collections::BTreeMap::new();
+            for &agent in GORTEX_AGENTS {
+                let avail = agent_avail.get(agent).copied().unwrap_or(false);
+                for p in gortex_prompt_paths(agent) {
+                    let key = clean_path_str(&p.to_string_lossy()).to_ascii_lowercase();
+                    let entry = prompt_targets.entry(key).or_insert((p, false));
+                    entry.1 = entry.1 || avail;
+                }
+            }
+            for (_, (p, should_write)) in prompt_targets {
                 if let Err(e) = remove_gortex_prompt(&p, "") {
                     warnings.push(format!("清理全局提示词 ({}): {}", p.display(), e));
                 }
-                if let Err(e) = upsert_gortex_prompt(&p, builtin_body) {
-                    warnings.push(format!("写入全局提示词 ({}): {}", p.display(), e));
+                if should_write {
+                    if let Err(e) = upsert_gortex_prompt(&p, builtin_body) {
+                        warnings.push(format!("写入全局提示词 ({}): {}", p.display(), e));
+                    }
                 }
             }
 
             // 3. 全部已 track 项目：先删后建部署项目级 .gortex、.gortex.yaml、项目级 MCP 与规则
-            let tracked = Self::get_tracked_projects();
-            for proj in &tracked {
+            for proj in &all_projects {
                 if !Path::new(proj).is_dir() {
                     warnings.push(format!("项目目录不存在，已跳过 {}", proj));
                     continue;
@@ -2539,9 +2824,9 @@ impl GortexService {
             }
 
             refresh_watch_enforcer_snapshots(&config_path, &Self::get_project_registry_path());
-            warm_mcp_patrol_snapshots(&tracked);
+            warm_mcp_patrol_snapshots(&all_projects);
 
-            let need_reload = !tracked.is_empty() && Self::get_daemon_status().0;
+            let need_reload = !all_projects.is_empty() && Self::get_daemon_status().0;
             info!("已完成全局全平台与已 track 项目级 Gortex MCP 及提示词注册（总开关=1）");
             Ok((warnings, need_reload))
         })
@@ -2554,7 +2839,15 @@ impl GortexService {
         Ok(warnings)
     }
 
-    pub async fn remove_mcp(_platform: Option<&str>) -> Result<Vec<String>, String> {
+    pub async fn remove_mcp(platform: Option<&str>) -> Result<Vec<String>, String> {
+        let platform_owned = match platform {
+            Some(raw) if !raw.trim().is_empty() => {
+                let norm = normalize_gortex_agent(raw)
+                    .ok_or_else(|| format!("不支持的平台名称: {}", raw.trim()))?;
+                Some(norm.to_string())
+            }
+            _ => None,
+        };
         let _op_guard = gortex_lifecycle_lock().lock().await;
         let (warnings, need_reload) = tokio::task::spawn_blocking(move || -> Result<(Vec<String>, bool), String> {
             let _pause_guard = pause_reconcile();
@@ -2563,8 +2856,42 @@ impl GortexService {
             let install_root = Self::get_install_dir();
             let config_path = install_root.join("config").join("gortex").join("config.yaml");
 
-            // 第一时间关闭总开关并清空巡检快照
-            Self::set_mcp_enabled(false)?;
+            if let Some(ref single_agent) = platform_owned {
+                let updated_cfg = Self::update_app_config_and_sync(|cfg| {
+                    cfg.set_platform_mcp_enabled(single_agent, false);
+                })?;
+                let mut warnings = Vec::new();
+                Self::remove_global_mcp_config_only(single_agent, &install_root, &mut warnings);
+                Self::sync_global_prompt_for_agent(single_agent, &updated_cfg, false, &mut warnings);
+                invalidate_global_agent_patrol_snapshots(single_agent);
+                if !updated_cfg.has_any_patrol_target() {
+                    clear_mcp_patrol_snapshots();
+                }
+                refresh_watch_enforcer_snapshots(&config_path, &Self::get_project_registry_path());
+                info!("已移除单平台 {} 全局 MCP 与提示词（巡检将跳过此平台）", single_agent);
+                return Ok((warnings, false));
+            }
+
+            // 第一时间关闭总开关、全部平台开关、全部项目开关并清空巡检快照
+            let tracked_snapshot = Self::get_tracked_projects();
+            let _updated_cfg = Self::update_app_config_and_sync(|cfg| {
+                cfg.gortex_mcp_enabled = 0;
+                for &agent in GORTEX_AGENTS {
+                    cfg.set_platform_mcp_enabled(agent, false);
+                }
+                let existing_keys: Vec<String> =
+                    cfg.gortex_project_mcp_switches.keys().cloned().collect();
+                for k in existing_keys {
+                    if path_list_contains(&tracked_snapshot, &k) {
+                        cfg.set_project_mcp_enabled(&k, false);
+                    } else {
+                        cfg.remove_project_mcp_switch(&k);
+                    }
+                }
+                for p in &tracked_snapshot {
+                    cfg.set_project_mcp_enabled(p, false);
+                }
+            })?;
             clear_mcp_patrol_snapshots();
 
             let mut warnings = Vec::new();
@@ -2585,7 +2912,7 @@ impl GortexService {
 
             // 3. 彻底移除所有已 track 与曾受管项目的 .gortex、.gortex.yaml、项目级 MCP、Cursor 规则与 git exclude
             let ownership_snapshot = read_gortex_ownership(&install_root).unwrap_or_default();
-            let mut targets = Self::get_tracked_projects();
+            let mut targets = Self::collect_all_known_project_paths(&config_path, Some(&exe_str));
             for owned_proj in gortex_all_projects_from_ownership(&ownership_snapshot) {
                 if !path_list_contains(&targets, &owned_proj) {
                     targets.push(owned_proj);
@@ -2623,6 +2950,167 @@ impl GortexService {
             reload_gortex_daemon_async();
         }
         Ok(warnings)
+    }
+
+    fn collect_matching_project_keys(
+        clean_path: &str,
+        config_path: &Path,
+        install_root: &Path,
+    ) -> Vec<String> {
+        let mut keys = vec![clean_path.to_string()];
+        let mut push_if_same = |candidate: &str| {
+            let c = clean_path_str(candidate);
+            if !c.is_empty()
+                && paths_refer_same(&c, clean_path)
+                && !keys.iter().any(|existing| existing == &c)
+            {
+                keys.push(c);
+            }
+        };
+        for p in Self::get_tracked_projects() {
+            push_if_same(&p);
+        }
+        for p in read_gortex_config_repo_paths(config_path) {
+            push_if_same(&p);
+        }
+        if let Ok(ownership) = read_gortex_ownership(install_root) {
+            for p in gortex_all_projects_from_ownership(&ownership) {
+                push_if_same(&p);
+            }
+        }
+        for p in Self::read_app_config().gortex_project_mcp_switches.keys() {
+            push_if_same(p);
+        }
+        keys
+    }
+
+    pub async fn register_project_mcp(path_str: &str) -> Result<GortexOperationResponse, String> {
+        let clean_input = clean_path_str(path_str);
+        if clean_input.is_empty() {
+            return Err("无效的项目路径".to_string());
+        }
+        let _op_guard = gortex_lifecycle_lock().lock().await;
+        let (resp, need_reload) = tokio::task::spawn_blocking(move || -> Result<(GortexOperationResponse, bool), String> {
+            let _pause_guard = pause_reconcile();
+            let exe = Self::get_executable_path();
+            if !exe.is_file() {
+                return Err("未检测到受管 Gortex，请先安装到同级目录".to_string());
+            }
+            let p = Path::new(&clean_input);
+            if !p.is_dir() {
+                return Err(format!("目标项目目录不存在: {}", clean_input));
+            }
+            let canonical = canonicalize_clean(p).map_err(|e| format!("解析项目路径失败: {}", e))?;
+            let clean_path = clean_path_str(&canonical.to_string_lossy());
+            let exe_str = exe.to_string_lossy().to_string();
+            let install_root = Self::get_install_dir();
+            let config_path = install_root.join("config").join("gortex").join("config.yaml");
+
+            Self::update_app_config_and_sync(|cfg| {
+                cfg.set_project_mcp_enabled(&clean_path, true);
+            })?;
+
+            let target_keys =
+                Self::collect_matching_project_keys(&clean_path, &config_path, &install_root);
+            let mut warnings = Vec::new();
+            Self::cleanup_project_gortex_artifacts(
+                &exe_str,
+                &target_keys,
+                &install_root,
+                true,
+                &mut warnings,
+            );
+            Self::provision_project_gortex_artifacts(
+                &clean_path,
+                &exe_str,
+                &install_root,
+                true,
+                &mut warnings,
+            );
+
+            refresh_watch_enforcer_snapshots(&config_path, &Self::get_project_registry_path());
+            warm_project_patrol_snapshots(&clean_path);
+
+            let need_reload = Self::get_daemon_status().0;
+            info!("已完成项目级 Gortex MCP 注册与巡检纳入: {}", clean_path);
+            Ok((
+                GortexOperationResponse {
+                    message: format!("已注册项目级 MCP、.gortex 与配置并纳入巡检: {}", clean_path),
+                    warnings: if warnings.is_empty() { None } else { Some(warnings) },
+                },
+                need_reload,
+            ))
+        })
+        .await
+        .map_err(|e| format!("注册项目级 MCP 任务执行失败: {}", e))??;
+
+        if need_reload {
+            reload_gortex_daemon_async();
+        }
+        Ok(resp)
+    }
+
+    pub async fn remove_project_mcp(path_str: &str) -> Result<GortexOperationResponse, String> {
+        let clean_input = clean_path_str(path_str);
+        if clean_input.is_empty() {
+            return Err("无效的项目路径".to_string());
+        }
+        let _op_guard = gortex_lifecycle_lock().lock().await;
+        let (resp, need_reload) = tokio::task::spawn_blocking(move || -> Result<(GortexOperationResponse, bool), String> {
+            let _pause_guard = pause_reconcile();
+            let p = Path::new(&clean_input);
+            let clean_path = if p.is_dir() {
+                canonicalize_clean(p)
+                    .map(|c| clean_path_str(&c.to_string_lossy()))
+                    .unwrap_or_else(|_| clean_input.clone())
+            } else {
+                clean_input.clone()
+            };
+            let exe = Self::get_executable_path();
+            let exe_str = exe.to_string_lossy().to_string();
+            let install_root = Self::get_install_dir();
+            let config_path = install_root.join("config").join("gortex").join("config.yaml");
+
+            let updated_cfg = Self::update_app_config_and_sync(|cfg| {
+                cfg.set_project_mcp_enabled(&clean_path, false);
+            })?;
+
+            let target_keys =
+                Self::collect_matching_project_keys(&clean_path, &config_path, &install_root);
+            let mut warnings = Vec::new();
+            Self::cleanup_project_gortex_artifacts(
+                &exe_str,
+                &target_keys,
+                &install_root,
+                true,
+                &mut warnings,
+            );
+
+            for key in &target_keys {
+                invalidate_project_patrol_snapshots(key);
+            }
+            if !updated_cfg.has_any_patrol_target() {
+                clear_mcp_patrol_snapshots();
+            }
+            refresh_watch_enforcer_snapshots(&config_path, &Self::get_project_registry_path());
+
+            let need_reload = Self::get_daemon_status().0;
+            info!("已移除项目级 Gortex MCP 与配置（巡检将跳过此项目）: {}", clean_path);
+            Ok((
+                GortexOperationResponse {
+                    message: format!("已移除该项目级 MCP、.gortex 与配置文件（巡检已跳过）: {}", clean_path),
+                    warnings: if warnings.is_empty() { None } else { Some(warnings) },
+                },
+                need_reload,
+            ))
+        })
+        .await
+        .map_err(|e| format!("移除项目级 MCP 任务执行失败: {}", e))??;
+
+        if need_reload {
+            reload_gortex_daemon_async();
+        }
+        Ok(resp)
     }
 
     pub fn run_diagnostics() -> GortexDiagnosticsResponse {
@@ -3332,6 +3820,11 @@ impl GortexService {
             if tracked.len() != prev_len || Self::get_project_registry_path().is_file() {
                 Self::save_tracked_projects(&tracked)?;
             }
+            let _ = Self::update_app_config_and_sync(|cfg| {
+                for key in &target_keys {
+                    cfg.remove_project_mcp_switch(key);
+                }
+            });
 
             let exe_placeholder = install_root
                 .join("bin")
@@ -3435,6 +3928,11 @@ impl GortexService {
         let mut tracked = Self::get_tracked_projects();
         tracked.retain(|p| !path_matches_any_key(p, &target_keys));
         Self::save_tracked_projects(&tracked)?;
+        let _ = Self::update_app_config_and_sync(|cfg| {
+            for key in &target_keys {
+                cfg.remove_project_mcp_switch(key);
+            }
+        });
 
         let mut warnings = Vec::new();
         Self::cleanup_project_gortex_artifacts(
@@ -3486,7 +3984,18 @@ impl GortexService {
             }
             let _pause_guard = pause_reconcile();
 
+            let old_switches: Vec<String> = Self::read_app_config()
+                .gortex_project_mcp_switches
+                .into_keys()
+                .collect();
             let _ = Self::set_mcp_enabled(false);
+            let _ = Self::update_app_config_and_sync(|cfg| {
+                cfg.gortex_mcp_enabled = 0;
+                for &agent in GORTEX_AGENTS {
+                    cfg.set_platform_mcp_enabled(agent, false);
+                }
+                cfg.gortex_project_mcp_switches.clear();
+            });
             clear_mcp_patrol_snapshots();
 
             let mut warnings = Vec::new();
@@ -3503,6 +4012,11 @@ impl GortexService {
                 }
             }
             for p in gortex_all_projects_from_ownership(&ownership_snapshot) {
+                if !path_list_contains(&cleanup_targets, &p) {
+                    cleanup_targets.push(p);
+                }
+            }
+            for p in old_switches {
                 if !path_list_contains(&cleanup_targets, &p) {
                     cleanup_targets.push(p);
                 }

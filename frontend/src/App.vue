@@ -111,7 +111,7 @@ const selectedSnipVersion = ref('')
 const snipInstallWorking = ref(false)
 const snipDeleteWorking = ref(false)
 const snipTrustWorking = ref(false)
-const gortex = reactive({ path: '', managedInstalled: false, managedRootExists: false, version: '', installing: false, installed: false, running: false, starting: false, startupPhase: '', anyProcessRunning: false, unmanagedProcessRunning: false, integrationPresent: false, mcpEnabled: false, hasMcpArtifacts: false, processId: 0, activationState: 'not_installed', daemonHealth: 'stopped', takeoverState: '', mcpClientCount: 0, gortexProcessCount: 0, trackedDetails: [], codexAvailable: false, codexConfigured: false, codexComplete: false, claudeAvailable: false, claudeConfigured: false, claudeComplete: false, cursorAvailable: false, cursorConfigured: false, cursorComplete: false, copilotAvailable: false, copilotConfigured: false, copilotComplete: false, openCodeAvailable: false, openCodeConfigured: false, openCodeComplete: false, antigravityAvailable: false, antigravityConfigured: false, antigravityComplete: false, geminiAvailable: false, geminiConfigured: false, geminiComplete: false, codexPrompt: false, codexPromptComplete: false, claudePrompt: false, claudePromptComplete: false, cursorPrompt: false, cursorPromptComplete: false, copilotPrompt: false, copilotPromptComplete: false, openCodePrompt: false, openCodePromptComplete: false, antigravityPrompt: false, antigravityPromptComplete: false, geminiPrompt: false, geminiPromptComplete: false, codexHook: false, codexHookComplete: false, claudeHook: false, claudeHookComplete: false, copilotHook: false, copilotHookComplete: false, openCodeHook: false, openCodeHookComplete: false, antigravityHook: false, antigravityHookComplete: false, geminiHook: false, geminiHookComplete: false, userPath: false, systemPath: false, codexTrustStatus: 'not_applicable', codexTrustRequired: false, codexTrustNotice: '', codexTrustSteps: [], trackedProjects: [], projectMCPEnabled: false, projectMCPProjects: [], projectPromptReadyCount: 0, projectPromptTotalCount: 0, gortexDirReadyCount: 0, legacyGlobalPromptPresent: false, defaultProject: '', activeTask: null, pendingTasks: [], taskNotice: '', statusKnown: false, loading: true, working: false, installWorking: false, notice: '' })
+const gortex = reactive({ path: '', managedInstalled: false, managedRootExists: false, version: '', installing: false, installed: false, running: false, starting: false, startupPhase: '', anyProcessRunning: false, unmanagedProcessRunning: false, integrationPresent: false, mcpEnabled: false, patrolActive: false, enabledPlatformCount: 0, enabledProjectCount: 0, hasMcpArtifacts: false, processId: 0, activationState: 'not_installed', daemonHealth: 'stopped', takeoverState: '', mcpClientCount: 0, gortexProcessCount: 0, trackedDetails: [], codexAvailable: false, codexConfigured: false, codexComplete: false, codexEnabled: false, claudeAvailable: false, claudeConfigured: false, claudeComplete: false, claudeEnabled: false, cursorAvailable: false, cursorConfigured: false, cursorComplete: false, cursorEnabled: false, copilotAvailable: false, copilotConfigured: false, copilotComplete: false, copilotEnabled: false, openCodeAvailable: false, openCodeConfigured: false, openCodeComplete: false, openCodeEnabled: false, antigravityAvailable: false, antigravityConfigured: false, antigravityComplete: false, antigravityEnabled: false, geminiAvailable: false, geminiConfigured: false, geminiComplete: false, geminiEnabled: false, codexPrompt: false, codexPromptComplete: false, claudePrompt: false, claudePromptComplete: false, cursorPrompt: false, cursorPromptComplete: false, copilotPrompt: false, copilotPromptComplete: false, openCodePrompt: false, openCodePromptComplete: false, antigravityPrompt: false, antigravityPromptComplete: false, geminiPrompt: false, geminiPromptComplete: false, codexHook: false, codexHookComplete: false, claudeHook: false, claudeHookComplete: false, copilotHook: false, copilotHookComplete: false, openCodeHook: false, openCodeHookComplete: false, antigravityHook: false, antigravityHookComplete: false, geminiHook: false, geminiHookComplete: false, userPath: false, systemPath: false, codexTrustStatus: 'not_applicable', codexTrustRequired: false, codexTrustNotice: '', codexTrustSteps: [], trackedProjects: [], projectMCPEnabled: false, projectMCPProjects: [], projectPromptReadyCount: 0, projectPromptTotalCount: 0, gortexDirReadyCount: 0, legacyGlobalPromptPresent: false, defaultProject: '', activeTask: null, pendingTasks: [], taskNotice: '', statusKnown: false, loading: true, working: false, installWorking: false, notice: '' })
 const gortexDiagnostics = reactive({ loading: false, doctorOk: false, doctorOutput: '', doctorError: '', statusOk: false, statusOutput: '', statusError: '' })
 const gortexProjectPath = ref('')
 const gortexUntrackingPath = ref('')
@@ -394,11 +394,91 @@ const gortexDisplayProjects = computed(() => {
     prompt_configured: false,
     prompt_complete: false,
     prompt_file_count: 0,
+    project_mcp_enabled: false,
     project_mcp_configured: false,
     project_mcp_complete: false,
     project_mcp_agents: []
   }))
 })
+
+const gortexPlatformItems = computed(() => [
+  {
+    key: 'codex',
+    label: 'Codex',
+    available: gortex.codexAvailable,
+    configured: gortex.codexConfigured,
+    complete: gortex.codexComplete,
+    enabled: gortex.codexEnabled,
+    ruleText: `提示词 ${gortexArtifactLabel(gortex.codexPrompt, gortex.codexPromptComplete, '已写入')}`,
+  },
+  {
+    key: 'claude',
+    label: 'Claude Code',
+    available: gortex.claudeAvailable,
+    configured: gortex.claudeConfigured,
+    complete: gortex.claudeComplete,
+    enabled: gortex.claudeEnabled,
+    ruleText: `提示词 ${gortexArtifactLabel(gortex.claudePrompt, gortex.claudePromptComplete, '已写入')}`,
+  },
+  {
+    key: 'cursor',
+    label: 'Cursor',
+    available: gortex.cursorAvailable,
+    configured: gortex.cursorConfigured,
+    complete: gortex.cursorComplete,
+    enabled: gortex.cursorEnabled,
+    ruleText: `规则 ${gortex.cursorPrompt ? (gortex.cursorPromptComplete ? '已写入' : '配置残缺') : '未配置'}`,
+  },
+  {
+    key: 'copilot',
+    label: 'GitHub Copilot',
+    available: gortex.copilotAvailable,
+    configured: gortex.copilotConfigured,
+    complete: gortex.copilotComplete,
+    enabled: gortex.copilotEnabled,
+    ruleText: `提示词 ${gortexArtifactLabel(gortex.copilotPrompt, gortex.copilotPromptComplete, '已写入')}`,
+  },
+  {
+    key: 'opencode',
+    label: 'OpenCode',
+    available: gortex.openCodeAvailable,
+    configured: gortex.openCodeConfigured,
+    complete: gortex.openCodeComplete,
+    enabled: gortex.openCodeEnabled,
+    ruleText: `提示词 ${gortexArtifactLabel(gortex.openCodePrompt, gortex.openCodePromptComplete, '已写入')}`,
+  },
+  {
+    key: 'antigravity',
+    label: 'Google Antigravity',
+    available: gortex.antigravityAvailable,
+    configured: gortex.antigravityConfigured,
+    complete: gortex.antigravityComplete,
+    enabled: gortex.antigravityEnabled,
+    ruleText: `提示词 ${gortexArtifactLabel(gortex.antigravityPrompt, gortex.antigravityPromptComplete, '已写入')}`,
+  },
+  {
+    key: 'gemini',
+    label: 'Gemini CLI',
+    available: gortex.geminiAvailable,
+    configured: gortex.geminiConfigured,
+    complete: gortex.geminiComplete,
+    enabled: gortex.geminiEnabled,
+    ruleText: `提示词 ${gortexArtifactLabel(gortex.geminiPrompt, gortex.geminiPromptComplete, '已写入')}`,
+  },
+])
+
+function gortexPlatformMcpLabel(item) {
+  if (item.configured) {
+    return item.complete ? '全局 MCP 已注册' : '全局 MCP 配置残缺'
+  }
+  if (item.enabled && !item.available) {
+    return '未检测到平台（已开启巡检，安装后自动注册）'
+  }
+  if (item.enabled) {
+    return '全局 MCP 未注册（巡检待补齐）'
+  }
+  return item.available ? '全局 MCP 未注册' : '全局 MCP 未注册 · 未检测到平台'
+}
 
 const pendingGortexTrackingTasks = computed(() => {
   const existing = new Set(gortexDisplayProjects.value.map((p) => cleanPathDisplay(p.path).toLowerCase()))
@@ -837,24 +917,31 @@ function applyGortexStatus(data, { silent = false } = {}) {
   gortex.codexAvailable = Boolean(data.codex_available)
   gortex.codexConfigured = Boolean(data.codex_configured)
   gortex.codexComplete = Boolean(data.codex_complete)
+  gortex.codexEnabled = Boolean(data.codex_enabled)
   gortex.claudeAvailable = Boolean(data.claude_available)
   gortex.claudeConfigured = Boolean(data.claude_configured)
   gortex.claudeComplete = Boolean(data.claude_complete)
+  gortex.claudeEnabled = Boolean(data.claude_enabled)
   gortex.cursorAvailable = Boolean(data.cursor_available)
   gortex.cursorConfigured = Boolean(data.cursor_configured)
   gortex.cursorComplete = Boolean(data.cursor_complete)
+  gortex.cursorEnabled = Boolean(data.cursor_enabled)
   gortex.copilotAvailable = Boolean(data.copilot_available)
   gortex.copilotConfigured = Boolean(data.copilot_configured)
   gortex.copilotComplete = Boolean(data.copilot_complete)
+  gortex.copilotEnabled = Boolean(data.copilot_enabled)
   gortex.openCodeAvailable = Boolean(data.opencode_available)
   gortex.openCodeConfigured = Boolean(data.opencode_configured)
   gortex.openCodeComplete = Boolean(data.opencode_complete)
+  gortex.openCodeEnabled = Boolean(data.opencode_enabled)
   gortex.antigravityAvailable = Boolean(data.antigravity_available)
   gortex.antigravityConfigured = Boolean(data.antigravity_configured)
   gortex.antigravityComplete = Boolean(data.antigravity_complete)
+  gortex.antigravityEnabled = Boolean(data.antigravity_enabled)
   gortex.geminiAvailable = Boolean(data.gemini_available)
   gortex.geminiConfigured = Boolean(data.gemini_configured)
   gortex.geminiComplete = Boolean(data.gemini_complete)
+  gortex.geminiEnabled = Boolean(data.gemini_enabled)
   gortex.codexPrompt = Boolean(data.codex_prompt)
   gortex.codexPromptComplete = Object.prototype.hasOwnProperty.call(data, 'codex_prompt_complete') ? Boolean(data.codex_prompt_complete) : gortex.codexPrompt
   gortex.claudePrompt = Boolean(data.claude_prompt)
@@ -897,6 +984,9 @@ function applyGortexStatus(data, { silent = false } = {}) {
   }
   gortex.projectMCPEnabled = Boolean(data.project_mcp_enabled)
   gortex.mcpEnabled = Object.prototype.hasOwnProperty.call(data, 'mcp_enabled') ? Boolean(data.mcp_enabled) : Boolean(data.project_mcp_enabled)
+  gortex.patrolActive = Object.prototype.hasOwnProperty.call(data, 'patrol_active') ? Boolean(data.patrol_active) : gortex.mcpEnabled
+  gortex.enabledPlatformCount = Number(data.enabled_platform_count) || 0
+  gortex.enabledProjectCount = Number(data.enabled_project_count) || 0
   gortex.hasMcpArtifacts = Object.prototype.hasOwnProperty.call(data, 'has_mcp_artifacts') ? Boolean(data.has_mcp_artifacts) : Boolean(data.integration_present)
   const incomingMcpProjects = (Array.isArray(data.project_mcp_projects) ? data.project_mcp_projects : []).map(cleanPathDisplay)
   if (!arraysEqual(gortex.projectMCPProjects, incomingMcpProjects)) {
@@ -1681,6 +1771,54 @@ async function removeGortex(platform = null) {
   }
 }
 
+function toggleGortexPlatform(platform, currentlyEnabled) {
+  if (currentlyEnabled) {
+    return removeGortex(platform)
+  }
+  return registerGortex(platform)
+}
+
+async function postGortexProjectAction(endpoint, pathValue, requireManaged, defaultSuccessMsg, fallbackErrorMsg) {
+  const clean = cleanPathDisplay(pathValue)
+  if (gortexBusy.value || (requireManaged && !gortex.managedInstalled) || !clean) return
+  gortex.working = true
+  gortex.notice = ''
+  try {
+    const response = await fetchWithTimeout(
+      endpoint,
+      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ path: clean }) },
+      20000
+    )
+    const responseText = await response.text()
+    let data = {}
+    try { data = responseText ? JSON.parse(responseText) : {} } catch { throw new Error(responseText.trim() || `${fallbackErrorMsg}：接口返回了无效响应`) }
+    if (!response.ok) throw new Error(data.message || responseText.trim() || fallbackErrorMsg)
+    const warningText = Array.isArray(data.warnings) && data.warnings.length ? ` ${data.warnings.join(' ')}` : ''
+    gortex.notice = `${data.message || defaultSuccessMsg}${warningText}`
+  } catch (error) {
+    gortex.notice = error.message || fallbackErrorMsg
+  } finally {
+    gortex.working = false
+    await loadGortexStatus({ silent: true })
+  }
+}
+
+function registerGortexProject(pathValue) {
+  return postGortexProjectAction('/api/gortex/project/register', pathValue, true, '项目级 MCP 已注册。', '注册项目级 MCP 失败')
+}
+
+function removeGortexProject(pathValue) {
+  return postGortexProjectAction('/api/gortex/project/remove', pathValue, false, '项目级 MCP 已移除。', '移除项目级 MCP 失败')
+}
+
+function toggleGortexProject(proj) {
+  if (!proj || !proj.path) return
+  if (proj.project_mcp_enabled) {
+    return removeGortexProject(proj.path)
+  }
+  return registerGortexProject(proj.path)
+}
+
 async function trackGortexProject() {
   const pathValue = cleanPathDisplay(gortexProjectPath.value.trim())
   gortexProjectPath.value = pathValue
@@ -1741,7 +1879,7 @@ async function untrackGortexProject(pathValue, allowRecordCleanup = false) {
 }
 
 function requestUninstallGortex(event) {
-  if (gortexUninstallBlocked.value || (!gortex.managedInstalled && !gortex.managedRootExists && !gortex.trackedProjects.length && !gortex.projectMCPEnabled && !gortex.projectMCPProjects.length && !gortex.codexConfigured && !gortex.claudeConfigured && !gortex.cursorConfigured && !gortex.copilotConfigured && !gortex.openCodeConfigured && !gortex.antigravityConfigured && !gortex.geminiConfigured)) return
+  if (gortexUninstallBlocked.value || (!gortex.managedInstalled && !gortex.managedRootExists && !gortex.trackedProjects.length && !gortex.projectMCPEnabled && !gortex.patrolActive && !gortex.projectMCPProjects.length && !gortex.codexConfigured && !gortex.claudeConfigured && !gortex.cursorConfigured && !gortex.copilotConfigured && !gortex.openCodeConfigured && !gortex.antigravityConfigured && !gortex.geminiConfigured)) return
   openConfirmation({
     title: '确定卸载 Gortex 吗？',
     description: '将停止 daemon、取消已记录项目的 track、移除名为 gortex 的 MCP 配置，清理当前受管路径下仍在运行的 Gortex 进程，并删除 code-Manager.exe 同级受管 Gortex 目录。即使 Codex 的 gortex mcp 仍在运行，也会在卸载时结束它；其他 MCP、项目文件和用户目录中的非受管文件会保留。',
@@ -2830,7 +2968,7 @@ onBeforeUnmount(() => {
               {{ gortexSelectedVersionIsCurrent ? '已是当前版本' : (gortex.installWorking ? '安装中…' : (gortex.managedInstalled ? '升级 ZIP' : '安装 ZIP')) }}
             </button>
             <button type="button" :disabled="gortexBusy || !gortex.managedInstalled" @click="registerGortex()">注册 MCP</button>
-            <button type="button" :disabled="gortexBusy || (!gortex.mcpEnabled && !gortex.hasMcpArtifacts)" @click="removeGortex()">移除 MCP</button>
+            <button type="button" :disabled="gortexBusy || (!gortex.mcpEnabled && !gortex.hasMcpArtifacts && !gortex.patrolActive)" @click="removeGortex()">移除 MCP</button>
             <button type="button" class="delete-button" :disabled="gortexUninstallBlocked || !gortex.integrationPresent" @click="requestUninstallGortex">{{ gortex.installing || gortex.installWorking ? '安装中…' : (gortex.running ? '运行中不可卸载' : ((!gortex.statusKnown || gortex.loading) ? '确认状态…' : '卸载')) }}</button>
             <button type="button" :disabled="gortexBusy || !gortex.managedInstalled" @click="runGortexDiagnostics">{{ gortexDiagnostics.loading ? '验证中…' : '验证 doctor/status' }}</button>
           </div>
@@ -2838,54 +2976,34 @@ onBeforeUnmount(() => {
         <div class="llmtrim-control">
           <label>
             <strong>平台接入</strong>
-            <span>上方“注册 MCP / 移除 MCP”为总开关（1 / 0）：开启后将全量注册全部 7 个平台并自动巡检，且为全部已 track 及后续新 track 的项目部署 .gortex 提示词与项目级配置文件（再次点击注册会先删除再重建）；关闭后将彻底清除全部平台与项目级 MCP/提示词/json/yaml（保留 Codex 大小限制参数与已 track 项目清单）并停止巡检。</span>
+            <span>上方“注册 MCP / 移除 MCP”为全局批量总开关（1 / 0）：点击注册会启用全部 7 个平台（仅当本机存在该平台时写入配置，不擅自新建未安装平台文件；已注册项先删后建防残留）及全部已 track 项目的项目级配置，并让新 track 项目默认自动部署；点击移除会全量检测并清理所有平台与项目级残留（保留 Codex 大小限制参数与已 track 项目清单）。下方每个平台右侧可独立注册 / 移除，互不相干且各自落盘巡检。</span>
           </label>
-          <p class="daemon-meta version-meta">当前版本 {{ gortex.version || '未记录' }} · 总开关 {{ gortex.mcpEnabled ? '已开启 (1) · 全平台/项目巡检中' : '已关闭 (0)' }}</p>
-           <p class="daemon-meta">daemon {{ gortexDaemonDetailedText }}<span v-if="gortex.processId"> · PID {{ gortex.processId }}</span> · Gortex 进程 {{ gortexProcessSummary }}<span v-if="gortex.mcpClientCount > 0"> · MCP 客户端 {{ gortex.mcpClientCount }} 个</span></p>
+          <p class="daemon-meta version-meta">当前版本 {{ gortex.version || '未记录' }} · 总开关 {{ gortex.mcpEnabled ? '已开启 (1)' : '已关闭 (0)' }} · {{ gortex.patrolActive ? ('巡检中 (平台 ' + gortex.enabledPlatformCount + '/7 · 项目 ' + gortex.enabledProjectCount + '/' + gortex.projectPromptTotalCount + ')') : '未巡检' }}</p>
+          <p class="daemon-meta">daemon {{ gortexDaemonDetailedText }}<span v-if="gortex.processId"> · PID {{ gortex.processId }}</span> · Gortex 进程 {{ gortexProcessSummary }}<span v-if="gortex.mcpClientCount > 0"> · MCP 客户端 {{ gortex.mcpClientCount }} 个</span></p>
           <p class="daemon-meta">PATH 用户 {{ gortex.userPath ? '已配置' : '未配置' }} · 系统 {{ gortex.systemPath ? '已配置' : '未配置' }}</p>
           <div class="gortex-platform-rows">
-            <div class="gortex-platform-item">
+            <div v-for="item in gortexPlatformItems" :key="item.key" class="gortex-platform-item">
               <div class="gortex-platform-item-info">
-                <p class="daemon-meta">Codex {{ gortex.codexConfigured ? (gortex.codexComplete ? '全局 MCP 已注册' : '全局 MCP 配置残缺') : '全局 MCP 未注册' }} · 提示词 {{ gortexArtifactLabel(gortex.codexPrompt, gortex.codexPromptComplete, '已写入') }}</p>
+                <p class="daemon-meta">{{ item.label }} {{ gortexPlatformMcpLabel(item) }} · {{ item.ruleText }}</p>
               </div>
-            </div>
-            <div class="gortex-platform-item">
-              <div class="gortex-platform-item-info">
-                <p class="daemon-meta">Claude Code {{ gortex.claudeConfigured ? (gortex.claudeComplete ? '全局 MCP 已注册' : '全局 MCP 配置残缺') : '全局 MCP 未注册' }} · 提示词 {{ gortexArtifactLabel(gortex.claudePrompt, gortex.claudePromptComplete, '已写入') }}</p>
-              </div>
-            </div>
-            <div class="gortex-platform-item">
-              <div class="gortex-platform-item-info">
-                <p class="daemon-meta">Cursor {{ gortex.cursorConfigured ? (gortex.cursorComplete ? '全局 MCP 已注册' : '全局 MCP 配置残缺') : '全局 MCP 未注册' }} · 规则 {{ gortex.cursorPrompt ? (gortex.cursorPromptComplete ? '已写入' : '配置残缺') : (gortex.mcpEnabled && gortex.projectPromptTotalCount === 0 ? '待 track 项目后写入' : '未配置') }}</p>
-              </div>
-            </div>
-            <div class="gortex-platform-item">
-              <div class="gortex-platform-item-info">
-                <p class="daemon-meta">GitHub Copilot {{ gortex.copilotConfigured ? (gortex.copilotComplete ? '全局 MCP 已注册' : '全局 MCP 配置残缺') : '全局 MCP 未注册' }} · 提示词 {{ gortexArtifactLabel(gortex.copilotPrompt, gortex.copilotPromptComplete, '已写入') }}</p>
-              </div>
-            </div>
-            <div class="gortex-platform-item">
-              <div class="gortex-platform-item-info">
-                <p class="daemon-meta">OpenCode {{ gortex.openCodeConfigured ? (gortex.openCodeComplete ? '全局 MCP 已注册' : '全局 MCP 配置残缺') : '全局 MCP 未注册' }} · 提示词 {{ gortexArtifactLabel(gortex.openCodePrompt, gortex.openCodePromptComplete, '已写入') }}</p>
-              </div>
-            </div>
-            <div class="gortex-platform-item">
-              <div class="gortex-platform-item-info">
-                <p class="daemon-meta">Google Antigravity {{ gortex.antigravityConfigured ? (gortex.antigravityComplete ? '全局 MCP 已注册' : '全局 MCP 配置残缺') : '全局 MCP 未注册' }} · 提示词 {{ gortexArtifactLabel(gortex.antigravityPrompt, gortex.antigravityPromptComplete, '已写入') }}</p>
-              </div>
-            </div>
-            <div class="gortex-platform-item">
-              <div class="gortex-platform-item-info">
-                <p class="daemon-meta">Gemini CLI {{ gortex.geminiConfigured ? (gortex.geminiComplete ? '全局 MCP 已注册' : '全局 MCP 配置残缺') : '全局 MCP 未注册' }} · 提示词 {{ gortexArtifactLabel(gortex.geminiPrompt, gortex.geminiPromptComplete, '已写入') }}</p>
+              <div class="gortex-platform-item-actions">
+                <button
+                  type="button"
+                  :class="item.enabled ? 'gortex-sub-remove-button' : ''"
+                  :disabled="gortexBusy || (!item.enabled && !gortex.managedInstalled)"
+                  @click="toggleGortexPlatform(item.key, item.enabled)"
+                >
+                  {{ item.enabled ? '移除' : '注册' }}
+                </button>
               </div>
             </div>
           </div>
-          <p class="daemon-meta">项目级 MCP {{ gortex.mcpEnabled ? '已启用 (总开关=1)' : '未启用 (总开关=0)' }} · 已绑定 {{ gortex.projectMCPProjects.length }} 个项目 · .gortex 目录 {{ gortex.gortexDirReadyCount }}/{{ gortex.projectPromptTotalCount }} · .gortex 提示词就绪 {{ gortex.projectPromptReadyCount }}/{{ gortex.projectPromptTotalCount }}<span v-if="gortex.legacyGlobalPromptPresent"> · 检测到旧版单文件提示词残留</span></p>
+          <p class="daemon-meta">项目级 MCP · 已启用 {{ gortex.enabledProjectCount }}/{{ gortex.projectPromptTotalCount }} · 已绑定 {{ gortex.projectMCPProjects.length }} 个项目 · .gortex 目录 {{ gortex.gortexDirReadyCount }}/{{ gortex.projectPromptTotalCount }} · .gortex 提示词就绪 {{ gortex.projectPromptReadyCount }}/{{ gortex.projectPromptTotalCount }}<span v-if="gortex.legacyGlobalPromptPresent"> · 检测到旧版单文件提示词残留</span></p>
         </div>
         <div class="llmtrim-install-control">
           <label for="gortex-project-path">
             <strong>项目代码图谱</strong>
-            <span>输入项目绝对路径后执行 track 建图并落盘；仅当上方“注册 MCP”总开关为 1 时，才会自动在项目内部署 .gortex 分层提示词、.gortex.yaml、项目级 MCP 与 .git/info/exclude；点击 untrack 会彻底解除索引关联并删除该项目下的 .gortex 目录、.gortex.yaml 与项目级 MCP，不删除项目本身。</span>
+            <span>输入项目绝对路径后执行 track 建图并落盘；当上方“注册 MCP”总开关为 1 时，新 track 项目默认自动部署 .gortex 分层提示词、.gortex.yaml、项目级 MCP 与 .git/info/exclude；每个项目右侧子按钮可独立注册 / 移除该项目的项目级 MCP（互不相干，不影响其他项目与全局平台）；点击 untrack 会彻底解除索引关联并删除该项目下的 .gortex 目录、.gortex.yaml 与项目级 MCP，不删除项目本身。</span>
           </label>
           <div class="setting-control">
             <input id="gortex-project-path" v-model="gortexProjectPath" spellcheck="false" autocomplete="off" placeholder="D:\\你的项目所在的目录" :disabled="gortexBusy" />
@@ -2922,15 +3040,26 @@ onBeforeUnmount(() => {
                     <span v-else class="project-tag ready">已就绪</span>
                     <span v-if="proj.project_mcp_complete" class="project-tag ready">项目 MCP ({{ (proj.project_mcp_agents || []).length }})</span>
                     <span v-else-if="proj.project_mcp_configured" class="project-tag warning">项目 MCP 残缺 ({{ (proj.project_mcp_agents || []).length }})</span>
-                    <span v-else-if="proj.tracked !== false && !proj.is_external && gortex.mcpEnabled" class="project-tag untracked">项目 MCP 未注册</span>
+                    <span v-else-if="proj.tracked !== false && proj.project_mcp_enabled" class="project-tag untracked">项目 MCP 待补齐</span>
                     <span v-if="proj.prompt_complete" class="project-tag ready">.gortex 提示词就绪 ({{ proj.prompt_file_count || 0 }} md)</span>
                     <span v-else-if="proj.gortex_dir_exists || proj.prompt_configured" class="project-tag warning">.gortex 提示词残缺 ({{ proj.prompt_file_count || 0 }} md)</span>
-                    <span v-else-if="proj.tracked !== false && !proj.is_external && gortex.mcpEnabled" class="project-tag untracked">缺少 .gortex</span>
-                    <span v-if="proj.tracked !== false && !proj.is_external && !gortex.mcpEnabled && !proj.project_mcp_configured && !proj.gortex_dir_exists && !proj.prompt_configured" class="project-tag untracked">未部署项目级 MCP/提示词 (开关=0)</span>
+                    <span v-else-if="proj.tracked !== false && proj.project_mcp_enabled" class="project-tag untracked">缺少 .gortex</span>
+                    <span v-if="proj.tracked !== false && !proj.project_mcp_enabled && !proj.project_mcp_configured && !proj.gortex_dir_exists && !proj.prompt_configured" class="project-tag untracked">未部署项目级 MCP/提示词</span>
                   </template>
                 </div>
               </div>
-              <button type="button" :disabled="gortexBusy || isGortexUntracking(proj.path) || (!gortex.managedInstalled && proj.tracked !== false)" @click="untrackGortexProject(proj.path, proj.tracked === false)">{{ isGortexUntracking(proj.path) ? ('untrack' + rotatingDots) : (proj.tracked === false ? '清理记录' : 'untrack') }}</button>
+              <div class="gortex-project-actions">
+                <button
+                  v-if="proj.tracked !== false && proj.project_dir_exists !== false"
+                  type="button"
+                  :class="proj.project_mcp_enabled ? 'gortex-sub-remove-button' : ''"
+                  :disabled="gortexBusy || isGortexUntracking(proj.path) || (!proj.project_mcp_enabled && !gortex.managedInstalled)"
+                  @click="toggleGortexProject(proj)"
+                >
+                  {{ proj.project_mcp_enabled ? '移除' : '注册' }}
+                </button>
+                <button type="button" :disabled="gortexBusy || isGortexUntracking(proj.path) || (!gortex.managedInstalled && proj.tracked !== false)" @click="untrackGortexProject(proj.path, proj.tracked === false)">{{ isGortexUntracking(proj.path) ? ('untrack' + rotatingDots) : (proj.tracked === false ? '清理记录' : 'untrack') }}</button>
+              </div>
             </div>
           </div>
           <p v-else class="daemon-meta">尚未记录已 track 的项目。</p>
