@@ -43,24 +43,40 @@ jobs:
           Write-Host "Target Tag    : $tag"
           Write-Host "Raw Version   : $rawVersion"
 
+          $ErrorActionPreference = 'Stop'
+
           Write-Host "Syncing version in backend/Cargo.toml..."
           $cargoPath = "backend/Cargo.toml"
           $cargoContent = Get-Content -Path $cargoPath -Raw -Encoding UTF8
           $newCargo = $cargoContent -replace '(?m)^version\s*=\s*"[^"]+"', "version = `"$rawVersion`""
-          Set-Content -Path $cargoPath -Value $newCargo -Encoding UTF8
+          Set-Content -Path $cargoPath -Value $newCargo -Encoding UTF8 -NoNewline
+
+          $cargoLockPath = "backend/Cargo.lock"
+          if (Test-Path $cargoLockPath) {
+            $lockContent = Get-Content -Path $cargoLockPath -Raw -Encoding UTF8
+            $newLock = [regex]::Replace(
+              $lockContent,
+              '(?m)(^\[\[package\]\]\r?\nname = "edit-rust"\r?\nversion = )"[^"]+"',
+              ('${1}"' + $rawVersion + '"')
+            )
+            if ($newLock -ne $lockContent) {
+              Write-Host "Syncing edit-rust version in backend/Cargo.lock..."
+              Set-Content -Path $cargoLockPath -Value $newLock -Encoding UTF8 -NoNewline
+            }
+          }
 
           Write-Host "Syncing version in frontend/package.json..."
           $pkgPath = "frontend/package.json"
           $pkgContent = Get-Content -Path $pkgPath -Raw -Encoding UTF8
           $newPkg = $pkgContent -replace '"version":\s*"[^"]+"', "`"version`": `"$rawVersion`""
-          Set-Content -Path $pkgPath -Value $newPkg -Encoding UTF8
+          Set-Content -Path $pkgPath -Value $newPkg -Encoding UTF8 -NoNewline
 
           Write-Host "Syncing version in vision.md..."
           $visionPath = "vision.md"
           if (Test-Path $visionPath) {
             $visionContent = Get-Content -Path $visionPath -Raw -Encoding UTF8
             $newVision = $visionContent -replace '(?m)^vision:\s*.*$', "vision: $tag"
-            Set-Content -Path $visionPath -Value $newVision -Encoding UTF8
+            Set-Content -Path $visionPath -Value $newVision -Encoding UTF8 -NoNewline
           }
 
           Select-String -Path $cargoPath -Pattern '^version\s*=' | ForEach-Object { Write-Host "Cargo.toml -> $_" }
@@ -69,26 +85,33 @@ jobs:
           "TAG_NAME=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding UTF8
           "RAW_VERSION=$rawVersion" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding UTF8
 
-      - name: "Setup Node.js (LTS)"
+      - name: "Setup Node.js (v27.0.0-alpha.0.3.0)"
         uses: actions/setup-node@v4
         with:
-          node-version: 'lts/*'
+          node-version: '27.0.0-alpha.0.3.0'
 
-      - name: "Setup Rust (Latest Stable)"
-        uses: dtolnay/rust-toolchain@stable
+      - name: "Setup Rust (1.100.1 MSVC)"
+        uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: stable
+          toolchain: 1.100.1-x86_64-pc-windows-msvc
           components: clippy
 
       - name: "Build Frontend (Vue + Vite)"
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           cd frontend
-          Write-Host "Installing pnpm and frontend dependencies..."
-          npm install -g pnpm
+          Write-Host "Installing pnpm@12.29.0 and frontend dependencies..."
+          npm install -g pnpm@12.29.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "Node version: $(node -v)"
+          Write-Host "pnpm version: $(pnpm -v)"
           pnpm install --frozen-lockfile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Write-Host "Building frontend assets with Vite..."
           pnpm run build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Test-Path "dist/index.html")) {
             Write-Error "frontend/dist/index.html not generated!"
             exit 1
@@ -98,6 +121,7 @@ jobs:
       - name: "Verify Embedded Gortex Prompts Directory"
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           if (-not (Test-Path "gortex/使用gortex-mcp前必读内容.md")) {
             Write-Error "gortex/ prompt directory or required file is missing from Git checkout! Make sure 'gortex/' is committed before tagging a release."
             exit 1
@@ -108,18 +132,29 @@ jobs:
       - name: "Run Backend Tests & Clippy"
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           cd backend
-          Write-Host "Running cargo clippy..."
-          cargo clippy --all-targets
-          Write-Host "Running cargo test..."
-          cargo test --no-fail-fast
+          rustc -Vv
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "Running cargo clippy (--all-targets --locked -D warnings)..."
+          cargo clippy --all-targets --locked -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "Running cargo test (--locked --no-fail-fast)..."
+          cargo test --locked --no-fail-fast
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: "Build Rust Backend (code-Manager-rust.exe)"
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           cd backend
-          Write-Host "Compiling Rust release binary..."
-          cargo build --release
+          Write-Host "Compiling Rust release binary (--locked)..."
+          cargo build --release --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $exePath = "target/release/code-Manager-rust.exe"
           if (-not (Test-Path $exePath)) {
             Write-Error "Backend executable $exePath not found!"
