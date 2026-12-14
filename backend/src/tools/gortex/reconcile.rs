@@ -8,7 +8,7 @@ use tracing::{info, warn};
 
 use super::integrations::{
     enabled_gortex_prompt_doc_set, ensure_codex_global_limits_at_path,
-    global_mcp_entry_exists_at_path, gortex_builtin_prompt_body, gortex_config_path,
+    global_mcp_entry_exists_at_path, gortex_builtin_prompt_body_for_docs, gortex_config_path,
     gortex_cursor_rule_path, gortex_prompt_paths, prompt_markers_exist_at_path,
     update_codex_mcp_config_owned_at_path, update_json_mcp_config_owned_at_path,
     upsert_gortex_prompt, GORTEX_AGENTS,
@@ -17,7 +17,8 @@ use super::project_mcp::{
     ensure_project_gortex_docs_mode_with_filter, gortex_project_mcp_config_path,
     gortex_register_project_mcp_for_single_agent, project_cursor_rule_markers_exist,
     project_git_exclude_markers_exist, project_mcp_entry_exists, resolve_git_info_exclude_path,
-    sync_project_git_exclude, upsert_project_cursor_rule_owned, GORTEX_PROJECT_MCP_AGENTS,
+    sync_project_git_exclude, upsert_project_cursor_rule_owned_with_docs,
+    GORTEX_PROJECT_MCP_AGENTS,
 };
 use std::sync::OnceLock;
 
@@ -956,7 +957,7 @@ pub fn reconcile_mcp_patrol_at_paths_with_prompt_docs(
     }
 
     // 2. 各平台全局内置提示词独立巡检（共享路径如 ~/.gemini/GEMINI.md 在任意一方激活时巡检）
-    let builtin_body = gortex_builtin_prompt_body();
+    let builtin_body = gortex_builtin_prompt_body_for_docs(enabled_prompt_docs);
     for target in global_prompt_targets {
         if !target.active {
             snapshots.files.remove(&target.path);
@@ -973,7 +974,7 @@ pub fn reconcile_mcp_patrol_at_paths_with_prompt_docs(
             continue;
         }
         if !prompt_markers_exist_at_path(prompt_path) {
-            match upsert_gortex_prompt(prompt_path, builtin_body) {
+            match upsert_gortex_prompt(prompt_path, &builtin_body) {
                 Ok((true, _)) => outcome.healed_global += 1,
                 Ok((false, _)) => {}
                 Err(e) => outcome.warnings.push(format!("全局提示词自愈 ({}): {}", prompt_path.display(), e)),
@@ -1040,7 +1041,11 @@ pub fn reconcile_mcp_patrol_at_paths_with_prompt_docs(
         };
         if rule_need_check {
             if !project_cursor_rule_markers_exist(&cursor_rule) {
-                let w = upsert_project_cursor_rule_owned(proj, install_root);
+                let w = upsert_project_cursor_rule_owned_with_docs(
+                    proj,
+                    install_root,
+                    enabled_prompt_docs,
+                );
                 if w.is_empty() {
                     outcome.healed_projects += 1;
                 } else {

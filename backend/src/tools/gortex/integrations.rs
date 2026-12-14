@@ -788,7 +788,12 @@ pub fn upsert_gortex_prompt(path: &Path, body: &str) -> Result<(bool, String), S
     Ok((true, fp))
 }
 
-/// 生成注入各平台全局规则入口的极简内置引导提示词（只负责开局路由与境界兜底，具体索引与细则统一位于项目 `.gortex/使用gortex-mcp前必读内容.md`）
+/// 生成注入各平台全局规则入口的极简内置引导提示词（全量启用基线；具体索引与细则统一位于项目 `.gortex/使用gortex-mcp前必读内容.md`）
+///
+/// [母本同步审查必读]
+/// 本函数及下方 `gortex_builtin_prompt_body_for_docs` 中的内置规则文案与 `gortex/使用gortex-mcp前必读内容.md` 强耦合。
+/// 后续分析或审查代码时，必须同步读取 `gortex/*.md`（尤其是 `gortex/使用gortex-mcp前必读内容.md`）；若上游更新了规范导致母本变动，
+/// 必须检查此处内置引导是否仍是旧口径，并在总结中明确指出需要同步的差异。
 pub fn gortex_builtin_prompt_body() -> &'static str {
     r#"## Gortex MCP 协作入口规范
 
@@ -797,6 +802,234 @@ pub fn gortex_builtin_prompt_body() -> &'static str {
 1. **前置必读与未纳管兜底**：使用 Gortex MCP 之前，必须先使用宿主原生只读工具完整读取目标项目下的 `.gortex/使用gortex-mcp前必读内容.md`；**`.gortex/` 目录已经具备各个检索、精读、分析、改码的完整命令需求**，首次调用任一业务门面前，必须先按该索引完整读取对应分文档，**严禁跳过分文档凭 Schema 猜参调用**。若当前目录无此文件，先一跳 `workspace.repos` 核对目标路径是否命中 `members[].path`：命中则改读目标项目下的 `.gortex/使用gortex-mcp前必读内容.md`；未命中说明未纳管，直接使用宿主原生工具。
 2. **严禁 CLI `--help` 与 `help` 干扰**：**严禁在终端运行任何 `gortex` CLI 命令**，绝对不能使用 `gortex --help`、`gortex -help`、`gortex <子命令> --help`、`gortex call` 等（MCP 不可用时直接报错停步）。**严禁调用 `explore`、`view`、`analyze(kind:"help")`、`search(ast, detector:"help")`，严禁开局空转 `capabilities`**（仅严格对照分文档仍报参数错误时，才允许对单个报错操作调一次 `capabilities(detail:"schema")`）。
 3. **跨仓隔离与同会话免重复读取**：多仓或 `unbound_global` 时按工作区匹配 `members[].path` 锁定 `repo` 前缀，非跨仓任务显式限定 `options.repo` 或 `<repo>/` 前缀，不扫描无关项目，亦不随意调用 `set_active_project`。所有已 `track` 项目的 `.gortex/` 同源，**同一会话已完整载入过必读或分文档后，切换至其他已 `track` 项目时无需重复读取**。"#
+}
+
+fn is_all_prompt_docs_enabled(enabled_docs: &std::collections::BTreeSet<String>) -> bool {
+    GORTEX_DEFAULT_PROMPT_FILES
+        .iter()
+        .all(|&name| enabled_docs.contains(name))
+}
+
+/// 根据 UI 10 个项目提示词开关动态构建平台全局前置提示词：
+/// - 若 `使用gortex-mcp前必读内容.md` 未勾选，绝不在前置提示词中要求读取不存在的必读文件；
+/// - 若存在已勾选的分文档，仅列举当前已勾选的文件名，避免“空指文档”；
+/// - 若全不选（0/10），仅保留 MCP 闭环/UTF-8/禁 CLI `--help`/多仓隔离等底层规范，不提及 `.gortex/`。
+pub fn gortex_builtin_prompt_body_for_docs(
+    enabled_docs: Option<&std::collections::BTreeSet<String>>,
+) -> String {
+    let Some(enabled) = enabled_docs else {
+        return gortex_builtin_prompt_body().to_string();
+    };
+    if is_all_prompt_docs_enabled(enabled) {
+        return gortex_builtin_prompt_body().to_string();
+    }
+
+    let required_enabled = enabled.contains(GORTEX_REQUIRED_PROMPT_FILE);
+    let enabled_subdocs: Vec<&str> = GORTEX_DEFAULT_PROMPT_FILES
+        .iter()
+        .copied()
+        .filter(|&name| name != GORTEX_REQUIRED_PROMPT_FILE && enabled.contains(name))
+        .collect();
+
+    if required_enabled && !enabled_subdocs.is_empty() {
+        return gortex_builtin_prompt_body().to_string();
+    }
+
+    let allow_docs_note = if enabled.is_empty() {
+        "直接读取 Gortex 输出截断/落盘文件、Git 及编译/测试/运行调试、以及未纳管或被排除目录"
+    } else {
+        "读取 `.gortex/*.md` 规范、直接读取 Gortex 输出截断/落盘文件、Git 及编译/测试/运行调试、以及未纳管或被排除目录"
+    };
+
+    let step_one = if required_enabled {
+        "1. **前置必读与未纳管兜底**：使用 Gortex MCP 之前，必须先使用宿主原生只读工具完整读取目标项目下的 `.gortex/使用gortex-mcp前必读内容.md`（当前仅启用该总览文档）。若当前目录无此文件，先一跳 `workspace.repos` 核对目标路径是否命中 `members[].path`：命中则改读目标项目下的 `.gortex/使用gortex-mcp前必读内容.md`；未命中说明未纳管，直接使用宿主原生工具。".to_string()
+    } else if !enabled_subdocs.is_empty() {
+        let doc_list = enabled_subdocs
+            .iter()
+            .map(|name| format!("`.gortex/{}`", name))
+            .collect::<Vec<_>>()
+            .join("、");
+        format!(
+            "1. **按需读分文档与未纳管兜底**：首次调用对应业务门面前，先使用宿主原生只读工具完整读取目标项目 `.gortex/` 下已启用的对应分文档（当前已启用：{}；未部署分文档的门面直接按工具契约调用）。若当前目录无 `.gortex/`，先一跳 `workspace.repos` 核对目标路径是否命中 `members[].path`：未命中说明未纳管，直接使用宿主原生工具。",
+            doc_list
+        )
+    } else {
+        "1. **未纳管兜底**：直接按 Gortex MCP 工具定义调用；若当前目录疑似未纳管，先一跳 `workspace.repos` 核对目标路径是否命中 `members[].path`：未命中说明未纳管，直接使用宿主原生工具。".to_string()
+    };
+
+    let cap_note = if enabled.is_empty() {
+        "仅报错后才允许对单个报错操作调一次 `capabilities(detail:\"schema\")`"
+    } else {
+        "仅严格对照已启用 `.gortex/` 分文档仍报参数错误时，才允许对单个报错操作调一次 `capabilities(detail:\"schema\")`"
+    };
+
+    let step_three_tail = if enabled.is_empty() {
+        "切换至其他已 `track` 项目时沿用当前工具契约即可。"
+    } else {
+        "所有已 `track` 项目的 `.gortex/` 同源，**同一会话已完整载入过已启用文档后，切换至其他已 `track` 项目时无需重复读取**。"
+    };
+
+    format!(
+        "## Gortex MCP 协作入口规范\n\n在已纳管项目中进行代码探测、检索、精读、分析与编辑时，**必须全程使用 Gortex MCP 闭环完成，严禁与宿主原生读写/搜索/编辑工具混用**；不禁用宿主原生工具，但原生工具**仅限用于：{}**（调试中涉及搜、读、改已纳管源码时仍须回到 Gortex MCP）。自本会话**第一次调用任何工具**起必须**全程使用 UTF-8 编码**。\n\n{}\n2. **严禁 CLI `--help` 与 `help` 干扰**：**严禁在终端运行任何 `gortex` CLI 命令**，绝对不能使用 `gortex --help`、`gortex -help`、`gortex <子命令> --help`、`gortex call` 等（MCP 不可用时直接报错停步）。**严禁调用 `explore`、`view`、`analyze(kind:\"help\")`、`search(ast, detector:\"help\")`，严禁开局空转 `capabilities`**（{}）。\n3. **跨仓隔离与同会话免重复读取**：多仓或 `unbound_global` 时按工作区匹配 `members[].path` 锁定 `repo` 前缀，非跨仓任务显式限定 `options.repo` 或 `<repo>/` 前缀，不扫描无关项目，亦不随意调用 `set_active_project`。{}",
+        allow_docs_note, step_one, cap_note, step_three_tail
+    )
+}
+
+/// 根据 UI 开关动态渲染项目级 `.gortex/*.md` 写入内容：
+/// - 保持 `gortex/` 母本源码完全只读，仅在写入生产项目 `.gortex/使用gortex-mcp前必读内容.md` 时剔除未勾选分文档的索引引用；
+/// - 其余 9 份子文档或全选态原样透传母本字节，不做任何改写。
+///
+/// [母本同步审查必读]
+/// 本函数按 `gortex/使用gortex-mcp前必读内容.md` 的固定行首与固定文案（`  - **日常核心`、`  - **专项进阶`、
+/// `铁律：稳态编辑路由总纲`、`> 总结（通用分析与改码主链路`）执行动态裁剪与重建。
+/// 后续若用户改进了 `gortex/使用gortex-mcp前必读内容.md` 或新增/改名了分文档，审查时必须扫描读取 `gortex/*.md`
+/// 核对这些锚点行与硬编码条目是否失效；若母本已变化而此处尚未适配，必须在分析总结中明确列出。
+pub fn render_gortex_prompt_doc_bytes(
+    doc_name: &str,
+    raw_bytes: &[u8],
+    enabled_docs: Option<&std::collections::BTreeSet<String>>,
+) -> Vec<u8> {
+    let Some(enabled) = enabled_docs else {
+        return raw_bytes.to_vec();
+    };
+    if doc_name != GORTEX_REQUIRED_PROMPT_FILE || is_all_prompt_docs_enabled(enabled) {
+        return raw_bytes.to_vec();
+    }
+
+    let text = String::from_utf8_lossy(raw_bytes);
+    let has_crlf = text.contains("\r\n");
+    let line_ending = if has_crlf { "\r\n" } else { "\n" };
+    let edit_enabled = enabled.contains("edit.md");
+
+    let mut out_lines: Vec<String> = Vec::new();
+    for raw_line in normalize_gortex_line_endings(&text).lines() {
+        let mut line = raw_line.to_string();
+
+        if line.starts_with("  - **日常核心") {
+            let items: Vec<&str> = [
+                ("search.md", "准备代码检索前先读 `.gortex/search.md`"),
+                ("read.md", "准备精读源码/文件前先读 `.gortex/read.md`"),
+                ("edit.md", "准备改码前先读 `.gortex/edit.md`"),
+            ]
+            .into_iter()
+            .filter(|(k, _)| enabled.contains(*k))
+            .map(|(_, v)| v)
+            .collect();
+            if items.is_empty() {
+                continue;
+            }
+            line = format!("  - **日常核心（首次调用前必读）**：{}。", items.join("；"));
+        } else if line.starts_with("  - **专项进阶") {
+            let items: Vec<&str> = [
+                ("refactor.md", "`.gortex/refactor.md`（语义重构与重命名/删除）"),
+                ("change.md", "`.gortex/change.md`（改前影响预判与写回执校验）"),
+                ("analyze.md", "`.gortex/analyze.md`（静态图谱分析与架构度量）"),
+                ("relations.md", "`.gortex/relations.md`（关系网络中枢 `relations`）"),
+                ("trace.md", "`.gortex/trace.md`（链路追踪中枢 `trace`）"),
+                ("其他.md", "`.gortex/其他.md`（`session` 会话解锁与 `capabilities` 兜底说明）"),
+            ]
+            .into_iter()
+            .filter(|(k, _)| enabled.contains(*k))
+            .map(|(_, v)| v)
+            .collect();
+            if items.is_empty() {
+                continue;
+            }
+            line = format!("  - **专项进阶（首次调用对应门面前必读）**：{}。", items.join("、"));
+        } else if line.starts_with("铁律：稳态编辑路由总纲") && !edit_enabled {
+            line = line.replace("（细则见 `.gortex/edit.md`）", "");
+        } else if line.contains("细则按 `.gortex/edit.md` 执行") && !edit_enabled {
+            line = line.replace("；扩窗、三连失败熔断与超时核实细则按 `.gortex/edit.md` 执行。", "。");
+        } else if line.starts_with("> 总结（通用分析与改码主链路") {
+            let search_step = if enabled.contains("search.md") {
+                "读 `.gortex/search.md` 后用 `search` 精确定位"
+            } else {
+                "用 `search` 精确定位"
+            };
+            let read_step = if enabled.contains("read.md") {
+                "读 `.gortex/read.md` 后用 `read` 精读未折叠原文"
+            } else {
+                "用 `read` 精读未折叠原文"
+            };
+            let rel_step = if enabled.contains("relations.md") {
+                "读 `.gortex/relations.md` 后用 `relations` 核对影响"
+            } else {
+                "用 `relations` 核对影响"
+            };
+            let edit_step = match (enabled.contains("edit.md"), enabled.contains("refactor.md")) {
+                (true, true) => "读 `.gortex/edit.md`/`.gortex/refactor.md` 后稳态修改",
+                (true, false) => "读 `.gortex/edit.md` 后稳态修改",
+                (false, true) => "读 `.gortex/refactor.md` 后稳态修改",
+                (false, false) => "稳态修改",
+            };
+            let extra_docs: Vec<&str> = [
+                ("change.md", "`change`"),
+                ("trace.md", "`trace`"),
+                ("analyze.md", "`analyze`"),
+            ]
+            .into_iter()
+            .filter(|(k, _)| enabled.contains(*k))
+            .map(|(_, label)| label)
+            .collect();
+            let extra_clause = if extra_docs.is_empty() {
+                String::new()
+            } else {
+                format!("其余 {} 先读对应 `.md` 再选用；", extra_docs.join("、"))
+            };
+            line = format!(
+                "> 总结（通用分析与改码主链路，**每步首次调用已启用门面前须先读对应 `.gortex/*.md` 分文档**）：`workspace.repos` 定仓认前缀 → {} → {} → {} → {} → 原生编译/测试/`git` 闭环验证；{}**严禁在终端运行任何 `gortex` CLI 命令（含 `--help`/`-help`），严禁调用 `help` 或空转 `capabilities`**。",
+                search_step, read_step, rel_step, edit_step, extra_clause
+            );
+        }
+
+        out_lines.push(line);
+    }
+
+    let mut rendered = out_lines.join(line_ending);
+    if text.ends_with('\n') && !rendered.ends_with('\n') {
+        rendered.push_str(line_ending);
+    }
+    rendered.into_bytes()
+}
+
+/// 轻量级首尾边界核对：只校验规范化后的首尾各 10 个字符及受管起止标记，不做 1:1 全文内容比对。
+///
+/// 设计说明：
+/// 1. 全局提示词（`AGENTS.md` / `CLAUDE.md` / `GEMINI.md` 等）与 Cursor 规则可能和用户自己的规则共存，
+///    因此保留不可见 HTML 起止标记定界，确保跨版本升级/移除 MCP 时能精准剥离旧块且不误删用户规则；
+/// 2. 状态检查与完整性判断仅比对首尾各 10 字符及标记存在性，不核对正文细节，避免动态开关裁剪导致的 1:1 校验开销；
+/// 3. 真正写入（点开关、注册 MCP、自愈重建）时，直接以内置 exe 最新计算结果整段覆盖边界区间。
+pub fn prompt_block_matches_head_tail(block: &str, expected_block: &str) -> bool {
+    let norm_block = normalize_gortex_line_endings(block).trim().to_string();
+    let norm_expected = normalize_gortex_line_endings(expected_block).trim().to_string();
+    if norm_block.is_empty() || norm_expected.is_empty() {
+        return false;
+    }
+    let exp_chars = norm_expected.chars().count();
+    let head_len = 10usize.min(exp_chars);
+    let tail_len = 10usize.min(exp_chars);
+    let block_head: String = norm_block.chars().take(head_len).collect();
+    let expected_head: String = norm_expected.chars().take(head_len).collect();
+    let block_tail: String = norm_block
+        .chars()
+        .rev()
+        .take(tail_len)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let expected_tail: String = norm_expected
+        .chars()
+        .rev()
+        .take(tail_len)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    block_head == expected_head
+        && block_tail == expected_tail
+        && norm_block.starts_with(GORTEX_RULES_START_MARKER)
+        && norm_block.ends_with(GORTEX_RULES_END_MARKER)
 }
 
 pub fn cleanup_legacy_global_prompts(install_root: &Path) {

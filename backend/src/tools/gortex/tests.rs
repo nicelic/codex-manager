@@ -2941,5 +2941,271 @@ projects:
             .unwrap()
             .contains("[Gortex 纠偏]"));
     }
+
+    #[test]
+    fn test_bridge_verbatim_templates_and_all_11_error_targets() {
+        use crate::tools::gortex::bridge::{
+            classify_outbound_mcp_rewrite, get_benchmark_templates_for_tool,
+            inject_tool_call_error_hint, HandshakeRewriteKind, ToolErrorTarget,
+        };
+
+        for (tool, expected_target) in [
+            ("edit", ToolErrorTarget::Edit),
+            ("refactor", ToolErrorTarget::Refactor),
+            ("read", ToolErrorTarget::Read),
+            ("search", ToolErrorTarget::Search),
+            ("analyze", ToolErrorTarget::Analyze),
+            ("relations", ToolErrorTarget::Relations),
+            ("trace", ToolErrorTarget::Trace),
+            ("change", ToolErrorTarget::Change),
+            ("workspace", ToolErrorTarget::Workspace),
+            ("workspace_admin", ToolErrorTarget::WorkspaceAdmin),
+            ("session", ToolErrorTarget::Session),
+        ] {
+            let tmpl = get_benchmark_templates_for_tool(tool)
+                .unwrap_or_else(|| panic!("missing benchmark template for {}", tool));
+            assert!(
+                tmpl.contains("完整基准调用模板") && tmpl.contains(&format!("`{}`", tool)),
+                "unexpected template header for {}: {}",
+                tool,
+                tmpl
+            );
+            let call = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": { "name": tool, "arguments": {} }
+            });
+            assert_eq!(
+                classify_outbound_mcp_rewrite(&call),
+                Some(("99".to_string(), HandshakeRewriteKind::ToolErrorHint(expected_target)))
+            );
+        }
+
+        // read error returns full verbatim read templates (all 7 ops) without mixing other tools
+        let read_err = r#"{"jsonrpc":"2.0","id":1,"result":{"isError":true,"content":[{"type":"text","text":"invalid_argument: unexpected options.repo"}]}}"#;
+        let hinted_read = inject_tool_call_error_hint(read_err, ToolErrorTarget::Read).unwrap();
+        let vr: serde_json::Value = serde_json::from_str(&hinted_read).unwrap();
+        let read_txt = vr["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(read_txt.contains("分片精读文件原文"));
+        assert!(read_txt.contains("知识资产全文精读"));
+        assert!(!read_txt.contains("handle_save_user"));
+        assert!(!read_txt.contains("old_call()"));
+
+        // trace & change accepted_by false-positive redline + full templates
+        let trace_err = r#"{"jsonrpc":"2.0","id":2,"result":{"isError":true,"content":[{"type":"text","text":"unsupported_target: accepted_by flow/path/taint"}]}}"#;
+        let hinted_trace = inject_tool_call_error_hint(trace_err, ToolErrorTarget::Trace).unwrap();
+        assert!(hinted_trace.contains("data.accepted_by 存在服务端误报"));
+        assert!(hinted_trace.contains("图查询 DSL"));
+
+        let change_err = r#"{"jsonrpc":"2.0","id":3,"result":{"isError":true,"content":[{"type":"text","text":"unsupported_target: accepted_by tests"}]}}"#;
+        let hinted_change =
+            inject_tool_call_error_hint(change_err, ToolErrorTarget::Change).unwrap();
+        assert!(hinted_change.contains("change.tests 严禁传 target.file"));
+        assert!(hinted_change.contains("改前查爆炸半径"));
+
+        // no_lsp_for & file_not_indexed concise circuit breakers
+        let lsp_err = r#"{"jsonrpc":"2.0","id":4,"result":{"isError":true,"content":[{"type":"text","text":"no_lsp_for: rust"}]}}"#;
+        let hinted_lsp = inject_tool_call_error_hint(lsp_err, ToolErrorTarget::Change).unwrap();
+        assert!(hinted_lsp.contains("立即熔断改走原生编译检查"));
+
+        let unindexed_err = r#"{"jsonrpc":"2.0","id":5,"result":{"isError":true,"content":[{"type":"text","text":"file_not_indexed"}]}}"#;
+        let hinted_unindexed =
+            inject_tool_call_error_hint(unindexed_err, ToolErrorTarget::Read).unwrap();
+        assert!(hinted_unindexed.contains("read(operation:\\\"file\\\""));
+
+        // relations, workspace, workspace_admin, session all inject their verbatim templates
+        for (target, expected_snippet) in [
+            (ToolErrorTarget::Relations, "查导入路径"),
+            (ToolErrorTarget::Workspace, "查仓库清单"),
+            (ToolErrorTarget::WorkspaceAdmin, "全量重索引"),
+            (ToolErrorTarget::Session, "切换规划/编辑模式"),
+        ] {
+            let err = r#"{"jsonrpc":"2.0","id":6,"result":{"isError":true,"content":[{"type":"text","text":"invalid_argument"}]}}"#;
+            let hinted = inject_tool_call_error_hint(err, target).unwrap();
+            assert!(
+                hinted.contains(expected_snippet),
+                "missing snippet {:?} in {:?}",
+                expected_snippet,
+                hinted
+            );
+        }
+    }
+
+    #[test]
+    fn test_bridge_ui_prompt_doc_switch_binding() {
+        use std::collections::BTreeSet;
+        use crate::tools::gortex::bridge::{
+            build_mcp_initialize_instructions, classify_outbound_mcp_rewrite_with_docs,
+            inject_tool_call_error_hint_with_docs, rewrite_mcp_tools_list_response_with_docs,
+            HandshakeRewriteKind, ToolErrorTarget,
+        };
+        use crate::tools::gortex::integrations::GORTEX_DEFAULT_PROMPT_FILES;
+
+        let mut enabled_8: BTreeSet<String> = GORTEX_DEFAULT_PROMPT_FILES
+            .iter()
+            .map(|&s| s.to_string())
+            .collect();
+        enabled_8.remove("refactor.md");
+        enabled_8.remove("其他.md");
+
+        // Disabled docs must NOT be intercepted for error hints
+        let refactor_call = serde_json::json!({
+            "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+            "params": { "name": "refactor", "arguments": {} }
+        });
+        assert_eq!(
+            classify_outbound_mcp_rewrite_with_docs(&refactor_call, Some(&enabled_8)),
+            None
+        );
+        let session_call = serde_json::json!({
+            "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+            "params": { "name": "session", "arguments": {} }
+        });
+        assert_eq!(
+            classify_outbound_mcp_rewrite_with_docs(&session_call, Some(&enabled_8)),
+            None
+        );
+
+        let err = r#"{"jsonrpc":"2.0","id":10,"result":{"isError":true,"content":[{"type":"text","text":"invalid_argument"}]}}"#;
+        assert!(inject_tool_call_error_hint_with_docs(
+            err,
+            ToolErrorTarget::Refactor,
+            Some(&enabled_8)
+        )
+        .is_none());
+        assert!(inject_tool_call_error_hint_with_docs(
+            err,
+            ToolErrorTarget::Session,
+            Some(&enabled_8)
+        )
+        .is_none());
+        assert!(inject_tool_call_error_hint_with_docs(
+            err,
+            ToolErrorTarget::Relations,
+            Some(&enabled_8)
+        )
+        .is_some());
+
+        // Initialize instructions & tools/list drop disabled .md references
+        let inst_8 = build_mcp_initialize_instructions(Some(&enabled_8));
+        assert!(inst_8.contains(".gortex/使用gortex-mcp前必读内容.md"));
+        assert!(!inst_8.contains("`refactor`"));
+        assert!(inst_8.contains("`relations`"));
+
+        let empty_set: BTreeSet<String> = BTreeSet::new();
+        let inst_0 = build_mcp_initialize_instructions(Some(&empty_set));
+        assert!(!inst_0.contains(".gortex/"));
+
+        let resp_tools = r#"{
+            "jsonrpc":"2.0",
+            "id":2,
+            "result":{
+                "tools":[
+                    {"name":"explore","description":"explore","inputSchema":{"type":"object","properties":{}}},
+                    {"name":"refactor","description":"refactor","inputSchema":{"type":"object","properties":{"view":{"type":"object"}}}},
+                    {"name":"session","description":"session","inputSchema":{"type":"object","properties":{}}},
+                    {"name":"relations","description":"relations","inputSchema":{"type":"object","properties":{}}}
+                ]
+            }
+        }"#;
+        let rewritten =
+            rewrite_mcp_tools_list_response_with_docs(resp_tools, Some(&enabled_8)).unwrap();
+        let vt: serde_json::Value = serde_json::from_str(&rewritten).unwrap();
+        let tools_arr = vt["result"]["tools"].as_array().unwrap();
+        assert!(tools_arr.iter().all(|t| t["name"] != "explore"));
+        let refactor_desc = tools_arr
+            .iter()
+            .find(|t| t["name"] == "refactor")
+            .unwrap()["description"]
+            .as_str()
+            .unwrap();
+        assert!(!refactor_desc.contains(".gortex/refactor.md"));
+        assert!(!refactor_desc.contains(".gortex/"));
+        let session_desc = tools_arr
+            .iter()
+            .find(|t| t["name"] == "session")
+            .unwrap()["description"]
+            .as_str()
+            .unwrap();
+        assert!(!session_desc.contains(".gortex/其他.md"));
+        assert!(session_desc.contains(".gortex/使用gortex-mcp前必读内容.md"));
+        let relations_desc = tools_arr
+            .iter()
+            .find(|t| t["name"] == "relations")
+            .unwrap()["description"]
+            .as_str()
+            .unwrap();
+        assert!(relations_desc.contains(".gortex/relations.md"));
+
+        // Verify enabled relations call still classifies when 8/10 active
+        let rel_call = serde_json::json!({
+            "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+            "params": { "name": "relations", "arguments": {} }
+        });
+        assert_eq!(
+            classify_outbound_mcp_rewrite_with_docs(&rel_call, Some(&enabled_8)),
+            Some(("12".to_string(), HandshakeRewriteKind::ToolErrorHint(ToolErrorTarget::Relations)))
+        );
+    }
+
+    #[test]
+    fn test_dynamic_prompt_rendering_and_head_tail_check() {
+        use std::collections::BTreeSet;
+        use crate::tools::gortex::integrations::{
+            gortex_builtin_prompt_body, gortex_builtin_prompt_body_for_docs,
+            gortex_embedded_prompt_docs, gortex_prompt_block, prompt_block_matches_head_tail,
+            render_gortex_prompt_doc_bytes, GORTEX_DEFAULT_PROMPT_FILES,
+            GORTEX_REQUIRED_PROMPT_FILE,
+        };
+
+        let docs = gortex_embedded_prompt_docs();
+        let required_raw = docs
+            .iter()
+            .find(|(name, _)| name == GORTEX_REQUIRED_PROMPT_FILE)
+            .map(|(_, b)| b.clone())
+            .unwrap();
+
+        let all_set: BTreeSet<String> = GORTEX_DEFAULT_PROMPT_FILES
+            .iter()
+            .map(|&s| s.to_string())
+            .collect();
+        assert_eq!(
+            render_gortex_prompt_doc_bytes(GORTEX_REQUIRED_PROMPT_FILE, &required_raw, Some(&all_set)),
+            required_raw
+        );
+
+        let mut enabled_8 = all_set.clone();
+        enabled_8.remove("refactor.md");
+        enabled_8.remove("其他.md");
+        let rendered_8 = String::from_utf8(render_gortex_prompt_doc_bytes(
+            GORTEX_REQUIRED_PROMPT_FILE,
+            &required_raw,
+            Some(&enabled_8),
+        ))
+        .unwrap();
+        assert!(!rendered_8.contains(".gortex/refactor.md"));
+        assert!(!rendered_8.contains(".gortex/其他.md"));
+        assert!(rendered_8.contains(".gortex/search.md"));
+        assert!(rendered_8.contains(".gortex/relations.md"));
+
+        let mut no_required = BTreeSet::new();
+        no_required.insert("search.md".to_string());
+        no_required.insert("read.md".to_string());
+        let body_no_req = gortex_builtin_prompt_body_for_docs(Some(&no_required));
+        assert!(!body_no_req.contains(".gortex/使用gortex-mcp前必读内容.md"));
+        assert!(body_no_req.contains(".gortex/search.md"));
+        assert!(body_no_req.contains(".gortex/read.md"));
+
+        let empty_set: BTreeSet<String> = BTreeSet::new();
+        let body_empty = gortex_builtin_prompt_body_for_docs(Some(&empty_set));
+        assert!(!body_empty.contains(".gortex/"));
+
+        // Head/tail 10-char boundary check does not fail on interior body drift
+        let expected_block = gortex_prompt_block(gortex_builtin_prompt_body());
+        let shifted_block = gortex_prompt_block(&body_no_req);
+        assert!(prompt_block_matches_head_tail(&shifted_block, &expected_block));
+        assert!(!prompt_block_matches_head_tail("tampered text", &expected_block));
+    }
 }
 

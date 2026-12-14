@@ -5,12 +5,14 @@ use std::path::{Path, PathBuf};
 
 use super::integrations::{
     codex_toml_entry_matches_expected, extract_codex_gortex_section, gortex_agent_available,
-    gortex_all_project_rule_files, gortex_builtin_prompt_body, gortex_cursor_frontmatter_info,
-    gortex_cursor_rule_path, gortex_embedded_prompt_docs, gortex_legacy_project_rule_files,
-    gortex_marked_block, gortex_prompt_block, join_codex_toml_with_block,
-    normalize_gortex_line_endings, parse_codex_gortex_section_to_json, parse_jsonc_value,
-    remove_gortex_prompt, render_codex_toml_block, upsert_gortex_cursor_prompt, GORTEX_AGENTS,
-    GORTEX_DEFAULT_PROMPT_FILES, GORTEX_REQUIRED_PROMPT_FILE,
+    gortex_all_project_rule_files, gortex_builtin_prompt_body, gortex_builtin_prompt_body_for_docs,
+    gortex_cursor_frontmatter_info, gortex_cursor_rule_path, gortex_embedded_prompt_docs,
+    gortex_legacy_project_rule_files, gortex_marked_block, gortex_prompt_block,
+    join_codex_toml_with_block, normalize_gortex_line_endings,
+    parse_codex_gortex_section_to_json, parse_jsonc_value, prompt_block_matches_head_tail,
+    remove_gortex_prompt, render_codex_toml_block, render_gortex_prompt_doc_bytes,
+    upsert_gortex_cursor_prompt, GORTEX_AGENTS, GORTEX_DEFAULT_PROMPT_FILES,
+    GORTEX_REQUIRED_PROMPT_FILE,
 };
 use super::ownership::{
     gortex_artifact_fingerprint, gortex_delete_project_mcp_record,
@@ -771,11 +773,12 @@ pub fn ensure_project_gortex_docs_mode_with_filter(
                 continue;
             }
         }
-        if let Err(e) = fs::write(&target, embedded_bytes) {
+        let rendered_bytes = render_gortex_prompt_doc_bytes(name, embedded_bytes, enabled_docs);
+        if let Err(e) = fs::write(&target, &rendered_bytes) {
             warnings.push(format!("写入项目提示词 {} 失败: {}", target.display(), e));
             continue;
         }
-        let embedded_fp = gortex_artifact_fingerprint(embedded_bytes);
+        let embedded_fp = gortex_artifact_fingerprint(&rendered_bytes);
         gortex_project_prompt_record(
             &mut ownership,
             "gortex-doc",
@@ -946,14 +949,23 @@ pub fn ensure_project_gortex_prompt_docs_with_cursor(
 }
 
 pub fn upsert_project_cursor_rule_owned(project: &str, install_root: &Path) -> Vec<String> {
+    upsert_project_cursor_rule_owned_with_docs(project, install_root, None)
+}
+
+/// 按当前 UI 开关动态重建项目 Cursor 规则块（仅边界定位，不核对旧正文直接整块覆盖替换）。
+pub fn upsert_project_cursor_rule_owned_with_docs(
+    project: &str,
+    install_root: &Path,
+    enabled_docs: Option<&BTreeSet<String>>,
+) -> Vec<String> {
     let mut warnings = Vec::new();
     let project_clean = clean_path_str(project);
     if !Path::new(&project_clean).is_dir() {
         return warnings;
     }
     let cursor_rule = gortex_cursor_rule_path(&project_clean);
-    let builtin_body = gortex_builtin_prompt_body();
-    match upsert_gortex_cursor_prompt(&cursor_rule, builtin_body) {
+    let builtin_body = gortex_builtin_prompt_body_for_docs(enabled_docs);
+    match upsert_gortex_cursor_prompt(&cursor_rule, &builtin_body) {
         Ok((_, fp)) => {
             if let Ok(mut ownership) = read_gortex_ownership(install_root) {
                 gortex_project_prompt_record(
@@ -1414,7 +1426,7 @@ pub fn inspect_project_gortex_status_with_prompt_docs(
     };
 
     let expected_rule_block = normalize_gortex_line_endings(&gortex_prompt_block(
-        gortex_builtin_prompt_body(),
+        &gortex_builtin_prompt_body_for_docs(enabled_docs),
     ))
     .trim()
     .to_string();
@@ -1426,11 +1438,11 @@ pub fn inspect_project_gortex_status_with_prompt_docs(
         if let Ok(data) = fs::read(&cursor_rule) {
             if let Some(block) = gortex_marked_block(&data) {
                 cursor_present = true;
-                let norm_block = normalize_gortex_line_endings(&block).trim().to_string();
                 let (_, front_present, front_valid) =
                     gortex_cursor_frontmatter_info(&String::from_utf8_lossy(&data));
-                cursor_complete =
-                    front_present && front_valid && norm_block == expected_rule_block;
+                cursor_complete = front_present
+                    && front_valid
+                    && prompt_block_matches_head_tail(&block, &expected_rule_block);
             }
         }
     }

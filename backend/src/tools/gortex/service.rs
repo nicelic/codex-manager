@@ -1875,7 +1875,7 @@ impl GortexService {
         }
 
         let expected_prompt_block = normalize_gortex_line_endings(&gortex_prompt_block(
-            gortex_builtin_prompt_body(),
+            &gortex_builtin_prompt_body_for_docs(Some(&enabled_prompt_docs)),
         ))
         .trim()
         .to_string();
@@ -1894,8 +1894,8 @@ impl GortexService {
                     if let Ok(data) = fs::read(&p) {
                         if let Some(block) = gortex_marked_block(&data) {
                             present = true;
-                            let norm = normalize_gortex_line_endings(&block).trim().to_string();
-                            complete = norm == expected_prompt_block;
+                            complete =
+                                prompt_block_matches_head_tail(&block, &expected_prompt_block);
                         }
                     }
                 }
@@ -2513,7 +2513,11 @@ impl GortexService {
             overwrite_docs,
             Some(&enabled_docs),
         ));
-        warnings.extend(upsert_project_cursor_rule_owned(project, install_root));
+        warnings.extend(upsert_project_cursor_rule_owned_with_docs(
+            project,
+            install_root,
+            Some(&enabled_docs),
+        ));
         warnings.extend(gortex_register_project_mcp_for_project(
             project,
             exe_str,
@@ -2621,7 +2625,8 @@ impl GortexService {
         if paths.is_empty() {
             return;
         }
-        let builtin_body = gortex_builtin_prompt_body();
+        let enabled_docs = enabled_gortex_prompt_doc_set(cfg);
+        let builtin_body = gortex_builtin_prompt_body_for_docs(Some(&enabled_docs));
         let is_shared_gemini = agent == "antigravity" || agent == "gemini";
         let this_active = cfg.is_platform_mcp_enabled(agent) && agent_available;
 
@@ -2637,7 +2642,7 @@ impl GortexService {
                     if let Err(e) = remove_gortex_prompt(&p, "") {
                         warnings.push(format!("清理全局提示词 ({}): {}", p.display(), e));
                     }
-                    if let Err(e) = upsert_gortex_prompt(&p, builtin_body) {
+                    if let Err(e) = upsert_gortex_prompt(&p, &builtin_body) {
                         warnings.push(format!("写入全局提示词 ({}): {}", p.display(), e));
                     }
                 } else if !other_active {
@@ -2654,7 +2659,7 @@ impl GortexService {
                 warnings.push(format!("清理全局提示词 ({}): {}", p.display(), e));
             }
             if this_active {
-                if let Err(e) = upsert_gortex_prompt(&p, builtin_body) {
+                if let Err(e) = upsert_gortex_prompt(&p, &builtin_body) {
                     warnings.push(format!("写入全局提示词 ({}): {}", p.display(), e));
                 }
             }
@@ -2745,7 +2750,7 @@ impl GortexService {
             }
 
             let all_projects = Self::collect_all_known_project_paths(&config_path, Some(&exe_str));
-            let _updated_cfg = Self::update_app_config_and_sync(|cfg| {
+            let updated_cfg = Self::update_app_config_and_sync(|cfg| {
                 cfg.gortex_mcp_enabled = 1;
                 for &agent in GORTEX_AGENTS {
                     cfg.set_platform_mcp_enabled(agent, true);
@@ -2781,8 +2786,9 @@ impl GortexService {
                 agent_avail.insert(agent, avail);
             }
 
-            // 2. 全平台全局内置提示词：先删块，再仅为已存在平台重新写入
-            let builtin_body = gortex_builtin_prompt_body();
+            // 2. 全平台全局内置提示词：先删块，再仅为已存在平台按当前开关重新写入
+            let enabled_prompt_docs = enabled_gortex_prompt_doc_set(&updated_cfg);
+            let builtin_body = gortex_builtin_prompt_body_for_docs(Some(&enabled_prompt_docs));
             let mut prompt_targets: std::collections::BTreeMap<String, (PathBuf, bool)> =
                 std::collections::BTreeMap::new();
             for &agent in GORTEX_AGENTS {
@@ -2798,7 +2804,7 @@ impl GortexService {
                     warnings.push(format!("清理全局提示词 ({}): {}", p.display(), e));
                 }
                 if should_write {
-                    if let Err(e) = upsert_gortex_prompt(&p, builtin_body) {
+                    if let Err(e) = upsert_gortex_prompt(&p, &builtin_body) {
                         warnings.push(format!("写入全局提示词 ({}): {}", p.display(), e));
                     }
                 }
@@ -3172,20 +3178,47 @@ impl GortexService {
                         }
                     }
                 }
-                if updated_cfg.is_project_mcp_enabled(proj)
-                    && Path::new(proj).is_dir()
-                    && !enabled_set.is_empty()
-                {
+                if updated_cfg.is_project_mcp_enabled(proj) && Path::new(proj).is_dir() {
+                    // 开关变更后对已勾选文档做全量覆盖写入（不做 1:1 核对），确保必读文档索引与开关同步
                     for w in ensure_project_gortex_docs_mode_with_filter(
                         proj,
                         &install_root,
-                        false,
+                        true,
                         Some(&enabled_set),
                     ) {
                         if !warnings.contains(&w) {
                             warnings.push(w);
                         }
                     }
+                    if gortex_agent_available("cursor") || gortex_cursor_rule_path(proj).is_file() {
+                        for w in upsert_project_cursor_rule_owned_with_docs(
+                            proj,
+                            &install_root,
+                            Some(&enabled_set),
+                        ) {
+                            if !warnings.contains(&w) {
+                                warnings.push(w);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 同步刷新所有已启用平台的全局前置提示词，确保不引用未勾选的 .gortex/*.md 文档
+            let mut global_prompt_warnings = Vec::new();
+            for &agent in GORTEX_AGENTS {
+                if updated_cfg.is_platform_mcp_enabled(agent) {
+                    Self::sync_global_prompt_for_agent(
+                        agent,
+                        &updated_cfg,
+                        gortex_agent_available(agent),
+                        &mut global_prompt_warnings,
+                    );
+                }
+            }
+            for w in global_prompt_warnings {
+                if !warnings.contains(&w) {
+                    warnings.push(w);
                 }
             }
 
