@@ -56,6 +56,7 @@ pub async fn events_handler(
 
 async fn handle_socket(mut socket: WebSocket, state: AppState) {
     let mut rx = state.event_sender.subscribe();
+    let mut shutdown_rx = state.shutdown_sender.subscribe();
     let mut last_snapshot_hash: Option<u64>;
     let mut heartbeat_counter: u32 = 0;
 
@@ -233,6 +234,11 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
                     }
                     _ => {}
                 }
+            }
+            // 主程序触发优雅停机时立即关闭 WS 长连接
+            _ = shutdown_rx.recv() => {
+                let _ = socket.send(Message::Close(None)).await;
+                break;
             }
         }
     }

@@ -34,9 +34,7 @@ const applicationIsDevMode = ref(false)
 const applicationUpdateChecked = ref(false)
 const applicationHasUpdate = ref(false)
 const applicationLatestVersion = ref('')
-const applicationShowHistory = ref(false)
-const applicationReleases = reactive({ items: [], page: 0, loading: false, loaded: false, hasMore: true })
-const selectedApplicationVersion = ref('')
+const applicationReleasesLoading = ref(false)
 const applicationUpdateWorking = ref(false)
 const applicationUpdateRestarting = ref(false)
 const applicationUpdateNotice = ref('')
@@ -565,13 +563,12 @@ async function loadApplicationVersion() {
   }
 }
 
-async function loadApplicationReleases({ more = false, silent = false } = {}) {
-  if (applicationReleases.loading || applicationUpdateRestarting.value) return
-  const page = more ? applicationReleases.page + 1 : 1
-  applicationReleases.loading = true
+async function loadApplicationReleases({ silent = false } = {}) {
+  if (applicationReleasesLoading.value || applicationUpdateRestarting.value) return
+  applicationReleasesLoading.value = true
   if (!silent) applicationUpdateNotice.value = ''
   try {
-    const response = await fetch(`/api/application/releases?page=${page}`, { cache: 'no-store' })
+    const response = await fetch('/api/application/releases', { cache: 'no-store' })
     const responseText = await response.text()
     let data = {}
     try {
@@ -580,135 +577,48 @@ async function loadApplicationReleases({ more = false, silent = false } = {}) {
       throw new Error(responseText.trim() || '版本接口返回了无效响应')
     }
     if (!response.ok) throw new Error(data.message || responseText.trim() || '读取 code-Manager 版本失败')
-    const incoming = Array.isArray(data.releases) ? data.releases : []
-    applicationReleases.items = more ? [...applicationReleases.items, ...incoming] : incoming
-    applicationReleases.page = Number(data.page) || page
-    applicationReleases.hasMore = Boolean(data.has_more)
-    applicationReleases.loaded = true
     applicationUpdateChecked.value = true
-    if (typeof data.has_update === 'boolean') {
-      applicationHasUpdate.value = data.has_update
-    }
     if (typeof data.latest_version === 'string' && data.latest_version.trim()) {
       applicationLatestVersion.value = data.latest_version.trim()
     }
     if (typeof data.is_dev_mode === 'boolean') {
       applicationIsDevMode.value = data.is_dev_mode
     }
-    if (!applicationReleases.items.some((item) => item.tag_name === selectedApplicationVersion.value && item.available)) {
-      const firstAvailable = applicationReleases.items.find((item) => item.available)
-      selectedApplicationVersion.value = firstAvailable ? firstAvailable.tag_name : ''
+    const latestAvailable = data.latest_available !== false
+    applicationHasUpdate.value = Boolean(data.has_update) && latestAvailable
+    if (data.has_update && !latestAvailable) {
+      applicationUpdateNotice.value = data.unavailable_reason || '最新版本暂未提供 Windows 可执行程序'
     }
   } catch (error) {
     applicationUpdateNotice.value = error.message || '读取 code-Manager 版本失败'
   } finally {
-    applicationReleases.loading = false
+    applicationReleasesLoading.value = false
   }
-}
-
-function compareVersions(v1, v2) {
-  if (!v1 || !v2) return 0
-  const clean = (v) => String(v).trim().replace(/^[vV]/, '')
-  const [num1, pre1] = clean(v1).split('-')
-  const [num2, pre2] = clean(v2).split('-')
-  const p1 = (num1 || '').split('.').map((n) => parseInt(n, 10) || 0)
-  const p2 = (num2 || '').split('.').map((n) => parseInt(n, 10) || 0)
-  const max = Math.max(p1.length, p2.length)
-  for (let i = 0; i < max; i++) {
-    const a = p1[i] || 0
-    const b = p2[i] || 0
-    if (a !== b) return a - b
-  }
-  if (!pre1 && pre2) return 1
-  if (pre1 && !pre2) return -1
-  if (pre1 && pre2) return pre1.localeCompare(pre2)
-  return 0
-}
-
-const applicationInstallButtonLabel = computed(() => {
-  if (applicationUpdateWorking.value) return '处理中…'
-  if (!selectedApplicationVersion.value || selectedApplicationVersion.value === '__load_more__') return '安装所选'
-  const cmp = compareVersions(selectedApplicationVersion.value, applicationVersion.value)
-  if (cmp === 0) return '重新安装'
-  if (cmp < 0) return `回退到 ${selectedApplicationVersion.value}`
-  return `升级到 ${selectedApplicationVersion.value}`
-})
-
-function toggleApplicationHistory() {
-  applicationShowHistory.value = !applicationShowHistory.value
-  if (applicationShowHistory.value && !applicationReleases.loaded && !applicationReleases.loading) {
-    loadApplicationReleases()
-  }
-}
-
-function handleApplicationVersionChange() {
-  if (selectedApplicationVersion.value === '__load_more__') {
-    selectedApplicationVersion.value = ''
-    loadApplicationReleases({ more: true })
-  }
-}
-
-function requestApplicationUpdateLatest(event) {
-  const target = applicationLatestVersion.value || (applicationReleases.items.find((item) => item.available)?.tag_name)
-  if (!target) return
-  selectedApplicationVersion.value = target
-  requestApplicationUpdate(event)
 }
 
 function requestApplicationUpdate(event) {
-  if (applicationUpdateWorking.value || applicationUpdateRestarting.value || !selectedApplicationVersion.value || selectedApplicationVersion.value === '__load_more__') return
+  if (applicationUpdateWorking.value || applicationUpdateRestarting.value || !applicationHasUpdate.value || !applicationLatestVersion.value) return
   if (applicationIsDevMode.value) {
     applicationUpdateNotice.value = '当前处于开发源码目录，已锁定更新，避免覆盖开发中的产物与源码。'
     return
   }
-  const cmp = compareVersions(selectedApplicationVersion.value, applicationVersion.value)
-  let actionTitle = `安装 ${selectedApplicationVersion.value}？`
-  let confirmBtn = '开始安装'
-  if (cmp === 0) {
-    actionTitle = `重新安装 ${selectedApplicationVersion.value}？`
-    confirmBtn = '重新安装'
-  } else if (cmp < 0) {
-    actionTitle = `确认回退到 ${selectedApplicationVersion.value}？`
-    confirmBtn = '确认回退'
-  } else {
-    actionTitle = `确认升级到 ${selectedApplicationVersion.value}？`
-    confirmBtn = '确认升级'
-  }
 
   openConfirmation({
-    title: actionTitle,
-    description: `更新时将停止顶部代理及运行中的 RTK、snip 和 Gortex，然后替换并重启程序。llmtrim 将继续运行，新程序会重新识别其状态。若替换失败将自动回滚恢复当前版本。`,
-    confirmLabel: confirmBtn,
+    title: `确认升级到 ${applicationLatestVersion.value}？`,
+    description: '将先下载并校验远端安装包，随后在前台启动更新脚本仅停止当前 code-Manager-rust.exe、删除替换后重新启动，不会影响 Gortex 等其他服务。',
+    confirmLabel: '确认升级',
     onConfirm: installApplicationUpdate,
     trigger: event?.currentTarget,
   })
 }
 
 async function installApplicationUpdate() {
-  if (applicationUpdateWorking.value || !selectedApplicationVersion.value) return
-  const targetVersion = selectedApplicationVersion.value
+  if (applicationUpdateWorking.value || !applicationLatestVersion.value) return
+  const targetVersion = applicationLatestVersion.value
   const currentVersion = applicationVersion.value
   applicationUpdateWorking.value = true
-  applicationUpdateNotice.value = ''
+  applicationUpdateNotice.value = '正在下载并校验远端最新版…'
   try {
-    if (proxy.running || proxy.state === 'connecting') {
-      applicationUpdateNotice.value = '正在停止顶部代理…'
-      await controlProxy('stop')
-    }
-    if (rtk.running || rtk.desiredRunning) {
-      applicationUpdateNotice.value = '正在停止 RTK…'
-      await controlRTK()
-    }
-    if (snip.running || snip.desiredRunning || snip.cleanupRequired) {
-      applicationUpdateNotice.value = '正在停止 snip…'
-      await controlSnip()
-    }
-    if (gortex.running || gortex.anyProcessRunning) {
-      applicationUpdateNotice.value = '正在停止 Gortex daemon…'
-      await controlGortex('stop')
-    }
-
-    applicationUpdateNotice.value = '正在请求下载并准备更新…'
     const response = await fetch('/api/application/update', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -724,7 +634,7 @@ async function installApplicationUpdate() {
     if (!response.ok || (!data.accepted && !data.success)) {
       throw new Error(data.message || responseText.trim() || '启动更新失败')
     }
-    applicationUpdateNotice.value = data.message || '正在替换并重启 code-Manager。'
+    applicationUpdateNotice.value = data.message || '已校验完成，正在停止旧主程序、替换并重启 code-Manager-rust.exe。'
     applicationUpdateRestarting.value = true
     waitForApplicationUpdate(data.target_version || targetVersion, currentVersion)
   } catch (error) {
@@ -752,7 +662,7 @@ function waitForApplicationUpdate(targetVersion, currentVersion) {
       if (disconnected && version === currentVersion && targetVersion !== currentVersion) {
         applicationUpdateRestarting.value = false
         applicationUpdateWorking.value = false
-        applicationUpdateNotice.value = `更新未完成，已恢复 ${currentVersion}。`
+        applicationUpdateNotice.value = `更新未完成，当前仍为 ${currentVersion}。`
         scheduleStatusPoll(0)
         return
       }
@@ -2770,62 +2680,23 @@ onBeforeUnmount(() => {
                 v-if="!applicationIsDevMode && applicationUpdateChecked && applicationHasUpdate"
                 type="button"
                 class="update-primary-button"
-                :disabled="applicationUpdateWorking || applicationUpdateRestarting || applicationReleases.loading"
-                @click="requestApplicationUpdateLatest"
+                :disabled="applicationUpdateWorking || applicationUpdateRestarting || applicationReleasesLoading"
+                @click="requestApplicationUpdate"
               >
                 {{ applicationUpdateWorking ? '升级中…' : `升级到 ${applicationLatestVersion}` }}
               </button>
               <button
                 type="button"
                 class="update-check-button"
-                :class="{ 'is-loading': applicationReleases.loading }"
-                :disabled="applicationUpdateWorking || applicationUpdateRestarting || applicationReleases.loading"
+                :class="{ 'is-loading': applicationReleasesLoading }"
+                :disabled="applicationUpdateWorking || applicationUpdateRestarting || applicationReleasesLoading"
                 @click="loadApplicationReleases()"
               >
-                {{ applicationReleases.loading ? '检查中…' : (applicationUpdateChecked ? '重新检查' : '检查更新') }}
-              </button>
-              <button
-                type="button"
-                class="update-toggle-history-button"
-                :disabled="applicationUpdateWorking || applicationUpdateRestarting"
-                @click="toggleApplicationHistory"
-              >
-                {{ applicationShowHistory ? '收起版本列表' : '历史版本 / 回退' }}
+                {{ applicationReleasesLoading ? '检查中…' : (applicationUpdateChecked ? '重新检查' : '检查更新') }}
               </button>
             </div>
           </div>
-
-          <div v-if="applicationShowHistory" class="application-history-panel">
-            <div class="application-history-controls">
-              <span class="history-label">目标版本：</span>
-              <select
-                aria-label="选择 code-Manager 远端版本"
-                v-model="selectedApplicationVersion"
-                :disabled="applicationUpdateWorking || applicationUpdateRestarting || applicationReleases.loading"
-                @change="handleApplicationVersionChange"
-              >
-                <option value="">{{ applicationReleases.loading ? '正在加载远端版本…' : (applicationReleases.loaded ? '请选择目标版本' : '请先点击检查更新') }}</option>
-                <option
-                  v-for="release in applicationReleases.items"
-                  :key="release.tag_name"
-                  :value="release.tag_name"
-                  :disabled="!release.available"
-                >
-                  {{ release.tag_name }}{{ release.prerelease ? '（预发布）' : '' }}{{ !release.available ? `（${release.unavailable_reason || '不可安装'}）` : '' }}
-                </option>
-                <option v-if="applicationReleases.hasMore && applicationReleases.loaded" value="__load_more__">加载更多历史版本…</option>
-              </select>
-              <button
-                type="button"
-                class="install-button"
-                :disabled="applicationIsDevMode || applicationUpdateWorking || applicationUpdateRestarting || applicationReleases.loading || !selectedApplicationVersion || selectedApplicationVersion === '__load_more__'"
-                @click="requestApplicationUpdate"
-              >
-                {{ applicationInstallButtonLabel }}
-              </button>
-            </div>
-            <p v-if="applicationIsDevMode" class="dev-mode-tip">开发源码模式下禁止自升级覆盖，避免破坏开发中文件与二进制。</p>
-          </div>
+          <p v-if="applicationIsDevMode" class="dev-mode-tip">开发源码模式下禁止自升级覆盖，避免破坏开发中文件与二进制。</p>
         </div>
         <p v-if="applicationUpdateNotice" class="notice application-update-notice">{{ applicationUpdateNotice }}</p>
         <div><span>基线连接</span><code>H2/H3 多流 · 每连接最多 {{ proxy.connections.upstreamStreamLimit }} 个活动流</code></div>
@@ -3323,7 +3194,7 @@ onBeforeUnmount(() => {
     <section class="application-exit-dialog state-stopping" role="alertdialog" aria-modal="true" aria-labelledby="application-update-title" aria-describedby="application-update-description">
       <span class="application-exit-mark" aria-hidden="true"></span>
       <h2 id="application-update-title">正在安装并重启</h2>
-      <p id="application-update-description">{{ applicationUpdateNotice || '正在替换 code-Manager.exe；四项工具会保持当前状态。' }}</p>
+      <p id="application-update-description">{{ applicationUpdateNotice || '正在停止旧主程序、替换 code-Manager-rust.exe 并重新启动。' }}</p>
     </section>
   </div>
 </template>

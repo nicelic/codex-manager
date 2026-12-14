@@ -1,5 +1,5 @@
 use axum::{
-    extract::{Query, State},
+    extract::State,
     http::StatusCode,
     response::IntoResponse,
     routing::{get, post},
@@ -11,18 +11,14 @@ use crate::common::downloader::{download_file_with_hash, fetch_github_releases, 
 use crate::state::AppState;
 use tracing::{info, warn};
 use std::cmp::Ordering;
+use std::path::Path;
 
 const APP_REPO: &str = "nicelic/codex-manager";
 const CURRENT_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
-const APP_RELEASE_PAGE_SIZE: usize = 5;
 
-#[derive(Debug, Deserialize)]
-pub struct PageQuery {
-    pub page: Option<usize>,
-}
-
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct UpdateRequest {
+    #[serde(default)]
     pub tag_name: Option<String>,
 }
 
@@ -158,11 +154,235 @@ pub async fn identity() -> impl IntoResponse {
     }))
 }
 
-pub async fn releases(
-    State(state): State<AppState>,
-    Query(query): Query<PageQuery>,
-) -> impl IntoResponse {
-    let page = query.page.unwrap_or(1);
+fn update_error_response(
+    status: StatusCode,
+    message: impl Into<String>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    (
+        status,
+        Json(json!({
+            "accepted": false,
+            "success": false,
+            "message": message.into()
+        })),
+    )
+}
+
+/// 清理历史更新残留的暂存目录、临时批处理与旧版重命名备份文件
+pub fn cleanup_stale_update_artifacts(release_dir: &Path) {
+    let entries = match std::fs::read_dir(release_dir) {
+        Ok(e) => e,
+        Err(_) => return,
+    };
+
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let path = entry.path();
+
+        if path.is_dir() && name.starts_with(".code-manager-staging-") {
+            let _ = std::fs::remove_dir_all(&path);
+            continue;
+        }
+
+        if path.is_file()
+            && ((name.starts_with(".code-manager-update-") && name.ends_with(".bat"))
+                || ((name.starts_with(".code-manager-staged-")
+                    || name.starts_with(".code-manager-old-")
+                    || name == ".code-manager-backup.exe")
+                    && name.ends_with(".exe")))
+        {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+/// 生成前台 CMD 自更新脚本：仅按精确 PID 停掉 code-Manager-rust.exe 主程序，不触碰 Gortex 等其他进程
+pub fn build_update_batch_script(
+    target_exe: &Path,
+    staged_exe: &Path,
+    staging_dir: &Path,
+    release_dir: &Path,
+    backup_exe: &Path,
+    target_pid: u32,
+) -> String {
+    let config_dir = release_dir.join("config");
+    let log_file = config_dir.join("code-Manager-update.log");
+
+    let script = format!(
+        r#"@echo off
+chcp 65001 >nul
+
+set "TARGET={target}"
+set "STAGED={staged}"
+set "STAGING_DIR={staging_dir}"
+set "TARGET_DIR={release_dir}"
+set "CONFIG_DIR={config_dir}"
+set "LOG_FILE={log_file}"
+set "BACKUP={backup}"
+set "TARGET_PID={pid}"
+
+if not exist "%CONFIG_DIR%" mkdir "%CONFIG_DIR%" >nul 2>&1
+echo ==================================================
+echo   code-Manager-rust 自动更新窗口
+echo ==================================================
+echo 目标目录: "%TARGET_DIR%"
+echo 目标程序: "%TARGET%"
+echo 下载文件: "%STAGED%"
+echo 目标进程 PID: %TARGET_PID%
+echo.
+echo [%date% %time%] Update cmd started. Target="%TARGET%" Staged="%STAGED%" TargetPID=%TARGET_PID% >> "%LOG_FILE%"
+
+rem 1. 等待 HTTP 响应发出并先尝试优雅清理托盘，随后仅按 PID 强停当前 code-Manager-rust.exe
+echo [1/4] 正在停止 code-Manager-rust.exe (PID: %TARGET_PID%)...
+ping -n 2 127.0.0.1 >nul
+
+set /a WAIT_COUNT=0
+:wait_pid_loop
+tasklist /FI "PID eq %TARGET_PID%" /FO CSV /NH 2>nul | findstr /C:",\"%TARGET_PID%\"," >nul
+if errorlevel 1 goto :pid_stopped
+
+taskkill /F /PID %TARGET_PID% >nul 2>&1
+set /a WAIT_COUNT+=1
+if %WAIT_COUNT% GEQ 20 goto :pid_stop_failed
+ping -n 2 127.0.0.1 >nul
+goto :wait_pid_loop
+
+:pid_stop_failed
+echo [错误] 无法停止 code-Manager-rust.exe 进程，已中止更新。
+echo [%date% %time%] ERROR: Failed to stop PID %TARGET_PID%. >> "%LOG_FILE%"
+goto :finish_wait
+
+:pid_stopped
+echo       已确认原 code-Manager-rust.exe 进程退出。
+echo [%date% %time%] Target PID %TARGET_PID% stopped. >> "%LOG_FILE%"
+
+rem 2. 删除目标目录中原有的 code-Manager-rust.exe；若被同映像子桥接进程占用导致 del 失败，则同目录重命名移走
+echo [2/4] 正在删除目录中的旧版 code-Manager-rust.exe...
+set /a DEL_COUNT=0
+:del_target_loop
+if not exist "%TARGET%" goto :target_removed
+del /f /q "%TARGET%" >nul 2>&1
+if not exist "%TARGET%" goto :target_deleted_ok
+set /a DEL_COUNT+=1
+if %DEL_COUNT% GEQ 4 goto :try_rename_old
+ping -n 2 127.0.0.1 >nul
+goto :del_target_loop
+
+:target_deleted_ok
+echo       已删除旧版程序。
+echo [%date% %time%] Old target deleted. >> "%LOG_FILE%"
+goto :target_removed
+
+:try_rename_old
+echo       旧文件被同目录桥接句柄占用，改用同目录重命名移走...
+move /y "%TARGET%" "%BACKUP%" >nul 2>&1
+if not exist "%TARGET%" goto :target_renamed_ok
+echo [错误] 无法移除或移走旧版 code-Manager-rust.exe。
+echo [%date% %time%] ERROR: Failed to delete or rename old target. >> "%LOG_FILE%"
+goto :finish_wait
+
+:target_renamed_ok
+echo       已移走旧版程序。
+echo [%date% %time%] Old target renamed to backup. >> "%LOG_FILE%"
+
+:target_removed
+rem 3. 从独立下载目录将已校验的 code-Manager-rust.exe 复制替换到目标目录
+echo [3/4] 正在复制新版 code-Manager-rust.exe 到目标目录...
+set /a COPY_COUNT=0
+:copy_loop
+copy /y "%STAGED%" "%TARGET%" >nul 2>&1
+if errorlevel 1 goto :copy_retry
+if not exist "%TARGET%" goto :copy_retry
+echo       替换成功。
+echo [%date% %time%] New executable copied to target. >> "%LOG_FILE%"
+goto :replace_ok
+
+:copy_retry
+set /a COPY_COUNT+=1
+if %COPY_COUNT% GEQ 15 goto :copy_failed
+ping -n 2 127.0.0.1 >nul
+goto :copy_loop
+
+:copy_failed
+echo [错误] 复制新版失败，尝试恢复旧版...
+echo [%date% %time%] ERROR: Copy failed, restoring backup if available. >> "%LOG_FILE%"
+if exist "%BACKUP%" move /y "%BACKUP%" "%TARGET%" >nul 2>&1
+goto :launch_target
+
+:replace_ok
+if exist "%BACKUP%" del /f /q "%BACKUP%" >nul 2>&1
+if exist "%STAGING_DIR%" rmdir /s /q "%STAGING_DIR%" >nul 2>&1
+
+:launch_target
+rem 4. 按绝对目录与程序名重新拉起 code-Manager-rust.exe
+echo [4/4] 正在启动替换后的 code-Manager-rust.exe...
+if not exist "%TARGET%" goto :launch_missing
+cd /d "%TARGET_DIR%"
+start "" /D "%TARGET_DIR%" "%TARGET%"
+if errorlevel 1 goto :launch_failed
+ping -n 2 127.0.0.1 >nul
+echo       已启动新版程序。
+echo [%date% %time%] New target launched. >> "%LOG_FILE%"
+goto :finish_wait
+
+:launch_missing
+echo [错误] 目标程序不存在，无法启动: "%TARGET%"
+echo [%date% %time%] ERROR: Target missing at launch. >> "%LOG_FILE%"
+goto :finish_wait
+
+:launch_failed
+echo [错误] 拉起新版 code-Manager-rust.exe 失败。
+echo [%date% %time%] ERROR: Launch command failed. >> "%LOG_FILE%"
+
+:finish_wait
+echo.
+echo 处理完成，3 秒后自动关闭此窗口...
+timeout /t 3 /nobreak >nul 2>&1 || ping -n 4 127.0.0.1 >nul
+(goto) 2>nul & del "%~f0"
+"#,
+        target = target_exe.to_string_lossy(),
+        staged = staged_exe.to_string_lossy(),
+        staging_dir = staging_dir.to_string_lossy(),
+        release_dir = release_dir.to_string_lossy(),
+        config_dir = config_dir.to_string_lossy(),
+        log_file = log_file.to_string_lossy(),
+        backup = backup_exe.to_string_lossy(),
+        pid = target_pid,
+    );
+
+    script.replace("\r\n", "\n").replace('\n', "\r\n")
+}
+
+#[cfg(windows)]
+fn spawn_foreground_update_cmd(bat_path: &Path, release_dir: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NEW_CONSOLE: u32 = 0x00000010;
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x01000000;
+
+    let bat_str = bat_path.to_string_lossy().to_string();
+    let spawn_with = |flags: u32| {
+        std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "call", &bat_str])
+            .current_dir(release_dir)
+            .creation_flags(flags)
+            .spawn()
+    };
+
+    match spawn_with(CREATE_NEW_CONSOLE | CREATE_BREAKAWAY_FROM_JOB) {
+        Ok(_) => Ok(()),
+        Err(_) => spawn_with(CREATE_NEW_CONSOLE)
+            .map(|_| ())
+            .map_err(|e| format!("启动前台更新 CMD 窗口失败: {}", e)),
+    }
+}
+
+#[cfg(not(windows))]
+fn spawn_foreground_update_cmd(_bat_path: &Path, _release_dir: &Path) -> Result<(), String> {
+    Err("仅支持 Windows 平台自更新".to_string())
+}
+
+pub async fn releases(State(state): State<AppState>) -> impl IntoResponse {
     let proxy = {
         let cfg = state.config.read().await;
         if cfg.outbound_proxy.is_empty() {
@@ -172,20 +392,17 @@ pub async fn releases(
         }
     };
 
-    let gh_releases = match fetch_github_releases(APP_REPO, page, APP_RELEASE_PAGE_SIZE, proxy.as_deref()).await {
+    let gh_releases = match fetch_github_releases(APP_REPO, 1, 5, proxy.as_deref()).await {
         Ok(r) => r,
         Err(e) => {
             warn!("获取 GitHub releases 失败: {}", e);
             return (
                 StatusCode::BAD_GATEWAY,
                 Json(json!({
-                    "releases": [],
-                    "page": page,
-                    "per_page": APP_RELEASE_PAGE_SIZE,
-                    "has_more": false,
                     "current_version": CURRENT_VERSION,
                     "latest_version": CURRENT_VERSION,
                     "has_update": false,
+                    "latest_available": false,
                     "is_dev_mode": check_is_dev_mode(),
                     "message": format!("无法连接 GitHub 检查更新: {}", e)
                 })),
@@ -193,53 +410,31 @@ pub async fn releases(
         }
     };
 
-    let has_more = gh_releases.len() == APP_RELEASE_PAGE_SIZE;
-    let mut release_options = Vec::new();
-    let mut latest_version = CURRENT_VERSION.to_string();
-
-    for (idx, r) in gh_releases.iter().enumerate() {
-        if idx == 0 && page == 1 {
-            latest_version = r.tag_name.clone();
-        }
-        let (available, asset_name, unavailable_reason) = match find_windows_exe_asset(r) {
-            Some(a) => (true, a.name.clone(), None),
-            None => (false, String::new(), Some("无可用的 Windows 可执行程序 (.exe)".to_string())),
+    let (latest_version, latest_available, asset_name, unavailable_reason) =
+        match gh_releases.first() {
+            Some(r) => match find_windows_exe_asset(r) {
+                Some(a) => (r.tag_name.clone(), true, a.name.clone(), None),
+                None => (
+                    r.tag_name.clone(),
+                    false,
+                    String::new(),
+                    Some("最新版本暂未提供可用的 Windows 可执行程序 (.exe)".to_string()),
+                ),
+            },
+            None => (CURRENT_VERSION.to_string(), false, String::new(), None),
         };
-
-        release_options.push(json!({
-            "tag_name": r.tag_name,
-            "name": r.name.as_deref().unwrap_or(&r.tag_name),
-            "published_at": r.published_at.as_deref().unwrap_or(""),
-            "prerelease": r.prerelease.unwrap_or(false),
-            "available": available,
-            "asset_name": asset_name,
-            "unavailable_reason": unavailable_reason
-        }));
-    }
-
-    if release_options.is_empty() && page == 1 {
-        release_options.push(json!({
-            "tag_name": CURRENT_VERSION,
-            "name": format!("{} 当前版本", CURRENT_VERSION),
-            "published_at": "",
-            "prerelease": false,
-            "available": true,
-            "asset_name": "code-Manager-rust.exe"
-        }));
-    }
 
     let has_update = compare_versions(&latest_version, CURRENT_VERSION) == Ordering::Greater;
 
     (
         StatusCode::OK,
         Json(json!({
-            "releases": release_options,
-            "page": page,
-            "per_page": APP_RELEASE_PAGE_SIZE,
-            "has_more": has_more,
             "current_version": CURRENT_VERSION,
             "latest_version": latest_version,
             "has_update": has_update,
+            "latest_available": latest_available,
+            "asset_name": asset_name,
+            "unavailable_reason": unavailable_reason,
             "is_dev_mode": check_is_dev_mode()
         })),
     )
@@ -247,17 +442,27 @@ pub async fn releases(
 
 pub async fn update(
     State(state): State<AppState>,
-    Json(payload): Json<UpdateRequest>,
+    payload: Option<Json<UpdateRequest>>,
 ) -> impl IntoResponse {
     if check_is_dev_mode() {
-        return (
+        return update_error_response(
             StatusCode::FORBIDDEN,
-            Json(json!({
-                "accepted": false,
-                "success": false,
-                "message": "当前处于源码开发环境，已锁定更新，避免覆盖正在开发的文件"
-            })),
+            "当前处于源码开发环境，已锁定更新，避免覆盖正在开发的文件",
         );
+    }
+
+    let requested_tag = payload
+        .and_then(|Json(p)| p.tag_name)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    if let Some(ref tag) = requested_tag {
+        if compare_versions(tag, CURRENT_VERSION) != Ordering::Greater {
+            return update_error_response(
+                StatusCode::BAD_REQUEST,
+                format!("已禁用历史版本回退，不支持切换到 {}", tag),
+            );
+        }
     }
 
     let proxy = {
@@ -269,105 +474,85 @@ pub async fn update(
         }
     };
 
-    let gh_releases = match fetch_github_releases(APP_REPO, 1, 10, proxy.as_deref()).await {
+    let gh_releases = match fetch_github_releases(APP_REPO, 1, 5, proxy.as_deref()).await {
         Ok(r) => r,
         Err(e) => {
-            return (
+            return update_error_response(
                 StatusCode::BAD_GATEWAY,
-                Json(json!({
-                    "accepted": false,
-                    "success": false,
-                    "message": format!("获取 GitHub Releases 失败: {}", e)
-                })),
+                format!("获取 GitHub Releases 失败: {}", e),
             );
         }
     };
 
-    let target_release = if let Some(tag) = payload.tag_name.as_deref().filter(|t| !t.trim().is_empty()) {
-        match gh_releases.into_iter().find(|r| r.tag_name.eq_ignore_ascii_case(tag.trim())) {
-            Some(r) => r,
-            None => {
-                return (
-                    StatusCode::NOT_FOUND,
-                    Json(json!({
-                        "accepted": false,
-                        "success": false,
-                        "message": format!("未在近期的远端 Releases 中找到版本 {}", tag)
-                    })),
-                );
-            }
-        }
-    } else {
-        match gh_releases.into_iter().next() {
-            Some(r) => r,
-            None => {
-                return (
-                    StatusCode::NOT_FOUND,
-                    Json(json!({
-                        "accepted": false,
-                        "success": false,
-                        "message": "GitHub 仓库中未找到任何可用的 Release 版本"
-                    })),
-                );
-            }
+    let target_release = match gh_releases.into_iter().next() {
+        Some(r) => r,
+        None => {
+            return update_error_response(
+                StatusCode::NOT_FOUND,
+                "GitHub 仓库中未找到任何可用的 Release 版本",
+            );
         }
     };
 
     let target_tag = target_release.tag_name.clone();
+    if compare_versions(&target_tag, CURRENT_VERSION) != Ordering::Greater {
+        return update_error_response(
+            StatusCode::BAD_REQUEST,
+            format!("当前版本 {} 已是最新，不支持回退或重复安装 {}", CURRENT_VERSION, target_tag),
+        );
+    }
+
     let asset = match find_windows_exe_asset(&target_release) {
         Some(a) => a.clone(),
         None => {
-            return (
+            return update_error_response(
                 StatusCode::BAD_REQUEST,
-                Json(json!({
-                    "accepted": false,
-                    "success": false,
-                    "message": format!("版本 {} 未提供 Windows 可执行文件资产 (.exe)", target_tag)
-                })),
+                format!("版本 {} 未提供 Windows 可执行文件资产 (.exe)", target_tag),
             );
         }
     };
 
-    let current_exe = match std::env::current_exe() {
+    let raw_exe = match std::env::current_exe() {
         Ok(e) => e,
         Err(e) => {
-            return (
+            return update_error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({
-                    "accepted": false,
-                    "success": false,
-                    "message": format!("无法定位当前程序路径: {}", e)
-                })),
+                format!("无法定位当前程序路径: {}", e),
             );
         }
     };
+    let current_exe = crate::common::windows::strip_windows_verbatim_prefix(&raw_exe);
 
     let release_dir = match current_exe.parent() {
         Some(d) => d.to_path_buf(),
         None => {
-            return (
+            return update_error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({
-                    "accepted": false,
-                    "success": false,
-                    "message": "无法获取当前程序所在目录"
-                })),
+                "无法获取当前程序所在目录",
             );
         }
     };
 
-    let timestamp = chrono::Utc::now().timestamp_millis();
-    let staged_exe = release_dir.join(format!(".code-manager-staged-{}.exe", timestamp));
+    cleanup_stale_update_artifacts(&release_dir);
 
-    // 提取可选的 SHA-256 校验和
+    let timestamp = chrono::Utc::now().timestamp_millis();
+    let staging_dir = release_dir.join(format!(".code-manager-staging-{}", timestamp));
+    if let Err(e) = std::fs::create_dir_all(&staging_dir) {
+        return update_error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("创建下载暂存目录失败: {}", e),
+        );
+    }
+
+    let staged_exe = staging_dir.join(&asset.name);
     let expected_sha256 = target_release
         .body
         .as_deref()
         .and_then(|b| extract_sha256_for_asset(b, &asset.name));
 
     info!(
-        "开始下载更新: 版本={}, 资产={}, URL={}, 预期SHA256={:?}",
-        target_tag, asset.name, asset.browser_download_url, expected_sha256
+        "开始下载更新: 版本={}, 资产={}, URL={}, 暂存路径={:?}, 预期SHA256={:?}",
+        target_tag, asset.name, asset.browser_download_url, staged_exe, expected_sha256
     );
 
     if let Err(e) = download_file_with_hash(
@@ -375,149 +560,46 @@ pub async fn update(
         &staged_exe,
         expected_sha256.as_deref(),
         proxy.as_deref(),
-    ).await {
-        let _ = std::fs::remove_file(&staged_exe);
-        return (
+    )
+    .await
+    {
+        let _ = std::fs::remove_dir_all(&staging_dir);
+        return update_error_response(
             StatusCode::BAD_GATEWAY,
-            Json(json!({
-                "accepted": false,
-                "success": false,
-                "message": format!("下载并校验更新包失败: {}", e)
-            })),
+            format!("下载并校验更新包失败: {}", e),
         );
     }
 
-    // 准备 Windows 原子替换批处理脚本
+    let current_pid = std::process::id();
     let bat_path = release_dir.join(format!(".code-manager-update-{}.bat", timestamp));
-    let backup_exe = release_dir.join(".code-manager-backup.exe");
-    let config_dir = release_dir.join("config");
-    let log_file = config_dir.join("code-Manager-update.log");
-
-    let bat_content = format!(
-        r#"@echo off
-setlocal enabledelayedexpansion
-
-set "TARGET={target}"
-set "STAGED={staged}"
-set "PARENT_PID={pid}"
-set "RELEASE_DIR={release_dir}"
-set "CONFIG_DIR={config_dir}"
-set "LOG_FILE={log_file}"
-set "BACKUP={backup}"
-
-if not exist "%CONFIG_DIR%" mkdir "%CONFIG_DIR%" >nul 2>&1
-echo [%date% %time%] Update batch started. Target="%TARGET%" Staged="%STAGED%" ParentPID=%PARENT_PID% >> "%LOG_FILE%"
-
-rem 1. 等待主进程退出
-ping -n 3 127.0.0.1 >nul
-echo [%date% %time%] Initial wait finished. >> "%LOG_FILE%"
-
-rem 2. 清理残留工具进程（独立守护模式：保持 Gortex daemon 常驻）
-taskkill /F /IM rtk.exe >nul 2>&1
-taskkill /F /IM snip.exe >nul 2>&1
-
-rem 3. 确保旧主进程已退出
-if not "%PARENT_PID%"=="" (
-    taskkill /F /PID %PARENT_PID% >nul 2>&1
-)
-taskkill /F /IM code-Manager-rust.exe >nul 2>&1
-taskkill /F /IM code-Manager.exe >nul 2>&1
-ping -n 2 127.0.0.1 >nul
-
-rem 4. 备份现有程序（带 30 次重试）
-echo [%date% %time%] Backing up current target executable... >> "%LOG_FILE%"
-for /l %%i in (1,1,30) do (
-    if not exist "%TARGET%" goto :do_copy
-    move /y "%TARGET%" "%BACKUP%" >nul 2>&1
-    if not errorlevel 1 (
-        echo [%date% %time%] Original moved to backup successfully. >> "%LOG_FILE%"
-        goto :do_copy
-    )
-    ping -n 2 127.0.0.1 >nul
-)
-
-:do_copy
-echo [%date% %time%] Copying staged executable to target... >> "%LOG_FILE%"
-for /l %%i in (1,1,30) do (
-    copy /y "%STAGED%" "%TARGET%" >nul 2>&1
-    if not errorlevel 1 (
-        echo [%date% %time%] Copy succeeded. >> "%LOG_FILE%"
-        goto :replace_ok
-    )
-    ping -n 2 127.0.0.1 >nul
-)
-
-echo [%date% %time%] ERROR: Copy failed! Restoring backup... >> "%LOG_FILE%"
-if exist "%BACKUP%" move /y "%BACKUP%" "%TARGET%" >nul 2>&1
-goto :start_and_cleanup
-
-:replace_ok
-if exist "%BACKUP%" del /f /q "%BACKUP%" >nul 2>&1
-if exist "%STAGED%" del /f /q "%STAGED%" >nul 2>&1
-echo [%date% %time%] Replacement and cleanup completed. >> "%LOG_FILE%"
-
-:start_and_cleanup
-rem 5. 启动新版本程序
-echo [%date% %time%] Launching new target executable... >> "%LOG_FILE%"
-cd /d "%RELEASE_DIR%"
-start "" "%TARGET%"
-echo [%date% %time%] New target started. >> "%LOG_FILE%"
-
-rem 6. 自删除批处理脚本
-ping -n 2 127.0.0.1 >nul
-(goto) 2>nul & del "%~f0"
-"#,
-        target = current_exe.to_string_lossy(),
-        staged = staged_exe.to_string_lossy(),
-        pid = std::process::id(),
-        release_dir = release_dir.to_string_lossy(),
-        config_dir = config_dir.to_string_lossy(),
-        log_file = log_file.to_string_lossy(),
-        backup = backup_exe.to_string_lossy(),
+    let backup_exe = release_dir.join(format!(".code-manager-old-{}.exe", timestamp));
+    let bat_content = build_update_batch_script(
+        &current_exe,
+        &staged_exe,
+        &staging_dir,
+        &release_dir,
+        &backup_exe,
+        current_pid,
     );
 
-    let crlf_content = bat_content.replace("\r\n", "\n").replace('\n', "\r\n");
-    if let Err(e) = std::fs::write(&bat_path, crlf_content) {
-        let _ = std::fs::remove_file(&staged_exe);
-        return (
+    if let Err(e) = std::fs::write(&bat_path, bat_content) {
+        let _ = std::fs::remove_dir_all(&staging_dir);
+        return update_error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({
-                "accepted": false,
-                "success": false,
-                "message": format!("写入更新批处理脚本失败: {}", e)
-            })),
+            format!("写入更新批处理脚本失败: {}", e),
         );
     }
 
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x00000008;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200;
-
-        if let Err(e) = std::process::Command::new("cmd.exe")
-            .args(["/c", "start", "", "/min", &bat_path.to_string_lossy()])
-            .current_dir(&release_dir)
-            .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
-            .spawn()
-        {
-            let _ = std::fs::remove_file(&staged_exe);
-            let _ = std::fs::remove_file(&bat_path);
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({
-                    "accepted": false,
-                    "success": false,
-                    "message": format!("启动更新批处理失败: {}", e)
-                })),
-            );
-        }
+    if let Err(e) = spawn_foreground_update_cmd(&bat_path, &release_dir) {
+        let _ = std::fs::remove_dir_all(&staging_dir);
+        let _ = std::fs::remove_file(&bat_path);
+        return update_error_response(StatusCode::INTERNAL_SERVER_ERROR, e);
     }
 
-    // 触发安全停机
+    // 留出短窗口让 HTTP 响应返回前端，再触发主程序安全退出（Gortex daemon 与其他工具保持独立运行）
     let sender = state.shutdown_sender.clone();
     tokio::spawn(async move {
-        tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
+        tokio::time::sleep(tokio::time::Duration::from_millis(250)).await;
         let _ = sender.send(());
     });
 
@@ -527,7 +609,7 @@ ping -n 2 127.0.0.1 >nul
             "accepted": true,
             "success": true,
             "target_version": target_tag,
-            "message": format!("code-Manager {} 已成功下载并通过校验，正在重启...", target_tag)
+            "message": format!("code-Manager {} 已下载并通过校验，正在通过更新窗口替换并重启...", target_tag)
         })),
     )
 }
@@ -593,5 +675,63 @@ code-Manager-rust.exe
         "#;
         let hash = extract_sha256_for_asset(body, "code-Manager-rust.exe");
         assert_eq!(hash, Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string()));
+    }
+
+    #[test]
+    fn test_build_update_batch_script_only_kills_target_pid_and_uses_staging_dir() {
+        let release_dir = Path::new(r"C:\Tools\code-Manager");
+        let target_exe = release_dir.join("code-Manager-rust.exe");
+        let staging_dir = release_dir.join(".code-manager-staging-123");
+        let staged_exe = staging_dir.join("code-Manager-rust.exe");
+        let backup_exe = release_dir.join(".code-manager-old-123.exe");
+
+        let script = build_update_batch_script(
+            &target_exe,
+            &staged_exe,
+            &staging_dir,
+            release_dir,
+            &backup_exe,
+            4242,
+        );
+
+        assert!(script.contains("chcp 65001 >nul"));
+        assert!(script.contains(r#"set "TARGET_PID=4242""#));
+        assert!(script.contains("taskkill /F /PID %TARGET_PID%"));
+        assert!(script.contains(r#"del /f /q "%TARGET%""#));
+        assert!(script.contains(r#"move /y "%TARGET%" "%BACKUP%""#));
+        assert!(script.contains(r#"copy /y "%STAGED%" "%TARGET%""#));
+        assert!(script.contains(r#"start "" /D "%TARGET_DIR%" "%TARGET%""#));
+        assert!(script.contains("timeout /t 3 /nobreak"));
+        assert!(script.contains(r".code-manager-staging-123\code-Manager-rust.exe"));
+
+        let lower = script.to_ascii_lowercase();
+        assert!(!lower.contains("/im code-manager-rust.exe"));
+        assert!(!lower.contains("/im code-manager.exe"));
+        assert!(!lower.contains("rtk.exe"));
+        assert!(!lower.contains("snip.exe"));
+        assert!(!lower.contains("gortex"));
+    }
+
+    #[test]
+    fn test_cleanup_stale_update_artifacts_removes_old_files_and_dirs() {
+        let dir = std::env::temp_dir().join(format!(
+            "cm_update_cleanup_test_{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(1)
+        ));
+        let staging = dir.join(".code-manager-staging-100");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(staging.join("code-Manager-rust.exe"), b"MZ").unwrap();
+        std::fs::write(dir.join(".code-manager-update-100.bat"), b"@echo off").unwrap();
+        std::fs::write(dir.join(".code-manager-old-100.exe"), b"MZ").unwrap();
+        std::fs::write(dir.join("keep.txt"), b"ok").unwrap();
+
+        cleanup_stale_update_artifacts(&dir);
+
+        assert!(!staging.exists());
+        assert!(!dir.join(".code-manager-update-100.bat").exists());
+        assert!(!dir.join(".code-manager-old-100.exe").exists());
+        assert!(dir.join("keep.txt").is_file());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

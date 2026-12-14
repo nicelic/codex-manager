@@ -243,8 +243,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // progress.
     tokio::spawn(restore_llmtrim_if_requested(state.clone()));
 
-    // 后台异步刷新相关快捷方式图标指向当前可执行文件，并修复已激活工具的环境变量
+    // 后台异步刷新相关快捷方式图标指向当前可执行文件，清理历史更新残留，并修复已激活工具的环境变量
     tokio::task::spawn_blocking(|| {
+        if !api::application::check_is_dev_mode() {
+            if let Ok(exe) = std::env::current_exe() {
+                let clean = common::windows::strip_windows_verbatim_prefix(&exe);
+                if let Some(dir) = clean.parent() {
+                    api::application::cleanup_stale_update_artifacts(dir);
+                }
+            }
+        }
         common::windows::refresh_shortcut_icons();
         tools::rtk::RtkService::repair_installed_rtk_path();
     });
@@ -272,6 +280,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     info!("收到 Ctrl+C 中断信号，正在清理资源并优雅退出...");
                 }
             }
+
+            // 关闭专有代理监听与上游连接，避免阻塞主服务停机
+            if let Some(tx) = state.proxy_dedicated_cancel.write().await.take() {
+                let _ = tx.send(());
+            }
+            state.upstream_transport.close_all().await;
 
             // 清理系统托盘与任务栏图标
             if let Some(tray) = tray_handle {
