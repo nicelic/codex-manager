@@ -8,8 +8,9 @@ use tracing::{info, warn};
 
 use super::integrations::{
     enabled_gortex_prompt_doc_set, ensure_codex_global_limits_at_path,
-    global_mcp_entry_exists_at_path, gortex_builtin_prompt_body_for_docs, gortex_config_path,
-    gortex_cursor_rule_path, gortex_prompt_paths, prompt_markers_exist_at_path,
+    ensure_omp_global_limits_at_path, global_mcp_entry_exists_at_path,
+    gortex_builtin_prompt_body_for_docs, gortex_config_path, gortex_cursor_rule_path,
+    gortex_omp_watch_config_path, gortex_prompt_paths, prompt_markers_exist_at_path,
     update_codex_mcp_config_owned_at_path, update_json_mcp_config_owned_at_path,
     upsert_gortex_prompt, GORTEX_AGENTS,
 };
@@ -1269,12 +1270,14 @@ pub fn reconcile_gortex_workspaces(default_workspace: &str) -> Result<(), String
 }
 
 static LAST_CODEX_CONFIG_MOD: Mutex<Option<(SystemTime, u64)>> = Mutex::new(None);
+static LAST_OMP_CONFIG_MOD: Mutex<Option<(SystemTime, u64)>> = Mutex::new(None);
+static LAST_OMP_CONFIG_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
 
-/// Low-overhead check and enforcement for Codex global config limits (`config.toml`).
-/// Short-circuits on unchanged `(mtime, len)` or absent file with zero file reads/writes.
-pub fn reconcile_codex_global_limits_at_path(
+fn reconcile_global_limits_at_path(
     path: &Path,
     snapshot: &Mutex<Option<(SystemTime, u64)>>,
+    label: &str,
+    ensure_fn: fn(&Path) -> Result<bool, String>,
 ) -> Result<bool, String> {
     let meta = match fs::metadata(path) {
         Ok(m) if m.is_file() => m,
@@ -1288,7 +1291,8 @@ pub fn reconcile_codex_global_limits_at_path(
         }
         Err(e) => {
             return Err(format!(
-                "Failed to stat Codex config {}: {}",
+                "Failed to stat {} config {}: {}",
+                label,
                 path.display(),
                 e
             ));
@@ -1305,7 +1309,7 @@ pub fn reconcile_codex_global_limits_at_path(
         }
     }
 
-    let changed = ensure_codex_global_limits_at_path(path)?;
+    let changed = ensure_fn(path)?;
 
     if let Ok(after_meta) = fs::metadata(path) {
         if let Ok(after_mtime) = after_meta.modified() {
@@ -1317,11 +1321,50 @@ pub fn reconcile_codex_global_limits_at_path(
     Ok(changed)
 }
 
+/// Low-overhead check and enforcement for Codex global config limits (`config.toml`).
+/// Short-circuits on unchanged `(mtime, len)` or absent file with zero file reads/writes.
+pub fn reconcile_codex_global_limits_at_path(
+    path: &Path,
+    snapshot: &Mutex<Option<(SystemTime, u64)>>,
+) -> Result<bool, String> {
+    reconcile_global_limits_at_path(path, snapshot, "Codex", ensure_codex_global_limits_at_path)
+}
+
 pub fn reconcile_codex_global_limits() -> Result<bool, String> {
     let Some(path) = gortex_config_path("codex") else {
         return Ok(false);
     };
     reconcile_codex_global_limits_at_path(&path, &LAST_CODEX_CONFIG_MOD)
+}
+
+/// Low-overhead check and enforcement for `omp` global config limits (`config.yml` / `config.yaml`).
+/// Short-circuits on unchanged `(mtime, len)` or absent file with zero file reads/writes.
+pub fn reconcile_omp_global_limits_at_path(
+    path: &Path,
+    snapshot: &Mutex<Option<(SystemTime, u64)>>,
+) -> Result<bool, String> {
+    reconcile_global_limits_at_path(path, snapshot, "OMP", ensure_omp_global_limits_at_path)
+}
+
+pub fn reconcile_omp_global_limits() -> Result<bool, String> {
+    let path = gortex_omp_watch_config_path();
+    let path_changed = {
+        let mut prev_path = LAST_OMP_CONFIG_PATH
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if prev_path.as_ref() != Some(&path) {
+            *prev_path = Some(path.clone());
+            true
+        } else {
+            false
+        }
+    };
+    if path_changed {
+        *LAST_OMP_CONFIG_MOD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+    reconcile_omp_global_limits_at_path(&path, &LAST_OMP_CONFIG_MOD)
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -1678,12 +1721,20 @@ pub fn start_gortex_watch_enforcer() {
         Err(e) => warn!("Codex 全局配置文件启动检测失败: {}", e),
     }
 
+    match reconcile_omp_global_limits() {
+        Ok(true) => {
+            info!("OMP 全局配置文件启动检测：已补充或更新输出上限 (outputMaxColumns=51200/0, artifactSpillThreshold=100 KB)。");
+        }
+        Ok(false) => {}
+        Err(e) => warn!("OMP 全局配置文件启动检测失败: {}", e),
+    }
+
     if GortexService::has_any_patrol_target() {
         let _ = reconcile_mcp_patrol_once();
         info!("已启动按项独立配置的 Gortex 平台与项目级 MCP 低耗能巡检。");
     } else {
         clear_mcp_patrol_snapshots();
-        info!("暂无开启的 Gortex 平台或项目级 MCP 开关，已跳过巡检（仅保留 Codex 参数监测）。");
+        info!("暂无开启的 Gortex 平台或项目级 MCP 开关，已跳过巡检（仅保留 Codex / OMP 参数监测）。");
     }
 
     // 2. 统一低耗能后台巡检循环（有进行中 track/untrack 任务时 2 秒快速确认，平时 5 秒基于 stat 零开销休眠）
@@ -1701,11 +1752,19 @@ pub fn start_gortex_watch_enforcer() {
                 continue;
             }
 
-            // (a) 独立巡检 Codex 全局两个限额参数（不受 MCP 开关影响）
+            // (a) 独立巡检 Codex 与 OMP 全局输出限额参数（不受 MCP 开关影响）
             match reconcile_codex_global_limits() {
                 Ok(true) => info!("Codex 全局配置文件大小限制已自动恢复或补齐 (100 KiB)。"),
                 Ok(false) => {}
                 Err(e) => warn!("Codex 全局配置文件监测修复失败: {}", e),
+            }
+
+            match reconcile_omp_global_limits() {
+                Ok(true) => {
+                    info!("OMP 全局配置文件输出上限已自动恢复或补齐 (outputMaxColumns=51200/0, artifactSpillThreshold=100 KB)。");
+                }
+                Ok(false) => {}
+                Err(e) => warn!("OMP 全局配置文件监测修复失败: {}", e),
             }
 
             // (b) 仅当 config.yaml / projects.json / Gortex config.yaml 文件元数据变更时才协调工作区映射

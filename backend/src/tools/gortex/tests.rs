@@ -3207,5 +3207,296 @@ projects:
         assert!(prompt_block_matches_head_tail(&shifted_block, &expected_block));
         assert!(!prompt_block_matches_head_tail("tampered text", &expected_block));
     }
+
+    #[test]
+    fn test_omp_global_limits_skips_when_config_missing() {
+        use crate::tools::gortex::integrations::ensure_omp_global_limits_at_path;
+
+        let base = std::env::temp_dir().join(format!(
+            "gortex_omp_missing_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let missing_cfg = base.join(".omp").join("agent").join("config.yml");
+
+        let changed =
+            ensure_omp_global_limits_at_path(&missing_cfg).expect("missing skips cleanly");
+        assert!(!changed);
+        assert!(!missing_cfg.exists());
+        assert!(!base.join(".omp").exists());
+    }
+
+    #[test]
+    fn test_omp_global_limits_inserts_tools_section_and_is_idempotent() {
+        use crate::tools::gortex::integrations::{
+            ensure_omp_global_limits_at_path, OMP_GLOBAL_ARTIFACT_SPILL_THRESHOLD_KB,
+            OMP_GLOBAL_OUTPUT_MAX_COLUMNS,
+        };
+
+        let base = std::env::temp_dir().join(format!(
+            "gortex_omp_insert_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let cfg = base.join("config.yml");
+
+        let initial = concat!(
+            "# OMP user config\n",
+            "symbolPreset: unicode\n",
+            "theme:\n",
+            "  dark: titanium\n",
+            "memory:\n",
+            "  backend: mnemopi\n"
+        );
+        std::fs::write(&cfg, initial).unwrap();
+
+        let changed = ensure_omp_global_limits_at_path(&cfg).expect("insert omp limits");
+        assert!(changed);
+
+        let updated = std::fs::read_to_string(&cfg).unwrap();
+        assert!(updated.contains("# OMP user config"));
+        let parsed: serde_yaml::Value =
+            serde_yaml::from_str(&updated).expect("valid YAML after insert");
+        assert_eq!(
+            parsed["tools"]["outputMaxColumns"].as_u64(),
+            Some(OMP_GLOBAL_OUTPUT_MAX_COLUMNS)
+        );
+        assert_eq!(
+            parsed["tools"]["artifactSpillThreshold"].as_u64(),
+            Some(OMP_GLOBAL_ARTIFACT_SPILL_THRESHOLD_KB)
+        );
+        assert_eq!(parsed["memory"]["backend"].as_str(), Some("mnemopi"));
+
+        let changed_again = ensure_omp_global_limits_at_path(&cfg).expect("idempotent");
+        assert!(!changed_again);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_omp_global_limits_preserves_zero_and_corrects_other_values() {
+        use crate::tools::gortex::integrations::{
+            ensure_omp_global_limits_at_path, OMP_GLOBAL_ARTIFACT_SPILL_THRESHOLD_KB,
+            OMP_GLOBAL_OUTPUT_MAX_COLUMNS,
+        };
+
+        let base = std::env::temp_dir().join(format!(
+            "gortex_omp_zero_and_fix_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let cfg = base.join("config.yml");
+
+        // 1. outputMaxColumns = 0 must be preserved while fixing artifactSpillThreshold = 50 -> 100
+        std::fs::write(
+            &cfg,
+            "tools:\n  outputMaxColumns: 0\n  artifactSpillThreshold: 50\n  readLineNumbers: true\n",
+        )
+        .unwrap();
+        assert!(ensure_omp_global_limits_at_path(&cfg).unwrap());
+        let parsed: serde_yaml::Value =
+            serde_yaml::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(parsed["tools"]["outputMaxColumns"].as_u64(), Some(0));
+        assert_eq!(
+            parsed["tools"]["artifactSpillThreshold"].as_u64(),
+            Some(OMP_GLOBAL_ARTIFACT_SPILL_THRESHOLD_KB)
+        );
+        assert_eq!(parsed["tools"]["readLineNumbers"].as_bool(), Some(true));
+        // Next run is a no-op with 0 still preserved.
+        assert!(!ensure_omp_global_limits_at_path(&cfg).unwrap());
+
+        // 2. Non-zero / non-51200 values (768, 32768, quoted "0", negative -1) -> corrected to 51200
+        for bad_col in ["768", "32768", "\"0\"", "-1"] {
+            std::fs::write(
+                &cfg,
+                format!("tools:\n  outputMaxColumns: {}\n  artifactSpillThreshold: 100\n", bad_col),
+            )
+            .unwrap();
+            assert!(
+                ensure_omp_global_limits_at_path(&cfg).unwrap(),
+                "bad outputMaxColumns={bad_col} should be corrected"
+            );
+            let p: serde_yaml::Value =
+                serde_yaml::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+            assert_eq!(
+                p["tools"]["outputMaxColumns"].as_u64(),
+                Some(OMP_GLOBAL_OUTPUT_MAX_COLUMNS),
+                "bad_col={bad_col} must normalize to 51200"
+            );
+            assert_eq!(
+                p["tools"]["artifactSpillThreshold"].as_u64(),
+                Some(OMP_GLOBAL_ARTIFACT_SPILL_THRESHOLD_KB)
+            );
+        }
+
+        // 3. String "100kb" / 102400 -> corrected to integer 100
+        for bad_spill in ["\"100kb\"", "102400", "200"] {
+            std::fs::write(
+                &cfg,
+                format!("tools:\n  outputMaxColumns: 51200\n  artifactSpillThreshold: {}\n", bad_spill),
+            )
+            .unwrap();
+            assert!(
+                ensure_omp_global_limits_at_path(&cfg).unwrap(),
+                "bad artifactSpillThreshold={bad_spill} should be corrected"
+            );
+            let p: serde_yaml::Value =
+                serde_yaml::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+            assert_eq!(
+                p["tools"]["artifactSpillThreshold"].as_u64(),
+                Some(OMP_GLOBAL_ARTIFACT_SPILL_THRESHOLD_KB)
+            );
+        }
+
+        // 4. Flow-style `tools: { ... }` is cleanly upgraded while keeping sibling options
+        std::fs::write(
+            &cfg,
+            "symbolPreset: unicode\ntools: { readLineNumbers: true, outputMaxColumns: 768 }\n",
+        )
+        .unwrap();
+        assert!(ensure_omp_global_limits_at_path(&cfg).unwrap());
+        let p: serde_yaml::Value =
+            serde_yaml::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(p["symbolPreset"].as_str(), Some("unicode"));
+        assert_eq!(p["tools"]["readLineNumbers"].as_bool(), Some(true));
+        assert_eq!(
+            p["tools"]["outputMaxColumns"].as_u64(),
+            Some(OMP_GLOBAL_OUTPUT_MAX_COLUMNS)
+        );
+        assert_eq!(
+            p["tools"]["artifactSpillThreshold"].as_u64(),
+            Some(OMP_GLOBAL_ARTIFACT_SPILL_THRESHOLD_KB)
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_omp_global_limits_preserves_bom_crlf_comments_and_nested_keys() {
+        use crate::tools::gortex::integrations::{
+            ensure_omp_global_limits_at_path, OMP_GLOBAL_ARTIFACT_SPILL_THRESHOLD_KB,
+            OMP_GLOBAL_OUTPUT_MAX_COLUMNS,
+        };
+
+        let base = std::env::temp_dir().join(format!(
+            "gortex_omp_bom_crlf_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let cfg = base.join("config.yml");
+
+        let initial = concat!(
+            "\u{feff}# Top header comment\r\n",
+            "tools:\r\n",
+            "  outputMaxColumns: 768 # keep this comment\r\n",
+            "  webSearch:\r\n",
+            "    maxResults: 5\r\n",
+            "\r\n",
+            "memory:\r\n",
+            "  backend: mnemopi\r\n"
+        );
+        std::fs::write(&cfg, initial).unwrap();
+
+        assert!(ensure_omp_global_limits_at_path(&cfg).unwrap());
+        let updated = std::fs::read_to_string(&cfg).unwrap();
+        assert!(updated.starts_with('\u{feff}'), "BOM should be preserved");
+        assert!(
+            updated.contains("\r\n") && !updated.replace("\r\n", "").contains('\n'),
+            "CRLF line endings should be preserved"
+        );
+        assert!(updated.contains("# Top header comment"));
+        assert!(updated.contains("# keep this comment"));
+
+        let parsed: serde_yaml::Value =
+            serde_yaml::from_str(updated.trim_start_matches('\u{feff}')).unwrap();
+        assert_eq!(
+            parsed["tools"]["outputMaxColumns"].as_u64(),
+            Some(OMP_GLOBAL_OUTPUT_MAX_COLUMNS)
+        );
+        assert_eq!(
+            parsed["tools"]["artifactSpillThreshold"].as_u64(),
+            Some(OMP_GLOBAL_ARTIFACT_SPILL_THRESHOLD_KB)
+        );
+        assert_eq!(parsed["tools"]["webSearch"]["maxResults"].as_u64(), Some(5));
+        assert_eq!(parsed["memory"]["backend"].as_str(), Some("mnemopi"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_reconcile_omp_global_limits_monitors_and_restores_with_snapshot() {
+        use crate::tools::gortex::integrations::{
+            OMP_GLOBAL_ARTIFACT_SPILL_THRESHOLD_KB, OMP_GLOBAL_OUTPUT_MAX_COLUMNS,
+        };
+        use std::sync::Mutex;
+        use std::time::SystemTime;
+
+        let base = std::env::temp_dir().join(format!(
+            "gortex_omp_reconcile_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let cfg = base.join("config.yml");
+        let snapshot: Mutex<Option<(SystemTime, u64)>> = Mutex::new(None);
+
+        // 1. Missing file -> skips cleanly, snapshot stays None
+        assert!(!reconcile_omp_global_limits_at_path(&cfg, &snapshot).unwrap());
+        assert!(snapshot.lock().unwrap().is_none());
+        assert!(!cfg.exists());
+
+        // 2. File appears without limits -> populated (51200, 100) and snapshot cached
+        std::fs::write(&cfg, "symbolPreset: unicode\n").unwrap();
+        assert!(reconcile_omp_global_limits_at_path(&cfg, &snapshot).unwrap());
+        assert!(snapshot.lock().unwrap().is_some());
+
+        // 3. Unchanged -> short-circuits cleanly
+        assert!(!reconcile_omp_global_limits_at_path(&cfg, &snapshot).unwrap());
+
+        // 4. External modification changes outputMaxColumns to 0 (valid) with artifactSpillThreshold=100 -> keeps 0
+        std::fs::write(
+            &cfg,
+            "symbolPreset: unicode\ntools:\n  outputMaxColumns: 0\n  artifactSpillThreshold: 100\n",
+        )
+        .unwrap();
+        assert!(!reconcile_omp_global_limits_at_path(&cfg, &snapshot).unwrap());
+        let kept_zero: serde_yaml::Value =
+            serde_yaml::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(kept_zero["tools"]["outputMaxColumns"].as_u64(), Some(0));
+
+        // 5. External modification sets disallowed value -> auto-restored to 51200 & 100
+        std::fs::write(
+            &cfg,
+            "symbolPreset: unicode\ntools:\n  outputMaxColumns: 768\n  artifactSpillThreshold: 50\n",
+        )
+        .unwrap();
+        assert!(reconcile_omp_global_limits_at_path(&cfg, &snapshot).unwrap());
+        let restored: serde_yaml::Value =
+            serde_yaml::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(
+            restored["tools"]["outputMaxColumns"].as_u64(),
+            Some(OMP_GLOBAL_OUTPUT_MAX_COLUMNS)
+        );
+        assert_eq!(
+            restored["tools"]["artifactSpillThreshold"].as_u64(),
+            Some(OMP_GLOBAL_ARTIFACT_SPILL_THRESHOLD_KB)
+        );
+
+        // 6. External deletion -> does not recreate, clears snapshot
+        std::fs::remove_file(&cfg).unwrap();
+        assert!(!reconcile_omp_global_limits_at_path(&cfg, &snapshot).unwrap());
+        assert!(!cfg.exists());
+        assert!(snapshot.lock().unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
 

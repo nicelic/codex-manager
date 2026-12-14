@@ -2601,3 +2601,616 @@ pub fn ensure_codex_global_limits() -> Result<bool, String> {
     };
     ensure_codex_global_limits_at_path(&path)
 }
+
+pub const OMP_GLOBAL_OUTPUT_MAX_COLUMNS: u64 = 51_200;
+pub const OMP_GLOBAL_ARTIFACT_SPILL_THRESHOLD_KB: u64 = 100;
+
+const OMP_CONFIG_CANDIDATES: &[&str] = &["config.yml", "config.yaml"];
+const OMP_OUTPUT_MAX_COLUMNS_KEY: &str = "outputMaxColumns";
+const OMP_ARTIFACT_SPILL_THRESHOLD_KEY: &str = "artifactSpillThreshold";
+
+static OMP_GLOBAL_CONFIG_WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+fn is_valid_omp_profile_name(name: &str) -> bool {
+    if name.is_empty()
+        || name == "default"
+        || name == "."
+        || name == ".."
+        || name.ends_with('.')
+        || name.len() > 64
+    {
+        return false;
+    }
+    let bytes = name.as_bytes();
+    if !matches!(bytes[0], b'a'..=b'z' | b'0'..=b'9') {
+        return false;
+    }
+    if !bytes
+        .iter()
+        .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
+    {
+        return false;
+    }
+    let stem = name.split('.').next().unwrap_or(name);
+    let upper = stem.to_ascii_uppercase();
+    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+        return false;
+    }
+    if (upper.starts_with("COM") || upper.starts_with("LPT"))
+        && upper.len() == 4
+        && upper.as_bytes()[3].is_ascii_digit()
+    {
+        return false;
+    }
+    true
+}
+
+fn omp_active_profile_name() -> Option<String> {
+    let raw = match std::env::var("OMP_PROFILE") {
+        Ok(val) => Some(val),
+        Err(_) => std::env::var("PI_PROFILE").ok(),
+    }?;
+    let trimmed = raw.trim();
+    if is_valid_omp_profile_name(trimmed) {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+/// Resolves the active `omp` agent directory (`~/.omp/agent`, active profile, or `PI_CODING_AGENT_DIR`).
+pub fn gortex_omp_agent_dir() -> PathBuf {
+    if let Some(profile) = omp_active_profile_name() {
+        return get_user_profile_dir()
+            .join(".omp")
+            .join("profiles")
+            .join(profile)
+            .join("agent");
+    }
+    if let Some(override_dir) = gortex_absolute_env_path("PI_CODING_AGENT_DIR") {
+        return override_dir;
+    }
+    get_user_profile_dir().join(".omp").join("agent")
+}
+
+/// Returns the existing `omp` config file (`config.yml` or `config.yaml`) if present on disk.
+pub fn gortex_omp_config_path() -> Option<PathBuf> {
+    let agent_dir = gortex_omp_agent_dir();
+    OMP_CONFIG_CANDIDATES
+        .iter()
+        .map(|name| agent_dir.join(name))
+        .find(|p| p.is_file())
+}
+
+/// Returns the existing `omp` config file path, or the canonical `config.yml` path for stat checks.
+pub fn gortex_omp_watch_config_path() -> PathBuf {
+    gortex_omp_config_path().unwrap_or_else(|| gortex_omp_agent_dir().join(OMP_CONFIG_CANDIDATES[0]))
+}
+
+fn omp_tools_compliance(doc: &serde_yaml::Value) -> (bool, bool, bool) {
+    let tools_map = doc
+        .as_mapping()
+        .and_then(|m| m.get(serde_yaml::Value::String("tools".to_string())))
+        .and_then(|v| v.as_mapping());
+    let max_col_val = tools_map
+        .and_then(|t| t.get(serde_yaml::Value::String(OMP_OUTPUT_MAX_COLUMNS_KEY.to_string())))
+        .and_then(|v| v.as_u64());
+    let max_col_is_zero = max_col_val == Some(0);
+    let max_col_ok = max_col_is_zero || max_col_val == Some(OMP_GLOBAL_OUTPUT_MAX_COLUMNS);
+    let spill_ok = tools_map
+        .and_then(|t| {
+            t.get(serde_yaml::Value::String(
+                OMP_ARTIFACT_SPILL_THRESHOLD_KEY.to_string(),
+            ))
+        })
+        .and_then(|v| v.as_u64())
+        == Some(OMP_GLOBAL_ARTIFACT_SPILL_THRESHOLD_KB);
+    (max_col_ok, max_col_is_zero, spill_ok)
+}
+
+fn yaml_strip_comment_outside_strings(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match b {
+            b'\'' => in_single = true,
+            b'"' => in_double = true,
+            b'#' if idx == 0 || bytes[idx - 1].is_ascii_whitespace() => {
+                return &line[..idx];
+            }
+            _ => {}
+        }
+    }
+    line
+}
+
+fn yaml_unquote_key(raw: &str) -> &str {
+    let s = raw.trim();
+    if s.len() >= 2
+        && ((s.starts_with('"') && s.ends_with('"'))
+            || (s.starts_with('\'') && s.ends_with('\'')))
+    {
+        &s[1..s.len() - 1]
+    } else {
+        s
+    }
+}
+
+fn yaml_split_mapping_entry(line_no_comment: &str) -> Option<(&str, &str)> {
+    let bytes = line_no_comment.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match b {
+            b'\'' => in_single = true,
+            b'"' => in_double = true,
+            b':' => {
+                let next_is_sep = idx + 1 == bytes.len() || bytes[idx + 1].is_ascii_whitespace();
+                if next_is_sep {
+                    let key = yaml_unquote_key(&line_no_comment[..idx]);
+                    if !key.is_empty() {
+                        return Some((key, line_no_comment[idx + 1..].trim()));
+                    }
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn yaml_leading_spaces(line: &str) -> usize {
+    line.bytes().take_while(|&b| b == b' ').count()
+}
+
+fn yaml_format_key_value_line(
+    indent: &str,
+    key: &str,
+    value: &str,
+    orig_line: &str,
+    no_comment_raw: &str,
+) -> String {
+    let comment_suffix = &orig_line[no_comment_raw.len()..];
+    if comment_suffix.is_empty() {
+        format!("{}{}: {}", indent, key, value)
+    } else {
+        let trailing_ws = &no_comment_raw[no_comment_raw.trim_end().len()..];
+        let sep = if trailing_ws.is_empty() {
+            " "
+        } else {
+            trailing_ws
+        };
+        format!("{}{}: {}{}{}", indent, key, value, sep, comment_suffix)
+    }
+}
+
+fn yaml_flow_brace_delta(no_comment: &str) -> isize {
+    let bytes = no_comment.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut delta: isize = 0;
+    for &b in bytes {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match b {
+            b'\'' => in_single = true,
+            b'"' => in_double = true,
+            b'{' => delta += 1,
+            b'}' => delta -= 1,
+            _ => {}
+        }
+    }
+    delta
+}
+
+fn render_omp_tools_replacement_block(
+    doc: &serde_yaml::Value,
+    keep_zero: bool,
+) -> Result<Vec<String>, String> {
+    let mut tools_map = doc
+        .as_mapping()
+        .and_then(|m| m.get(serde_yaml::Value::String("tools".to_string())))
+        .and_then(|v| v.as_mapping())
+        .cloned()
+        .unwrap_or_default();
+
+    let desired_col = if keep_zero {
+        0
+    } else {
+        OMP_GLOBAL_OUTPUT_MAX_COLUMNS
+    };
+    tools_map.insert(
+        serde_yaml::Value::String(OMP_OUTPUT_MAX_COLUMNS_KEY.to_string()),
+        serde_yaml::Value::Number(desired_col.into()),
+    );
+    tools_map.insert(
+        serde_yaml::Value::String(OMP_ARTIFACT_SPILL_THRESHOLD_KEY.to_string()),
+        serde_yaml::Value::Number(OMP_GLOBAL_ARTIFACT_SPILL_THRESHOLD_KB.into()),
+    );
+
+    let serialized = serde_yaml::to_string(&serde_yaml::Value::Mapping(tools_map))
+        .map_err(|e| format!("序列化 omp tools 配置失败: {}", e))?;
+    let mut out = vec!["tools:".to_string()];
+    for line in serialized.lines() {
+        let trimmed = line.trim();
+        if trimmed == "---" || trimmed == "..." || line.is_empty() {
+            continue;
+        }
+        out.push(format!("  {}", line));
+    }
+    Ok(out)
+}
+
+fn patch_omp_tools_yaml(
+    body: &str,
+    doc: &serde_yaml::Value,
+    line_ending: &str,
+    had_trailing_newline: bool,
+) -> Result<Option<String>, String> {
+    if !matches!(doc, serde_yaml::Value::Null | serde_yaml::Value::Mapping(_)) {
+        return Err("omp config.yml 根节点不是 YAML mapping，已跳过修改".to_string());
+    }
+
+    let (max_col_ok, max_col_is_zero, spill_ok) = omp_tools_compliance(doc);
+    if max_col_ok && spill_ok {
+        return Ok(None);
+    }
+
+    let expected_col_str = if max_col_is_zero {
+        "0".to_string()
+    } else {
+        OMP_GLOBAL_OUTPUT_MAX_COLUMNS.to_string()
+    };
+    let expected_spill_str = OMP_GLOBAL_ARTIFACT_SPILL_THRESHOLD_KB.to_string();
+
+    let source_lines: Vec<String> = body.lines().map(|l| l.to_string()).collect();
+
+    // Locate top-level `tools:` line (column 0, skipping document markers and non-mapping lines).
+    let tools_line_idx = source_lines.iter().position(|line| {
+        let no_comment_raw = yaml_strip_comment_outside_strings(line);
+        let no_comment_trimmed = no_comment_raw.trim();
+        if no_comment_trimmed.is_empty()
+            || no_comment_trimmed == "---"
+            || no_comment_trimmed == "..."
+            || yaml_leading_spaces(line) != 0
+            || line.starts_with('\t')
+            || line.starts_with('-')
+        {
+            return false;
+        }
+        yaml_split_mapping_entry(no_comment_raw)
+            .is_some_and(|(key, _)| key == "tools")
+    });
+
+    let mut out_lines: Vec<String>;
+    let mut appended_new_lines = false;
+
+    if let Some(tools_idx) = tools_line_idx {
+        let tools_no_comment = yaml_strip_comment_outside_strings(&source_lines[tools_idx]);
+        let (_, inline_rest) = yaml_split_mapping_entry(tools_no_comment)
+            .ok_or_else(|| "无法解析 omp config.yml 中的 tools 节点".to_string())?;
+
+        // Find exclusive end of `tools:` section (stops at next col-0 content or document marker).
+        let mut section_end = tools_idx + 1;
+        let mut brace_balance = yaml_flow_brace_delta(inline_rest);
+        while section_end < source_lines.len() {
+            let line = &source_lines[section_end];
+            let nc_raw = yaml_strip_comment_outside_strings(line);
+            let nc_trim = nc_raw.trim();
+            if brace_balance > 0 {
+                brace_balance += yaml_flow_brace_delta(nc_trim);
+                section_end += 1;
+                continue;
+            }
+            if nc_trim == "---" || nc_trim == "..." {
+                break;
+            }
+            if !nc_trim.is_empty() && yaml_leading_spaces(line) == 0 && !line.starts_with('-') {
+                break;
+            }
+            section_end += 1;
+        }
+
+        out_lines = source_lines[..tools_idx].to_vec();
+
+        if inline_rest.is_empty() && doc
+            .as_mapping()
+            .and_then(|m| m.get(serde_yaml::Value::String("tools".to_string())))
+            .is_some_and(|v| v.is_mapping())
+        {
+            // Block mapping `tools:` — patch in-place preserving sibling keys, comments & indentation.
+            let header_line = &source_lines[tools_idx];
+            out_lines.push(header_line.clone());
+
+            // Separate trailing blank/comment lines before the next top-level key so missing keys are
+            // inserted before the section gap.
+            let mut body_end = section_end;
+            while body_end > tools_idx + 1
+                && yaml_strip_comment_outside_strings(&source_lines[body_end - 1])
+                    .trim()
+                    .is_empty()
+            {
+                body_end -= 1;
+            }
+
+            let child_indent_len = source_lines[tools_idx + 1..body_end]
+                .iter()
+                .filter_map(|line| {
+                    let nc = yaml_strip_comment_outside_strings(line).trim();
+                    if nc.is_empty() {
+                        None
+                    } else {
+                        Some(yaml_leading_spaces(line))
+                    }
+                })
+                .filter(|&indent| indent > 0)
+                .min()
+                .unwrap_or(2);
+            let child_indent = " ".repeat(child_indent_len);
+
+            let mut seen_col = false;
+            let mut seen_spill = false;
+            let mut idx = tools_idx + 1;
+
+            while idx < body_end {
+                let line = &source_lines[idx];
+                let nc_raw = yaml_strip_comment_outside_strings(line);
+                let nc_trim = nc_raw.trim();
+                let indent_len = yaml_leading_spaces(line);
+
+                if !nc_trim.is_empty() && indent_len == child_indent_len {
+                    if let Some((key, val_rest)) = yaml_split_mapping_entry(&nc_raw[indent_len..]) {
+                        let target_meta = if key == OMP_OUTPUT_MAX_COLUMNS_KEY {
+                            Some((&mut seen_col, expected_col_str.as_str(), max_col_ok))
+                        } else if key == OMP_ARTIFACT_SPILL_THRESHOLD_KEY {
+                            Some((&mut seen_spill, expected_spill_str.as_str(), spill_ok))
+                        } else {
+                            None
+                        };
+
+                        if let Some((seen_flag, expected_val, already_ok)) = target_meta {
+                            // Consume any multi-line nested scalar/collection under this key so we
+                            // never leave orphan lines when correcting a malformed/nested value.
+                            let mut entry_end = idx + 1;
+                            if val_rest.is_empty() || yaml_flow_brace_delta(val_rest) > 0 {
+                                let mut nested_brace = yaml_flow_brace_delta(val_rest);
+                                while entry_end < body_end {
+                                    let sub = &source_lines[entry_end];
+                                    let sub_nc = yaml_strip_comment_outside_strings(sub).trim();
+                                    if nested_brace > 0 {
+                                        nested_brace += yaml_flow_brace_delta(sub_nc);
+                                        entry_end += 1;
+                                        continue;
+                                    }
+                                    if sub_nc.is_empty() || yaml_leading_spaces(sub) > child_indent_len {
+                                        entry_end += 1;
+                                        continue;
+                                    }
+                                    break;
+                                }
+                                // Do not consume trailing blank lines right after a normal single-line key.
+                                while entry_end > idx + 1
+                                    && source_lines[entry_end - 1].trim().is_empty()
+                                {
+                                    entry_end -= 1;
+                                }
+                            }
+
+                            if !*seen_flag {
+                                *seen_flag = true;
+                                if already_ok && entry_end == idx + 1 {
+                                    out_lines.push(line.clone());
+                                } else {
+                                    out_lines.push(yaml_format_key_value_line(
+                                        &child_indent,
+                                        key,
+                                        expected_val,
+                                        line,
+                                        nc_raw,
+                                    ));
+                                }
+                            }
+                            idx = entry_end;
+                            continue;
+                        }
+                    }
+                }
+
+                out_lines.push(line.clone());
+                idx += 1;
+            }
+
+            if !seen_col {
+                out_lines.push(format!(
+                    "{}{}: {}",
+                    child_indent, OMP_OUTPUT_MAX_COLUMNS_KEY, expected_col_str
+                ));
+                appended_new_lines = true;
+            }
+            if !seen_spill {
+                out_lines.push(format!(
+                    "{}{}: {}",
+                    child_indent, OMP_ARTIFACT_SPILL_THRESHOLD_KEY, expected_spill_str
+                ));
+                appended_new_lines = true;
+            }
+
+            out_lines.extend(source_lines[body_end..section_end].iter().cloned());
+        } else {
+            // `tools:` is empty (`tools:` / `tools: null`), flow (`tools: { ... }`), or invalid non-mapping.
+            let replacement_block = render_omp_tools_replacement_block(doc, max_col_is_zero)?;
+            out_lines.extend(replacement_block);
+            // Keep any trailing blank/comment separator lines between `tools` and the next section.
+            let mut trailing_start = section_end;
+            while trailing_start > tools_idx + 1
+                && yaml_strip_comment_outside_strings(&source_lines[trailing_start - 1])
+                    .trim()
+                    .is_empty()
+            {
+                trailing_start -= 1;
+            }
+            out_lines.extend(source_lines[trailing_start..section_end].iter().cloned());
+            appended_new_lines = true;
+        }
+
+        out_lines.extend(source_lines[section_end..].iter().cloned());
+    } else {
+        // No top-level `tools:` section — append cleanly before any trailing `...` document marker.
+        let doc_end_idx = source_lines
+            .iter()
+            .rposition(|line| !line.trim().is_empty())
+            .filter(|&idx| yaml_strip_comment_outside_strings(&source_lines[idx]).trim() == "...");
+        let insert_bound = doc_end_idx.unwrap_or(source_lines.len());
+        let insert_pos = source_lines[..insert_bound]
+            .iter()
+            .rposition(|l| !l.trim().is_empty())
+            .map(|idx| idx + 1)
+            .unwrap_or(0);
+
+        out_lines = source_lines[..insert_pos].to_vec();
+        out_lines.push("tools:".to_string());
+        out_lines.push(format!(
+            "  {}: {}",
+            OMP_OUTPUT_MAX_COLUMNS_KEY, expected_col_str
+        ));
+        out_lines.push(format!(
+            "  {}: {}",
+            OMP_ARTIFACT_SPILL_THRESHOLD_KEY, expected_spill_str
+        ));
+        out_lines.extend(source_lines[insert_pos..].iter().cloned());
+        appended_new_lines = true;
+    }
+
+    let mut new_body = out_lines.join(line_ending);
+    if !out_lines.is_empty() && (had_trailing_newline || appended_new_lines) {
+        new_body.push_str(line_ending);
+    }
+
+    if new_body == body {
+        return Ok(None);
+    }
+    Ok(Some(new_body))
+}
+
+/// Ensures `omp` tool output limits exist and match rules in `path` only when the file already exists:
+/// - `tools.outputMaxColumns`: allows `0` or `51200`; missing or other values are corrected to `51200`;
+/// - `tools.artifactSpillThreshold`: enforced to `100` (100 KB).
+pub fn ensure_omp_global_limits_at_path(path: &Path) -> Result<bool, String> {
+    let Ok(meta) = fs::metadata(path) else {
+        return Ok(false);
+    };
+    if !meta.is_file() {
+        return Ok(false);
+    }
+
+    let _omp_write_guard = OMP_GLOBAL_CONFIG_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
+    // Re-check inside lock in case the file was deleted concurrently.
+    let Ok(locked_meta) = fs::metadata(path) else {
+        return Ok(false);
+    };
+    if !locked_meta.is_file() {
+        return Ok(false);
+    }
+
+    let raw_content = fs::read_to_string(path)
+        .map_err(|e| format!("读取 omp config.yml 失败 ({}): {}", path.display(), e))?;
+    let has_bom = raw_content.starts_with('\u{feff}');
+    let body = if has_bom {
+        &raw_content['\u{feff}'.len_utf8()..]
+    } else {
+        raw_content.as_str()
+    };
+
+    let doc: serde_yaml::Value = serde_yaml::from_str(body)
+        .map_err(|e| format!("解析 omp config.yml 失败 ({}): {}", path.display(), e))?;
+    let line_ending = if body.contains("\r\n") { "\r\n" } else { "\n" };
+    let had_trailing_newline = body.ends_with('\n');
+
+    let Some(new_body) = patch_omp_tools_yaml(body, &doc, line_ending, had_trailing_newline)?
+    else {
+        return Ok(false);
+    };
+
+    // Sanity-verify the patched YAML before writing so malformed edits never reach disk.
+    let verified: serde_yaml::Value = serde_yaml::from_str(&new_body)
+        .map_err(|e| format!("生成的 omp config.yml 无效 ({}): {}", path.display(), e))?;
+    let (v_col_ok, _, v_spill_ok) = omp_tools_compliance(&verified);
+    if !v_col_ok || !v_spill_ok {
+        return Err(format!(
+            "校验更新后的 omp config.yml 限额失败 ({})",
+            path.display()
+        ));
+    }
+
+    let final_content = if has_bom {
+        format!("\u{feff}{}", new_body)
+    } else {
+        new_body
+    };
+
+    fs::write(path, final_content)
+        .map_err(|e| format!("写入 omp config.yml 全局上限失败 ({}): {}", path.display(), e))?;
+    Ok(true)
+}
+
+/// Checks and enforces `omp` output limits on `~/.omp/agent/config.yml` (`config.yaml`) when present.
+pub fn ensure_omp_global_limits() -> Result<bool, String> {
+    let Some(path) = gortex_omp_config_path() else {
+        return Ok(false);
+    };
+    ensure_omp_global_limits_at_path(&path)
+}
