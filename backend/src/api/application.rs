@@ -168,59 +168,130 @@ fn update_error_response(
     )
 }
 
-/// 清理历史更新残留的暂存目录、临时批处理与旧版重命名备份文件
-pub fn cleanup_stale_update_artifacts(release_dir: &Path) {
-    let entries = match std::fs::read_dir(release_dir) {
+/// 清理指定目录内历史更新残留的暂存目录、临时批处理与旧版重命名备份文件；
+/// 若仍有文件因被运行中进程锁定而未删掉，登记重启删除兜底并返回 true
+pub fn cleanup_stale_update_artifacts(dir: &Path) -> bool {
+    let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
-        Err(_) => return,
+        Err(_) => return false,
     };
+
+    let mut has_locked_leftovers = false;
 
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
         let path = entry.path();
 
-        if path.is_dir() && name.starts_with(".code-manager-staging-") {
-            let _ = std::fs::remove_dir_all(&path);
+        if path.is_dir()
+            && (name.starts_with(".code-manager-staging-") || name.starts_with("staging-"))
+        {
+            if std::fs::remove_dir_all(&path).is_err() && path.exists() {
+                has_locked_leftovers = true;
+            }
             continue;
         }
 
+        let is_temp_bat = (name.starts_with(".code-manager-update-")
+            || name.starts_with("code-manager-update-"))
+            && name.ends_with(".bat");
+        let is_old_exe = (name.starts_with(".code-manager-staged-")
+            || name.starts_with(".code-manager-old-")
+            || name == ".code-manager-backup.exe")
+            && name.ends_with(".exe");
+
         if path.is_file()
-            && ((name.starts_with(".code-manager-update-") && name.ends_with(".bat"))
-                || ((name.starts_with(".code-manager-staged-")
-                    || name.starts_with(".code-manager-old-")
-                    || name == ".code-manager-backup.exe")
-                    && name.ends_with(".exe")))
+            && (is_temp_bat || is_old_exe)
+            && std::fs::remove_file(&path).is_err()
+            && path.exists()
         {
-            let _ = std::fs::remove_file(&path);
+            let _ = crate::common::windows::schedule_delete_on_reboot(&path);
+            has_locked_leftovers = true;
         }
+    }
+
+    has_locked_leftovers
+}
+
+/// 清理程序目录及提权兜底暂存目录中的历史更新残留，返回是否仍有被占用的旧文件
+pub fn cleanup_all_stale_update_artifacts(release_dir: &Path) -> bool {
+    let mut leftovers = cleanup_stale_update_artifacts(release_dir);
+    let fallback_dir = fallback_staging_root();
+    if fallback_dir.is_dir() && cleanup_stale_update_artifacts(&fallback_dir) {
+        leftovers = true;
+    }
+    leftovers
+}
+
+fn fallback_staging_root() -> std::path::PathBuf {
+    crate::common::windows::get_local_app_data_dir()
+        .join("code-Manager")
+        .join("updates")
+}
+
+fn is_dir_writable(dir: &Path) -> bool {
+    let probe = dir.join(format!(
+        ".cm-write-probe-{}-{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_millis()
+    ));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(file) => {
+            drop(file);
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
     }
 }
 
-/// 生成前台 CMD 自更新脚本：仅按精确 PID 停掉 code-Manager-rust.exe 主程序，不触碰 Gortex 等其他进程
+/// 生成前台 CMD 自更新脚本：
+/// - 使用 System32 绝对路径，避免 PATH 异常误判进程退出
+/// - 仅按精确非桥接 PID 列表停止主程序，不触碰 gortex-bridge 与 gortex daemon
+/// - 支持先删后重命名兜底、复制替换、拉起新版与 3 秒自清理关闭
 pub fn build_update_batch_script(
     target_exe: &Path,
     staged_exe: &Path,
     staging_dir: &Path,
     release_dir: &Path,
     backup_exe: &Path,
-    target_pid: u32,
+    target_pids: &[u32],
 ) -> String {
     let config_dir = release_dir.join("config");
     let log_file = config_dir.join("code-Manager-update.log");
+    let pids_str = target_pids
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(" ");
 
     let script = format!(
         r#"@echo off
 chcp 65001 >nul
 
+set "SYS_ROOT=%SystemRoot%"
+if "%SYS_ROOT%"=="" set "SYS_ROOT=C:\Windows"
+set "SYS32=%SYS_ROOT%\System32"
+set "TASKLIST_EXE=%SYS32%\tasklist.exe"
+set "TASKKILL_EXE=%SYS32%\taskkill.exe"
+set "FINDSTR_EXE=%SYS32%\findstr.exe"
+set "PING_EXE=%SYS32%\ping.exe"
+set "TIMEOUT_EXE=%SYS32%\timeout.exe"
+set "POWERSHELL_EXE=%SYS32%\WindowsPowerShell\v1.0\powershell.exe"
+
 set "TARGET={target}"
 set "STAGED={staged}"
 set "STAGING_DIR={staging_dir}"
+set "PID_PROBE={staging_dir}\.pid-check.txt"
 set "TARGET_DIR={release_dir}"
 set "CONFIG_DIR={config_dir}"
 set "LOG_FILE={log_file}"
 set "BACKUP={backup}"
-set "TARGET_PID={pid}"
+set "TARGET_PIDS={pids}"
 
 if not exist "%CONFIG_DIR%" mkdir "%CONFIG_DIR%" >nul 2>&1
 echo ==================================================
@@ -229,35 +300,86 @@ echo ==================================================
 echo 目标目录: "%TARGET_DIR%"
 echo 目标程序: "%TARGET%"
 echo 下载文件: "%STAGED%"
-echo 目标进程 PID: %TARGET_PID%
+echo 待停止 PID: %TARGET_PIDS%
 echo.
-echo [%date% %time%] Update cmd started. Target="%TARGET%" Staged="%STAGED%" TargetPID=%TARGET_PID% >> "%LOG_FILE%"
+echo [%date% %time%] Update cmd started. Target="%TARGET%" Staged="%STAGED%" TargetPIDs="%TARGET_PIDS%" >> "%LOG_FILE%"
 
-rem 1. 等待 HTTP 响应发出并先尝试优雅清理托盘，随后仅按 PID 强停当前 code-Manager-rust.exe
-echo [1/4] 正在停止 code-Manager-rust.exe (PID: %TARGET_PID%)...
-ping -n 2 127.0.0.1 >nul
+rem 1. 等待 HTTP 响应返回并尝试优雅关闭托盘，随后仅按非桥接主网关 PID 列表强停
+echo [1/4] 正在停止 code-Manager-rust.exe (PID: %TARGET_PIDS%)...
+call :sleep_1s
 
+set "STOP_ERR=0"
+for %%p in (%TARGET_PIDS%) do call :stop_one_pid %%p
+if "%STOP_ERR%"=="1" goto :pid_stop_failed
+goto :all_pids_stopped
+
+:stop_one_pid
+set "CUR_PID=%~1"
 set /a WAIT_COUNT=0
 :wait_pid_loop
-tasklist /FI "PID eq %TARGET_PID%" /FO CSV /NH 2>nul | findstr /C:",\"%TARGET_PID%\"," >nul
-if errorlevel 1 goto :pid_stopped
-
-taskkill /F /PID %TARGET_PID% >nul 2>&1
+call :is_pid_alive "%CUR_PID%"
+if errorlevel 2 goto :pid_probe_unavailable
+if errorlevel 1 exit /b 0
+call :force_kill_pid "%CUR_PID%"
 set /a WAIT_COUNT+=1
-if %WAIT_COUNT% GEQ 20 goto :pid_stop_failed
-ping -n 2 127.0.0.1 >nul
+if %WAIT_COUNT% GEQ 20 goto :pid_one_timeout
+call :sleep_1s
 goto :wait_pid_loop
+
+:pid_one_timeout
+echo [错误] 无法停止进程 PID: %CUR_PID%
+echo [%date% %time%] ERROR: Failed to stop PID %CUR_PID%. >> "%LOG_FILE%"
+set "STOP_ERR=1"
+exit /b 1
+
+:pid_probe_unavailable
+echo [错误] 系统缺少进程查询工具，无法安全确认 PID: %CUR_PID% 是否退出。
+echo [%date% %time%] ERROR: Neither tasklist.exe nor powershell.exe available to probe PID %CUR_PID%. >> "%LOG_FILE%"
+set "STOP_ERR=1"
+exit /b 1
+
+:is_pid_alive
+set "CHECK_PID=%~1"
+if not exist "%TASKLIST_EXE%" goto :is_pid_alive_ps
+"%TASKLIST_EXE%" /FI "PID eq %CHECK_PID%" /FO CSV /NH > "%PID_PROBE%" 2>nul
+if errorlevel 1 goto :is_pid_alive_ps
+if not exist "%FINDSTR_EXE%" goto :is_pid_alive_ps
+"%FINDSTR_EXE%" /C:",\"%CHECK_PID%\"," "%PID_PROBE%" >nul 2>&1
+if errorlevel 1 goto :pid_not_in_csv
+if exist "%PID_PROBE%" del /f /q "%PID_PROBE%" >nul 2>&1
+exit /b 0
+
+:pid_not_in_csv
+if exist "%PID_PROBE%" del /f /q "%PID_PROBE%" >nul 2>&1
+exit /b 1
+
+:is_pid_alive_ps
+if exist "%PID_PROBE%" del /f /q "%PID_PROBE%" >nul 2>&1
+if not exist "%POWERSHELL_EXE%" exit /b 2
+"%POWERSHELL_EXE%" -NoLogo -NoProfile -NonInteractive -Command "if (Get-Process -Id %CHECK_PID% -ErrorAction SilentlyContinue) {{ exit 0 }} else {{ exit 1 }}" >nul 2>&1
+if errorlevel 1 exit /b 1
+exit /b 0
+
+:force_kill_pid
+set "KILL_PID=%~1"
+if exist "%TASKKILL_EXE%" "%TASKKILL_EXE%" /F /PID %KILL_PID% >nul 2>&1
+if not exist "%TASKKILL_EXE%" if exist "%POWERSHELL_EXE%" "%POWERSHELL_EXE%" -NoLogo -NoProfile -NonInteractive -Command "Stop-Process -Id %KILL_PID% -Force -ErrorAction SilentlyContinue" >nul 2>&1
+exit /b 0
+
+:sleep_1s
+if exist "%PING_EXE%" "%PING_EXE%" -n 2 127.0.0.1 >nul 2>&1 & exit /b 0
+if exist "%TIMEOUT_EXE%" "%TIMEOUT_EXE%" /t 1 /nobreak >nul 2>&1 & exit /b 0
+exit /b 0
 
 :pid_stop_failed
 echo [错误] 无法停止 code-Manager-rust.exe 进程，已中止更新。
-echo [%date% %time%] ERROR: Failed to stop PID %TARGET_PID%. >> "%LOG_FILE%"
 goto :finish_wait
 
-:pid_stopped
+:all_pids_stopped
 echo       已确认原 code-Manager-rust.exe 进程退出。
-echo [%date% %time%] Target PID %TARGET_PID% stopped. >> "%LOG_FILE%"
+echo [%date% %time%] All target PIDs stopped: %TARGET_PIDS%. >> "%LOG_FILE%"
 
-rem 2. 删除目标目录中原有的 code-Manager-rust.exe；若被同映像子桥接进程占用导致 del 失败，则同目录重命名移走
+rem 2. 删除目标目录中的旧版 code-Manager-rust.exe；若被同映像子桥接句柄占用则同目录改名移走
 echo [2/4] 正在删除目录中的旧版 code-Manager-rust.exe...
 set /a DEL_COUNT=0
 :del_target_loop
@@ -266,7 +388,7 @@ del /f /q "%TARGET%" >nul 2>&1
 if not exist "%TARGET%" goto :target_deleted_ok
 set /a DEL_COUNT+=1
 if %DEL_COUNT% GEQ 4 goto :try_rename_old
-ping -n 2 127.0.0.1 >nul
+call :sleep_1s
 goto :del_target_loop
 
 :target_deleted_ok
@@ -275,7 +397,7 @@ echo [%date% %time%] Old target deleted. >> "%LOG_FILE%"
 goto :target_removed
 
 :try_rename_old
-echo       旧文件被同目录桥接句柄占用，改用同目录重命名移走...
+echo       旧文件正被活跃桥接会话占用，改用同目录重命名移走...
 move /y "%TARGET%" "%BACKUP%" >nul 2>&1
 if not exist "%TARGET%" goto :target_renamed_ok
 echo [错误] 无法移除或移走旧版 code-Manager-rust.exe。
@@ -287,7 +409,7 @@ echo       已移走旧版程序。
 echo [%date% %time%] Old target renamed to backup. >> "%LOG_FILE%"
 
 :target_removed
-rem 3. 从独立下载目录将已校验的 code-Manager-rust.exe 复制替换到目标目录
+rem 3. 从独立下载目录将已校验的新版复制到目标目录
 echo [3/4] 正在复制新版 code-Manager-rust.exe 到目标目录...
 set /a COPY_COUNT=0
 :copy_loop
@@ -301,7 +423,7 @@ goto :replace_ok
 :copy_retry
 set /a COPY_COUNT+=1
 if %COPY_COUNT% GEQ 15 goto :copy_failed
-ping -n 2 127.0.0.1 >nul
+call :sleep_1s
 goto :copy_loop
 
 :copy_failed
@@ -321,7 +443,7 @@ if not exist "%TARGET%" goto :launch_missing
 cd /d "%TARGET_DIR%"
 start "" /D "%TARGET_DIR%" "%TARGET%"
 if errorlevel 1 goto :launch_failed
-ping -n 2 127.0.0.1 >nul
+call :sleep_1s
 echo       已启动新版程序。
 echo [%date% %time%] New target launched. >> "%LOG_FILE%"
 goto :finish_wait
@@ -338,7 +460,12 @@ echo [%date% %time%] ERROR: Launch command failed. >> "%LOG_FILE%"
 :finish_wait
 echo.
 echo 处理完成，3 秒后自动关闭此窗口...
-timeout /t 3 /nobreak >nul 2>&1 || ping -n 4 127.0.0.1 >nul
+if exist "%TIMEOUT_EXE%" (
+    "%TIMEOUT_EXE%" /t 3 /nobreak >nul 2>&1
+    if not errorlevel 1 goto :self_delete
+)
+if exist "%PING_EXE%" "%PING_EXE%" -n 4 127.0.0.1 >nul 2>&1
+:self_delete
 (goto) 2>nul & del "%~f0"
 "#,
         target = target_exe.to_string_lossy(),
@@ -348,37 +475,54 @@ timeout /t 3 /nobreak >nul 2>&1 || ping -n 4 127.0.0.1 >nul
         config_dir = config_dir.to_string_lossy(),
         log_file = log_file.to_string_lossy(),
         backup = backup_exe.to_string_lossy(),
-        pid = target_pid,
+        pids = pids_str,
     );
 
     script.replace("\r\n", "\n").replace('\n', "\r\n")
 }
 
 #[cfg(windows)]
-fn spawn_foreground_update_cmd(bat_path: &Path, release_dir: &Path) -> Result<(), String> {
+fn spawn_foreground_update_cmd(
+    bat_path: &Path,
+    workdir: &Path,
+    needs_elevation: bool,
+) -> Result<(), String> {
+    if needs_elevation {
+        return crate::common::windows::launch_elevated_cmd(bat_path, workdir);
+    }
+
     use std::os::windows::process::CommandExt;
     const CREATE_NEW_CONSOLE: u32 = 0x00000010;
     const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x01000000;
 
+    let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let cmd_exe = format!(r"{}\System32\cmd.exe", sys_root);
     let bat_str = bat_path.to_string_lossy().to_string();
     let spawn_with = |flags: u32| {
-        std::process::Command::new("cmd.exe")
+        std::process::Command::new(&cmd_exe)
             .args(["/d", "/c", "call", &bat_str])
-            .current_dir(release_dir)
+            .current_dir(workdir)
             .creation_flags(flags)
             .spawn()
     };
 
-    match spawn_with(CREATE_NEW_CONSOLE | CREATE_BREAKAWAY_FROM_JOB) {
-        Ok(_) => Ok(()),
-        Err(_) => spawn_with(CREATE_NEW_CONSOLE)
-            .map(|_| ())
-            .map_err(|e| format!("启动前台更新 CMD 窗口失败: {}", e)),
+    if spawn_with(CREATE_NEW_CONSOLE | CREATE_BREAKAWAY_FROM_JOB).is_ok() {
+        return Ok(());
     }
+    if crate::common::windows::spawn_cmd_via_wmi(bat_path, workdir).is_ok() {
+        return Ok(());
+    }
+    spawn_with(CREATE_NEW_CONSOLE)
+        .map(|_| ())
+        .map_err(|e| format!("启动前台更新 CMD 窗口失败: {}", e))
 }
 
 #[cfg(not(windows))]
-fn spawn_foreground_update_cmd(_bat_path: &Path, _release_dir: &Path) -> Result<(), String> {
+fn spawn_foreground_update_cmd(
+    _bat_path: &Path,
+    _workdir: &Path,
+    _needs_elevation: bool,
+) -> Result<(), String> {
     Err("仅支持 Windows 平台自更新".to_string())
 }
 
@@ -533,10 +677,17 @@ pub async fn update(
         }
     };
 
-    cleanup_stale_update_artifacts(&release_dir);
+    let _ = cleanup_all_stale_update_artifacts(&release_dir);
+
+    let needs_elevation = !is_dir_writable(&release_dir);
+    let staging_root = if needs_elevation {
+        fallback_staging_root()
+    } else {
+        release_dir.clone()
+    };
 
     let timestamp = chrono::Utc::now().timestamp_millis();
-    let staging_dir = release_dir.join(format!(".code-manager-staging-{}", timestamp));
+    let staging_dir = staging_root.join(format!(".code-manager-staging-{}", timestamp));
     if let Err(e) = std::fs::create_dir_all(&staging_dir) {
         return update_error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -551,8 +702,8 @@ pub async fn update(
         .and_then(|b| extract_sha256_for_asset(b, &asset.name));
 
     info!(
-        "开始下载更新: 版本={}, 资产={}, URL={}, 暂存路径={:?}, 预期SHA256={:?}",
-        target_tag, asset.name, asset.browser_download_url, staged_exe, expected_sha256
+        "开始下载更新: 版本={}, 资产={}, URL={}, 暂存路径={:?}, 提权模式={}, 预期SHA256={:?}",
+        target_tag, asset.name, asset.browser_download_url, staged_exe, needs_elevation, expected_sha256
     );
 
     if let Err(e) = download_file_with_hash(
@@ -570,8 +721,18 @@ pub async fn update(
         );
     }
 
-    let current_pid = std::process::id();
-    let bat_path = release_dir.join(format!(".code-manager-update-{}.bat", timestamp));
+    let exe_for_scan = current_exe.clone();
+    let target_pids = tokio::task::spawn_blocking(move || {
+        crate::common::process::collect_non_bridge_pids_for_exe(&exe_for_scan)
+    })
+    .await
+    .unwrap_or_else(|_| vec![std::process::id()]);
+
+    let bat_path = if needs_elevation {
+        staging_root.join(format!("code-manager-update-{}.bat", timestamp))
+    } else {
+        release_dir.join(format!(".code-manager-update-{}.bat", timestamp))
+    };
     let backup_exe = release_dir.join(format!(".code-manager-old-{}.exe", timestamp));
     let bat_content = build_update_batch_script(
         &current_exe,
@@ -579,7 +740,7 @@ pub async fn update(
         &staging_dir,
         &release_dir,
         &backup_exe,
-        current_pid,
+        &target_pids,
     );
 
     if let Err(e) = std::fs::write(&bat_path, bat_content) {
@@ -590,7 +751,12 @@ pub async fn update(
         );
     }
 
-    if let Err(e) = spawn_foreground_update_cmd(&bat_path, &release_dir) {
+    let launch_workdir = if needs_elevation {
+        &staging_root
+    } else {
+        &release_dir
+    };
+    if let Err(e) = spawn_foreground_update_cmd(&bat_path, launch_workdir, needs_elevation) {
         let _ = std::fs::remove_dir_all(&staging_dir);
         let _ = std::fs::remove_file(&bat_path);
         return update_error_response(StatusCode::INTERNAL_SERVER_ERROR, e);
@@ -691,17 +857,21 @@ code-Manager-rust.exe
             &staging_dir,
             release_dir,
             &backup_exe,
-            4242,
+            &[4242, 5150],
         );
 
         assert!(script.contains("chcp 65001 >nul"));
-        assert!(script.contains(r#"set "TARGET_PID=4242""#));
-        assert!(script.contains("taskkill /F /PID %TARGET_PID%"));
+        assert!(script.contains(r#"set "SYS32=%SYS_ROOT%\System32""#));
+        assert!(script.contains(r#"set "TASKLIST_EXE=%SYS32%\tasklist.exe""#));
+        assert!(script.contains(r#"set "TASKKILL_EXE=%SYS32%\taskkill.exe""#));
+        assert!(script.contains(r#"set "TARGET_PIDS=4242 5150""#));
+        assert!(script.contains(r#"for %%p in (%TARGET_PIDS%) do call :stop_one_pid %%p"#));
+        assert!(script.contains(r#""%TASKKILL_EXE%" /F /PID %KILL_PID%"#));
         assert!(script.contains(r#"del /f /q "%TARGET%""#));
         assert!(script.contains(r#"move /y "%TARGET%" "%BACKUP%""#));
         assert!(script.contains(r#"copy /y "%STAGED%" "%TARGET%""#));
         assert!(script.contains(r#"start "" /D "%TARGET_DIR%" "%TARGET%""#));
-        assert!(script.contains("timeout /t 3 /nobreak"));
+        assert!(script.contains(r#""%TIMEOUT_EXE%" /t 3 /nobreak"#));
         assert!(script.contains(r".code-manager-staging-123\code-Manager-rust.exe"));
 
         let lower = script.to_ascii_lowercase();
@@ -725,12 +895,14 @@ code-Manager-rust.exe
         std::fs::write(dir.join(".code-manager-old-100.exe"), b"MZ").unwrap();
         std::fs::write(dir.join("keep.txt"), b"ok").unwrap();
 
-        cleanup_stale_update_artifacts(&dir);
+        let has_locked = cleanup_stale_update_artifacts(&dir);
 
+        assert!(!has_locked);
         assert!(!staging.exists());
         assert!(!dir.join(".code-manager-update-100.bat").exists());
         assert!(!dir.join(".code-manager-old-100.exe").exists());
         assert!(dir.join("keep.txt").is_file());
+        assert!(is_dir_writable(&dir));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

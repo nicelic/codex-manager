@@ -78,6 +78,127 @@ pub fn get_app_data_dir() -> PathBuf {
     }
 }
 
+pub fn get_local_app_data_dir() -> PathBuf {
+    if let Ok(local_appdata) = std::env::var("LOCALAPPDATA") {
+        PathBuf::from(local_appdata)
+    } else {
+        get_user_profile_dir().join("AppData").join("Local")
+    }
+}
+
+/// 注册在下次系统重启时删除仍被占用的文件（best-effort）
+pub fn schedule_delete_on_reboot(path: &Path) -> bool {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn MoveFileExW(
+                lp_existing_file_name: *const u16,
+                lp_new_file_name: *const u16,
+                dw_flags: u32,
+            ) -> i32;
+        }
+        const MOVEFILE_DELAY_UNTIL_REBOOT: u32 = 0x00000004;
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        MoveFileExW(wide.as_ptr(), std::ptr::null(), MOVEFILE_DELAY_UNTIL_REBOOT) != 0
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// 使用 Windows UAC (runas) 以管理员权限拉起前台更新 CMD
+pub fn launch_elevated_cmd(bat_path: &Path, workdir: &Path) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let verb: Vec<u16> = "runas\0".encode_utf16().collect();
+        let file: Vec<u16> = format!(
+            "{}\\System32\\cmd.exe\0",
+            std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string())
+        )
+        .encode_utf16()
+        .collect();
+        let params: Vec<u16> = format!("/d /c call \"{}\"\0", bat_path.to_string_lossy())
+            .encode_utf16()
+            .collect();
+        let dir: Vec<u16> = workdir
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+
+        let hinst = ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            params.as_ptr(),
+            dir.as_ptr(),
+            SW_SHOWNORMAL,
+        );
+        if (hinst as isize) <= 32 {
+            return Err(format!("UAC 提权启动 CMD 失败或被用户取消 (code={})", hinst as isize));
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (bat_path, workdir);
+        Err("仅支持 Windows 平台提权启动".to_string())
+    }
+}
+
+/// 当宿主 Job 禁止 Breakaway 时，通过 WMI Win32_Process.Create 拉起脱离宿主 Job 树的前台 CMD
+pub fn spawn_cmd_via_wmi(bat_path: &Path, workdir: &Path) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        let cmd_exe = format!(r"{}\System32\cmd.exe", sys_root);
+        let cmd_line = format!("\"{}\" /d /c call \"{}\"", cmd_exe, bat_path.to_string_lossy());
+        let escaped_cmd = cmd_line.replace('\'', "''");
+        let escaped_dir = workdir.to_string_lossy().replace('\'', "''");
+        let ps_script = format!(
+            "$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{{ CommandLine = '{}'; CurrentDirectory = '{}' }}; if ($null -eq $r -or $r.ReturnValue -ne 0) {{ exit 1 }}",
+            escaped_cmd, escaped_dir
+        );
+        let encoded = encode_powershell_base64(&ps_script);
+        let out = crate::common::process::new_silent_command("powershell.exe")
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-EncodedCommand",
+                &encoded,
+            ])
+            .output()
+            .map_err(|e| format!("WMI 拉起 CMD 执行失败: {}", e))?;
+        if !out.status.success() {
+            return Err(format!(
+                "WMI Win32_Process.Create 返回异常: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (bat_path, workdir);
+        Err("仅支持 Windows 平台 WMI 拉起".to_string())
+    }
+}
+
 /// 剥离 Windows 扩展长度路径前缀（如 \\?\C:\... 或 \??\C:\... 或 \\?\UNC\server\share）
 pub fn strip_windows_verbatim_prefix<P: AsRef<Path>>(path: P) -> PathBuf {
     let p = path.as_ref();

@@ -285,6 +285,161 @@ pub fn kill_all_processes_by_name(name: &str) -> bool {
     kill_process_by_name(name)
 }
 
+/// 拆分 Windows 命令行参数（支持双引号包裹）
+fn split_windows_command_args(command_line: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut has_token = false;
+
+    for ch in command_line.chars() {
+        match ch {
+            '"' => {
+                in_quotes = !in_quotes;
+                has_token = true;
+            }
+            c if c.is_whitespace() && !in_quotes => {
+                if has_token {
+                    args.push(std::mem::take(&mut current));
+                    has_token = false;
+                }
+            }
+            c => {
+                current.push(c);
+                has_token = true;
+            }
+        }
+    }
+    if has_token {
+        args.push(current);
+    }
+    args
+}
+
+/// 判断进程命令行是否为 gortex-bridge 子进程（与 main.rs 分流规则一致）
+pub fn command_line_is_gortex_bridge(command_line: &str) -> bool {
+    let args = split_windows_command_args(command_line);
+    args.iter().skip(1).any(|arg| arg == "gortex-bridge")
+}
+
+/// 判断给定 PID 是否应作为主网关实例被停止：
+/// 当前进程自身必杀；其余同路径进程仅在明确确认命令行不含 gortex-bridge 时才纳入
+pub fn should_kill_gateway_pid(pid: u32, current_pid: u32, command_line: Option<&str>) -> bool {
+    if pid == current_pid {
+        return true;
+    }
+    let Some(cmd) = command_line.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    !command_line_is_gortex_bridge(cmd)
+}
+
+#[cfg(target_os = "windows")]
+fn query_command_lines_for_pids(pids: &[u32]) -> std::collections::HashMap<u32, String> {
+    let mut map = std::collections::HashMap::new();
+    if pids.is_empty() {
+        return map;
+    }
+
+    let filter = pids
+        .iter()
+        .map(|p| format!("ProcessId={}", p))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    let ps_script = format!(
+        "Get-CimInstance Win32_Process -Filter \"{}\" -ErrorAction SilentlyContinue | ForEach-Object {{ [PSCustomObject]@{{ ProcessId = $_.ProcessId; CommandLine = [string]$_.CommandLine }} }} | ConvertTo-Json -Compress",
+        filter
+    );
+    let encoded = crate::common::windows::encode_powershell_base64(&ps_script);
+    let Ok(output) = new_silent_command("powershell.exe")
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-EncodedCommand",
+            &encoded,
+        ])
+        .output()
+    else {
+        return map;
+    };
+
+    if !output.status.success() {
+        return map;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return map;
+    }
+
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        return map;
+    };
+    let items = match val {
+        serde_json::Value::Array(arr) => arr,
+        obj @ serde_json::Value::Object(_) => vec![obj],
+        _ => Vec::new(),
+    };
+    for item in items {
+        if let Some(pid) = item.get("ProcessId").and_then(|v| v.as_u64()).map(|v| v as u32) {
+            let cmd = item
+                .get("CommandLine")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            map.insert(pid, cmd);
+        }
+    }
+    map
+}
+
+/// 收集与当前 exe 同路径且非 gortex-bridge 的所有主网关 PID（至少包含当前进程 PID）
+pub fn collect_non_bridge_pids_for_exe(target_exe: &std::path::Path) -> Vec<u32> {
+    let current_pid = std::process::id();
+    let mut result = vec![current_pid];
+
+    #[cfg(target_os = "windows")]
+    {
+        let Some(exe_name) = target_exe.file_name().and_then(|n| n.to_str()) else {
+            return result;
+        };
+        let target_clean =
+            crate::common::windows::clean_path_str(&target_exe.to_string_lossy()).to_lowercase();
+
+        invalidate_process_cache();
+        let same_path_others: Vec<u32> = find_all_process_ids(exe_name)
+            .into_iter()
+            .filter(|&pid| pid != current_pid)
+            .filter(|&pid| {
+                executable_path_for_pid(pid)
+                    .map(|p| {
+                        crate::common::windows::clean_path_str(&p.to_string_lossy()).to_lowercase()
+                            == target_clean
+                    })
+                    .unwrap_or(false)
+            })
+            .collect();
+
+        if !same_path_others.is_empty() {
+            let cmd_map = query_command_lines_for_pids(&same_path_others);
+            for pid in same_path_others {
+                let cmd = cmd_map.get(&pid).map(String::as_str);
+                if should_kill_gateway_pid(pid, current_pid, cmd) && !result.contains(&pid) {
+                    result.push(pid);
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    let _ = target_exe;
+
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -326,5 +481,36 @@ mod tests {
                 assert!(!is_pid_alive(pid), "Process should not be alive after kill");
             }
         }
+    }
+
+    #[test]
+    fn test_command_line_is_gortex_bridge_and_pid_filtering() {
+        assert!(command_line_is_gortex_bridge(
+            r#""C:\Tools\code-Manager-rust.exe" gortex-bridge --gortex "C:\Tools\Gortex\gortex.exe" --agent codex"#
+        ));
+        assert!(command_line_is_gortex_bridge(
+            r#"C:\gortex-bridge\code-Manager-rust.exe gortex-bridge --agent default"#
+        ));
+        // 仅路径名含 gortex-bridge 但实际非桥接子命令，不应误判为桥接
+        assert!(!command_line_is_gortex_bridge(
+            r#""C:\gortex-bridge\code-Manager-rust.exe" --background"#
+        ));
+        assert!(!command_line_is_gortex_bridge(
+            r#""C:\Tools\code-Manager-rust.exe""#
+        ));
+
+        assert!(should_kill_gateway_pid(100, 100, None));
+        assert!(!should_kill_gateway_pid(200, 100, None));
+        assert!(!should_kill_gateway_pid(200, 100, Some("")));
+        assert!(!should_kill_gateway_pid(
+            200,
+            100,
+            Some(r#""C:\Tools\code-Manager-rust.exe" gortex-bridge"#)
+        ));
+        assert!(should_kill_gateway_pid(
+            200,
+            100,
+            Some(r#""C:\Tools\code-Manager-rust.exe" --background"#)
+        ));
     }
 }

@@ -243,18 +243,44 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // progress.
     tokio::spawn(restore_llmtrim_if_requested(state.clone()));
 
-    // 后台异步刷新相关快捷方式图标指向当前可执行文件，清理历史更新残留，并修复已激活工具的环境变量
-    tokio::task::spawn_blocking(|| {
-        if !api::application::check_is_dev_mode() {
-            if let Ok(exe) = std::env::current_exe() {
-                let clean = common::windows::strip_windows_verbatim_prefix(&exe);
-                if let Some(dir) = clean.parent() {
-                    api::application::cleanup_stale_update_artifacts(dir);
+    // 后台异步刷新相关快捷方式图标指向当前可执行文件，清理历史更新残留（若仍有文件被旧桥接占用则周期补清），并修复已激活工具的环境变量
+    tokio::task::spawn(async {
+        let release_dir_for_retry = tokio::task::spawn_blocking(|| {
+            let mut retry_dir = None;
+            if !api::application::check_is_dev_mode() {
+                if let Ok(exe) = std::env::current_exe() {
+                    let clean = common::windows::strip_windows_verbatim_prefix(&exe);
+                    if let Some(dir) = clean.parent() {
+                        if api::application::cleanup_all_stale_update_artifacts(dir) {
+                            retry_dir = Some(dir.to_path_buf());
+                        }
+                    }
+                }
+            }
+            common::windows::refresh_shortcut_icons();
+            tools::rtk::RtkService::repair_installed_rtk_path();
+            retry_dir
+        })
+        .await
+        .ok()
+        .flatten();
+
+        if let Some(dir) = release_dir_for_retry {
+            let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(20));
+            interval.tick().await;
+            for _ in 0..360 {
+                interval.tick().await;
+                let dir_clone = dir.clone();
+                let still_locked = tokio::task::spawn_blocking(move || {
+                    api::application::cleanup_all_stale_update_artifacts(&dir_clone)
+                })
+                .await
+                .unwrap_or(false);
+                if !still_locked {
+                    break;
                 }
             }
         }
-        common::windows::refresh_shortcut_icons();
-        tools::rtk::RtkService::repair_installed_rtk_path();
     });
 
     // 迁移/同步 Gortex 开关与已 track 项目列表到 exe 同级 config/config.yaml，再启动低耗能守护巡检
