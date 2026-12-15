@@ -120,7 +120,7 @@ codex-manager/
 
 ## 🚀 自动打包发布（GitHub Actions）
 
-本仓库已配置 [release.yml](.github/workflows/release.yml) 自动化工作流。推送版本 Tag（例如 `v1.0.62`）至 GitHub 后，云端会基于固定环境自动完成：
+本仓库已配置 [release.yml](.github/workflows/release.yml) 自动化工作流。推送版本 Tag（例如 `v1.0.63`）至 GitHub 后，云端会基于固定环境自动完成：
 
 1. 根据 Tag 同步 `backend/Cargo.toml`、`backend/Cargo.lock`、`frontend/package.json` 与 `vision.md` 版本号；
 2. 在固定环境中安装 `Node.js v27.0.0-alpha.0.3.0` 与 `pnpm@12.29.0`，使用 `pnpm install --frozen-lockfile` 构建 Vue 3 前端产物并校验 `gortex/` 内嵌提示词目录；
