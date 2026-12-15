@@ -1716,14 +1716,14 @@ pub fn start_gortex_watch_enforcer() {
     }
 
     match reconcile_codex_global_limits() {
-        Ok(true) => info!("Codex 全局配置文件启动检测：已补充或更新大小限制为 100 KiB。"),
+        Ok(true) => info!("Codex 全局配置文件启动检测：已补充或更新大小限制为 220 KiB。"),
         Ok(false) => {}
         Err(e) => warn!("Codex 全局配置文件启动检测失败: {}", e),
     }
 
     match reconcile_omp_global_limits() {
         Ok(true) => {
-            info!("OMP 全局配置文件启动检测：已补充或更新输出上限 (outputMaxColumns=51200/0, artifactSpillThreshold=100 KB)。");
+            info!("OMP 全局配置文件启动检测：已补充或更新输出上限 (outputMaxColumns=225280/0, artifactSpillThreshold=220 KB)。");
         }
         Ok(false) => {}
         Err(e) => warn!("OMP 全局配置文件启动检测失败: {}", e),
@@ -1754,14 +1754,14 @@ pub fn start_gortex_watch_enforcer() {
 
             // (a) 独立巡检 Codex 与 OMP 全局输出限额参数（不受 MCP 开关影响）
             match reconcile_codex_global_limits() {
-                Ok(true) => info!("Codex 全局配置文件大小限制已自动恢复或补齐 (100 KiB)。"),
+                Ok(true) => info!("Codex 全局配置文件大小限制已自动恢复或补齐 (220 KiB)。"),
                 Ok(false) => {}
                 Err(e) => warn!("Codex 全局配置文件监测修复失败: {}", e),
             }
 
             match reconcile_omp_global_limits() {
                 Ok(true) => {
-                    info!("OMP 全局配置文件输出上限已自动恢复或补齐 (outputMaxColumns=51200/0, artifactSpillThreshold=100 KB)。");
+                    info!("OMP 全局配置文件输出上限已自动恢复或补齐 (outputMaxColumns=225280/0, artifactSpillThreshold=220 KB)。");
                 }
                 Ok(false) => {}
                 Err(e) => warn!("OMP 全局配置文件监测修复失败: {}", e),

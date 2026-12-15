@@ -2333,12 +2333,12 @@ pub fn open_gortex_codex_trust_shell() -> Result<(), String> {
     Ok(())
 }
 
-pub const CODEX_GLOBAL_TOOL_OUTPUT_TOKEN_LIMIT: usize = 25_600;
-pub const CODEX_GLOBAL_PROJECT_DOC_MAX_BYTES: usize = 102_400;
+pub const CODEX_GLOBAL_TOOL_OUTPUT_TOKEN_LIMIT: usize = 56_320;
+pub const CODEX_GLOBAL_PROJECT_DOC_MAX_BYTES: usize = 225_280;
 
 const CODEX_GLOBAL_LIMIT_ENTRIES: &[(&str, &str)] = &[
-    ("tool_output_token_limit", "25600"),
-    ("project_doc_max_bytes", "102400"),
+    ("tool_output_token_limit", "56320"),
+    ("project_doc_max_bytes", "225280"),
 ];
 
 static CODEX_GLOBAL_CONFIG_WRITE_LOCK: Mutex<()> = Mutex::new(());
@@ -2602,8 +2602,8 @@ pub fn ensure_codex_global_limits() -> Result<bool, String> {
     ensure_codex_global_limits_at_path(&path)
 }
 
-pub const OMP_GLOBAL_OUTPUT_MAX_COLUMNS: u64 = 51_200;
-pub const OMP_GLOBAL_ARTIFACT_SPILL_THRESHOLD_KB: u64 = 100;
+pub const OMP_GLOBAL_OUTPUT_MAX_COLUMNS: u64 = 225_280;
+pub const OMP_GLOBAL_ARTIFACT_SPILL_THRESHOLD_KB: u64 = 220;
 
 const OMP_CONFIG_CANDIDATES: &[&str] = &["config.yml", "config.yaml"];
 const OMP_OUTPUT_MAX_COLUMNS_KEY: &str = "outputMaxColumns";
@@ -3144,8 +3144,8 @@ fn patch_omp_tools_yaml(
 }
 
 /// Ensures `omp` tool output limits exist and match rules in `path` only when the file already exists:
-/// - `tools.outputMaxColumns`: allows `0` or `51200`; missing or other values are corrected to `51200`;
-/// - `tools.artifactSpillThreshold`: enforced to `100` (100 KB).
+/// - `tools.outputMaxColumns`: allows `0` or `225280`; missing or other values are corrected to `225280`;
+/// - `tools.artifactSpillThreshold`: enforced to `220` (220 KB).
 pub fn ensure_omp_global_limits_at_path(path: &Path) -> Result<bool, String> {
     let Ok(meta) = fs::metadata(path) else {
         return Ok(false);

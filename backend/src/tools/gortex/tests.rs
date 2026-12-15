@@ -3292,7 +3292,7 @@ projects:
         std::fs::create_dir_all(&base).unwrap();
         let cfg = base.join("config.yml");
 
-        // 1. outputMaxColumns = 0 must be preserved while fixing artifactSpillThreshold = 50 -> 100
+        // 1. outputMaxColumns = 0 must be preserved while fixing artifactSpillThreshold = 50 -> 220
         std::fs::write(
             &cfg,
             "tools:\n  outputMaxColumns: 0\n  artifactSpillThreshold: 50\n  readLineNumbers: true\n",
@@ -3310,11 +3310,11 @@ projects:
         // Next run is a no-op with 0 still preserved.
         assert!(!ensure_omp_global_limits_at_path(&cfg).unwrap());
 
-        // 2. Non-zero / non-51200 values (768, 32768, quoted "0", negative -1) -> corrected to 51200
+        // 2. Non-zero / non-225280 values (768, 32768, quoted "0", negative -1) -> corrected to 225280
         for bad_col in ["768", "32768", "\"0\"", "-1"] {
             std::fs::write(
                 &cfg,
-                format!("tools:\n  outputMaxColumns: {}\n  artifactSpillThreshold: 100\n", bad_col),
+                format!("tools:\n  outputMaxColumns: {}\n  artifactSpillThreshold: 220\n", bad_col),
             )
             .unwrap();
             assert!(
@@ -3326,7 +3326,7 @@ projects:
             assert_eq!(
                 p["tools"]["outputMaxColumns"].as_u64(),
                 Some(OMP_GLOBAL_OUTPUT_MAX_COLUMNS),
-                "bad_col={bad_col} must normalize to 51200"
+                "bad_col={bad_col} must normalize to 225280"
             );
             assert_eq!(
                 p["tools"]["artifactSpillThreshold"].as_u64(),
@@ -3334,11 +3334,11 @@ projects:
             );
         }
 
-        // 3. String "100kb" / 102400 -> corrected to integer 100
+        // 3. String "100kb" / 102400 -> corrected to integer 220
         for bad_spill in ["\"100kb\"", "102400", "200"] {
             std::fs::write(
                 &cfg,
-                format!("tools:\n  outputMaxColumns: 51200\n  artifactSpillThreshold: {}\n", bad_spill),
+                format!("tools:\n  outputMaxColumns: 225280\n  artifactSpillThreshold: {}\n", bad_spill),
             )
             .unwrap();
             assert!(
@@ -3453,7 +3453,7 @@ projects:
         assert!(snapshot.lock().unwrap().is_none());
         assert!(!cfg.exists());
 
-        // 2. File appears without limits -> populated (51200, 100) and snapshot cached
+        // 2. File appears without limits -> populated (225280, 220) and snapshot cached
         std::fs::write(&cfg, "symbolPreset: unicode\n").unwrap();
         assert!(reconcile_omp_global_limits_at_path(&cfg, &snapshot).unwrap());
         assert!(snapshot.lock().unwrap().is_some());
@@ -3461,10 +3461,10 @@ projects:
         // 3. Unchanged -> short-circuits cleanly
         assert!(!reconcile_omp_global_limits_at_path(&cfg, &snapshot).unwrap());
 
-        // 4. External modification changes outputMaxColumns to 0 (valid) with artifactSpillThreshold=100 -> keeps 0
+        // 4. External modification changes outputMaxColumns to 0 (valid) with artifactSpillThreshold=220 -> keeps 0
         std::fs::write(
             &cfg,
-            "symbolPreset: unicode\ntools:\n  outputMaxColumns: 0\n  artifactSpillThreshold: 100\n",
+            "symbolPreset: unicode\ntools:\n  outputMaxColumns: 0\n  artifactSpillThreshold: 220\n",
         )
         .unwrap();
         assert!(!reconcile_omp_global_limits_at_path(&cfg, &snapshot).unwrap());
@@ -3472,7 +3472,7 @@ projects:
             serde_yaml::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
         assert_eq!(kept_zero["tools"]["outputMaxColumns"].as_u64(), Some(0));
 
-        // 5. External modification sets disallowed value -> auto-restored to 51200 & 100
+        // 5. External modification sets disallowed value -> auto-restored to 225280 & 220
         std::fs::write(
             &cfg,
             "symbolPreset: unicode\ntools:\n  outputMaxColumns: 768\n  artifactSpillThreshold: 50\n",
