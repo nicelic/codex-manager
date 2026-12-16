@@ -24,10 +24,13 @@ use super::types::*;
 use super::windows::{
     query_gortex_user_path_status, register_gortex_user_path, remove_gortex_user_path,
 };
-use crate::common::downloader::{fetch_github_releases, parse_sha256_manifest};
+use crate::common::downloader::{
+    fetch_github_releases, parse_sha256_manifest, ScopedTempWorkDir,
+};
 use crate::common::process::{
-    classify_gortex_command_line, find_all_process_ids, invalidate_process_cache, is_pid_alive,
-    is_process_running, new_silent_command, query_command_lines_for_pids, GortexProcessKind,
+    classify_gortex_command_line, find_all_gortex_bridge_pids, find_all_process_ids,
+    invalidate_process_cache, is_pid_alive, is_process_running, new_silent_command,
+    query_command_lines_for_pids, GortexProcessKind,
 };
 use crate::common::windows::{
     canonicalize_clean, clean_path_str, get_user_profile_dir,
@@ -659,7 +662,57 @@ pub fn build_gortex_project_infos(
 pub struct GortexService;
 
 impl GortexService {
+    /// 在指定目录下查找所有名称匹配 `gortex`（不区分大小写）的子目录，
+    /// 兼容不同大小写命名（如 `gortex`、`Gortex`、`GORTEX`）。
+    pub fn find_gortex_dirs_in(parent: &Path) -> Vec<PathBuf> {
+        let mut dirs = Vec::new();
+        let Ok(entries) = fs::read_dir(parent) else {
+            return dirs;
+        };
+        for entry in entries.flatten() {
+            if !entry
+                .file_name()
+                .to_string_lossy()
+                .eq_ignore_ascii_case("gortex")
+            {
+                continue;
+            }
+            let path = entry.path();
+            if path.is_dir() {
+                let clean = strip_windows_verbatim_prefix(&path);
+                if !dirs.contains(&clean) {
+                    dirs.push(clean);
+                }
+            }
+        }
+        dirs
+    }
+
+    /// 查找主程序 exe 同级目录下所有名为 `gortex` 的目录（不区分大小写）
+    pub fn find_sibling_gortex_dirs() -> Vec<PathBuf> {
+        if let Ok(exe) = std::env::current_exe() {
+            let clean_exe = strip_windows_verbatim_prefix(&exe);
+            if let Some(parent) = clean_exe.parent() {
+                return Self::find_gortex_dirs_in(parent);
+            }
+        }
+        let fallback = strip_windows_verbatim_prefix(get_user_profile_dir()).join(".gortex");
+        if fallback.is_dir() {
+            vec![fallback]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// 判断主程序 exe 同级目录下是否存在 `gortex` 目录（不区分大小写）
+    pub fn sibling_gortex_dir_exists() -> bool {
+        !Self::find_sibling_gortex_dirs().is_empty()
+    }
+
     pub fn get_install_dir() -> PathBuf {
+        if let Some(existing) = Self::find_sibling_gortex_dirs().into_iter().next() {
+            return existing;
+        }
         if let Ok(exe) = std::env::current_exe() {
             if let Some(parent) = exe.parent() {
                 return strip_windows_verbatim_prefix(parent).join("Gortex");
@@ -1608,7 +1661,11 @@ impl GortexService {
             };
 
         let install_root = Self::get_install_dir();
-        let legacy_tracked = if !has_tracked_key {
+        let sibling_gortex_exists = Self::sibling_gortex_dir_exists();
+        let legacy_tracked = if !sibling_gortex_exists {
+            // 启动时主程序同级 gortex 目录（不区分大小写）不存在：清空或保持为空，避免重装后复活旧 track 记录
+            Some(Vec::new())
+        } else if !has_tracked_key {
             Some(Self::read_legacy_projects_json_only())
         } else {
             None
@@ -1624,7 +1681,9 @@ impl GortexService {
         };
 
         if let Ok(updated_cfg) = crate::common::config::update_app_config_file(cfg_path, |cfg| {
-            if let Some(ref t) = legacy_tracked {
+            if !sibling_gortex_exists {
+                cfg.gortex_tracked_projects.clear();
+            } else if let Some(ref t) = legacy_tracked {
                 cfg.gortex_tracked_projects = t.clone();
             } else {
                 let mut clean: Vec<String> = cfg
@@ -1693,7 +1752,52 @@ impl GortexService {
         Self::get_install_dir().join("config").join("projects.json")
     }
 
+    /// 当主程序同级 `gortex` 目录（不区分大小写）不存在时，清理指定 `config.yaml` 中的 `gortex_tracked_projects`；
+    /// 保留用户已配置的 MCP 开关与 PATH，不改动其他字段。
+    pub(super) fn clear_tracked_projects_in_config_file(
+        cfg_path: &Path,
+    ) -> Option<crate::common::AppConfig> {
+        if !cfg_path.is_file() {
+            return None;
+        }
+        let content = fs::read_to_string(cfg_path).ok()?;
+        let parsed = serde_yaml::from_str::<crate::common::AppConfig>(&content).ok()?;
+        if parsed.gortex_tracked_projects.is_empty() {
+            return None;
+        }
+        crate::common::config::update_app_config_file(cfg_path, |cfg| {
+            cfg.gortex_tracked_projects.clear();
+        })
+        .ok()
+    }
+
+    /// 当主程序同级 `gortex` 目录（不区分大小写）不存在时（例如被用户手动删除）：
+    /// 清空 `config/config.yaml` 中保存的 `gortex_tracked_projects` 与内存状态，使 UI track 列表为空；
+    /// 注意：按需求在用户手动删目录场景下不改动用户已注册的 MCP 与 PATH。
+    fn clear_tracked_projects_when_gortex_dir_missing() {
+        Self::clear_tracked_status_cache();
+        Self::clear_active_task();
+        {
+            let mut lock = PENDING_TASKS.lock().unwrap_or_else(|e| e.into_inner());
+            lock.clear();
+        }
+        let cfg_path = Self::app_config_path();
+        if let Some(updated) = Self::clear_tracked_projects_in_config_file(&cfg_path) {
+            Self::apply_config_to_caches(&updated);
+        }
+        if let Some((lock, _)) = APP_CONFIG_HANDLE.get() {
+            if let Ok(mut guard) = lock.try_write() {
+                guard.gortex_tracked_projects.clear();
+            }
+        }
+    }
+
     pub fn get_tracked_projects() -> Vec<String> {
+        // 主程序同级目录下不存在任何 gortex 目录（不区分大小写）时，直接清空本地记录并返回空列表
+        if !Self::sibling_gortex_dir_exists() {
+            Self::clear_tracked_projects_when_gortex_dir_missing();
+            return Vec::new();
+        }
         let cfg_path = Self::app_config_path();
         if cfg_path.is_file() {
             if let Ok(content) = fs::read_to_string(&cfg_path) {
@@ -1962,6 +2066,11 @@ impl GortexService {
     fn snapshot_live_tracking_context(
         force_fresh_daemon: bool,
     ) -> (Vec<GortexProjectInfo>, Vec<GortexPendingTask>) {
+        // 主程序同级 gortex 目录（不区分大小写）不存在时，直接清空并返回空列表
+        if !Self::sibling_gortex_dir_exists() {
+            Self::clear_tracked_projects_when_gortex_dir_missing();
+            return (Vec::new(), Vec::new());
+        }
         let pending_tasks = Self::get_pending_tasks();
         let install_root = Self::get_install_dir();
         let config_path = install_root.join("config").join("gortex").join("config.yaml");
@@ -2162,6 +2271,7 @@ impl GortexService {
 
     fn get_status_inner(force_user_path_refresh: bool) -> GortexStatusResponse {
         let install_root = Self::get_install_dir();
+        let managed_root_exists = Self::sibling_gortex_dir_exists();
         let exe_path = Self::get_executable_path();
         let managed_path = Self::get_managed_executable_path();
         let managed_installed = managed_path.is_some();
@@ -2318,26 +2428,35 @@ impl GortexService {
             0
         };
 
-        let config_path = install_root.join("config").join("gortex").join("config.yaml");
-        let config_paths = read_gortex_config_repo_paths(&config_path);
-        let local_tracked = Self::get_tracked_projects();
-        let active_task = Self::get_active_task();
-        let pending_tasks = Self::get_pending_tasks();
+        let (mut tracked_details, active_task, pending_tasks) = if !managed_root_exists {
+            // 用户手动删除主程序同级 gortex 目录（不区分大小写）时，
+            // 清空 config/config.yaml 中的 gortex_tracked_projects 并返回空的 UI track 列表；
+            // 已注册的全局/项目 MCP 与用户 PATH 在此场景下不做处理。
+            Self::clear_tracked_projects_when_gortex_dir_missing();
+            (Vec::new(), None, Vec::new())
+        } else {
+            let config_path = install_root.join("config").join("gortex").join("config.yaml");
+            let config_paths = read_gortex_config_repo_paths(&config_path);
+            let local_tracked = Self::get_tracked_projects();
+            let active_task = Self::get_active_task();
+            let pending_tasks = Self::get_pending_tasks();
+            let mut details = build_gortex_project_infos(
+                daemon_projs,
+                &config_paths,
+                &local_tracked,
+                running,
+                starting,
+                active_task.as_ref(),
+            );
+            Self::merge_pending_tracking_into_details(
+                &mut details,
+                &pending_tasks,
+                &config_paths,
+                running || starting,
+            );
+            (details, active_task, pending_tasks)
+        };
         let task_notice = Self::get_task_notice();
-        let mut tracked_details = build_gortex_project_infos(
-            daemon_projs,
-            &config_paths,
-            &local_tracked,
-            running,
-            starting,
-            active_task.as_ref(),
-        );
-        Self::merge_pending_tracking_into_details(
-            &mut tracked_details,
-            &pending_tasks,
-            &config_paths,
-            running || starting,
-        );
         let tracked_projects: Vec<String> = tracked_details.iter().map(|d| d.path.clone()).collect();
 
         let app_cfg = Self::read_app_config();
@@ -2559,7 +2678,7 @@ impl GortexService {
         GortexStatusResponse {
             path: exe_path.to_string_lossy().to_string(),
             managed_root: install_root.to_string_lossy().to_string(),
-            managed_root_exists: install_root.is_dir(),
+            managed_root_exists,
             version,
             installed,
             managed_installed,
@@ -2665,9 +2784,14 @@ impl GortexService {
 
     pub fn stop_all_processes(timeout: Duration) -> Result<(), String> {
         let deadline = Instant::now() + timeout;
-        while is_process_running(GORTEX_EXECUTABLE_NAME) {
+        loop {
+            invalidate_process_cache();
+            if !is_process_running(GORTEX_EXECUTABLE_NAME) {
+                break;
+            }
             let _ = crate::common::process::kill_process_by_name(GORTEX_EXECUTABLE_NAME);
             if Instant::now() >= deadline {
+                invalidate_process_cache();
                 if is_process_running(GORTEX_EXECUTABLE_NAME) {
                     return Err("部分 Gortex 进程仍未退出".to_string());
                 }
@@ -2676,6 +2800,37 @@ impl GortexService {
             std::thread::sleep(Duration::from_millis(200));
         }
         Ok(())
+    }
+
+    /// 卸载阶段强制杀死全部 Gortex 相关进程：
+    /// 不区分进程启动路径或是否属于本项目，强制结束系统内所有 `gortex-bridge` 桥接进程与全部 `gortex.exe` 进程；
+    /// 先杀桥接进程再杀 `gortex.exe`，避免桥接进程断线重拉新 daemon 或继续占用目录文件句柄。
+    pub fn force_kill_all_gortex_processes_for_uninstall(timeout: Duration) -> Result<(), String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            // 1. 强制终止系统内全部 gortex-bridge 桥接进程（无论是否由本项目启动，排除当前管理端主进程自身）
+            for pid in find_all_gortex_bridge_pids() {
+                let _ = crate::common::process::kill_process_by_pid(pid);
+            }
+
+            // 2. 强制终止系统内全部 gortex.exe 进程（不管是否属于本项目同级目录）
+            invalidate_process_cache();
+            if is_process_running(GORTEX_EXECUTABLE_NAME) {
+                let _ = crate::common::process::kill_process_by_name(GORTEX_EXECUTABLE_NAME);
+            }
+
+            invalidate_process_cache();
+            let remaining_gortex = is_process_running(GORTEX_EXECUTABLE_NAME);
+            let remaining_bridges = !find_all_gortex_bridge_pids().is_empty();
+            if !remaining_gortex && !remaining_bridges {
+                return Ok(());
+            }
+
+            if Instant::now() >= deadline {
+                return Err("部分 gortex.exe 或 gortex-bridge 进程仍未退出".to_string());
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
     }
 
     pub async fn fetch_releases(
@@ -2737,17 +2892,6 @@ impl GortexService {
         let install_root = Self::get_install_dir();
         let bin_dir = install_root.join("bin");
 
-        for dir in &[
-            &install_root,
-            &bin_dir,
-            &install_root.join("config"),
-            &install_root.join("data"),
-            &install_root.join("cache"),
-            &install_root.join("run"),
-        ] {
-            fs::create_dir_all(dir).map_err(|e| format!("创建目录失败 ({}): {}", dir.display(), e))?;
-        }
-
         let releases = fetch_github_releases(GORTEX_REPO, 1, 10, proxy_url).await?;
         let target_release = if let Some(tag) = &tag_name {
             releases.into_iter().find(|r| r.tag_name == *tag)
@@ -2791,9 +2935,9 @@ impl GortexService {
         let expected_hash = parse_sha256_manifest(&checksum_text, &zip_asset.name)
             .map_err(|e| format!("Gortex 校验文件无效: {}", e))?;
 
-        // 2. Download and verify the ZIP before staging it.
-        let temp_dir = std::env::temp_dir();
-        let temp_zip = temp_dir.join(format!("gortex-{}.zip", std::process::id()));
+        // 2. 在主程序同级 temp 目录创建临时下载与解压工作区（离开作用域自动清理，不留任何临时残留）
+        let temp_guard = ScopedTempWorkDir::new_in_runtime_temp("gortex")?;
+        let temp_zip = temp_guard.path().join("gortex.zip");
         info!("Downloading Gortex ZIP from {}", zip_asset.browser_download_url);
 
         let zip_resp = client
@@ -2815,32 +2959,32 @@ impl GortexService {
         info!("Gortex ZIP checksum verification passed.");
         fs::write(&temp_zip, &zip_bytes).map_err(|e| format!("写入临时 ZIP 文件失败: {}", e))?;
 
-        // 3. Extract to staging directory
-        let staging_dir = bin_dir.join(format!(".gortex-install-{}", std::process::id()));
-        let _ = fs::create_dir_all(&staging_dir);
+        // 3. 解压到主程序同级 temp 内的 staging 目录
+        let staging_dir = temp_guard.path().join("staging");
+        fs::create_dir_all(&staging_dir).map_err(|e| format!("创建临时解压目录失败: {}", e))?;
 
-        let file = fs::File::open(&temp_zip).map_err(|e| format!("打开临时 ZIP 失败: {}", e))?;
-        let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("解析 Gortex ZIP 失败: {}", e))?;
-
-        let mut found_exe = false;
         let staged_exe = staging_dir.join(GORTEX_EXECUTABLE_NAME);
+        {
+            let file = fs::File::open(&temp_zip).map_err(|e| format!("打开临时 ZIP 失败: {}", e))?;
+            let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("解析 Gortex ZIP 失败: {}", e))?;
 
-        for i in 0..archive.len() {
-            let mut entry = archive.by_index(i).map_err(|e| format!("读取 ZIP 条目失败: {}", e))?;
-            let name = entry.name().to_string();
-            if name.ends_with(GORTEX_EXECUTABLE_NAME) {
-                let mut out_file = fs::File::create(&staged_exe).map_err(|e| format!("解压 Gortex 可执行文件失败: {}", e))?;
-                std::io::copy(&mut entry, &mut out_file).map_err(|e| format!("写入解压文件失败: {}", e))?;
-                found_exe = true;
-                break;
+            let mut found_exe = false;
+            for i in 0..archive.len() {
+                let mut entry = archive.by_index(i).map_err(|e| format!("读取 ZIP 条目失败: {}", e))?;
+                let name = entry.name().to_string();
+                if name.ends_with(GORTEX_EXECUTABLE_NAME) {
+                    let mut out_file = fs::File::create(&staged_exe).map_err(|e| format!("解压 Gortex 可执行文件失败: {}", e))?;
+                    std::io::copy(&mut entry, &mut out_file).map_err(|e| format!("写入解压文件失败: {}", e))?;
+                    found_exe = true;
+                    break;
+                }
+            }
+
+            if !found_exe || !staged_exe.is_file() {
+                return Err("Gortex ZIP 中未找到 gortex.exe".to_string());
             }
         }
         let _ = fs::remove_file(&temp_zip);
-
-        if !found_exe || !staged_exe.is_file() {
-            let _ = fs::remove_dir_all(&staging_dir);
-            return Err("Gortex ZIP 中未找到 gortex.exe".to_string());
-        }
 
         let stop_res = tokio::task::spawn_blocking(|| {
             Self::stop_all_processes(GORTEX_PROCESS_STOP_TIMEOUT)
@@ -2848,36 +2992,44 @@ impl GortexService {
         .await
         .map_err(|e| format!("停止 Gortex 进程任务异常: {}", e))?;
         if let Err(err) = stop_res {
-            let _ = fs::remove_dir_all(&staging_dir);
             return Err(format!("停止 Gortex 进程失败: {}", err));
         }
 
-        // 4. Atomic replacement with backup
+        // 4. 创建受管目录并以临时备份原子替换可执行文件
+        for dir in &[
+            &install_root,
+            &bin_dir,
+            &install_root.join("config"),
+            &install_root.join("data"),
+            &install_root.join("cache"),
+            &install_root.join("run"),
+        ] {
+            fs::create_dir_all(dir).map_err(|e| format!("创建目录失败 ({}): {}", dir.display(), e))?;
+        }
+
         let target_exe = bin_dir.join(GORTEX_EXECUTABLE_NAME);
-        let backup_exe = bin_dir.join(format!(".gortex-backup-{}", std::process::id()));
+        let backup_exe = temp_guard.path().join("gortex-backup.exe");
 
-        if target_exe.is_file() {
-            let _ = fs::rename(&target_exe, &backup_exe);
+        if target_exe.is_file() && fs::rename(&target_exe, &backup_exe).is_err() {
+            let _ = fs::copy(&target_exe, &backup_exe);
+            let _ = fs::remove_file(&target_exe);
         }
 
-        if let Err(e) = fs::rename(&staged_exe, &target_exe) {
-            if backup_exe.is_file() {
-                let _ = fs::rename(&backup_exe, &target_exe);
+        if let Err(rename_err) = fs::rename(&staged_exe, &target_exe) {
+            if let Err(copy_err) = fs::copy(&staged_exe, &target_exe) {
+                if backup_exe.is_file() && fs::rename(&backup_exe, &target_exe).is_err() {
+                    let _ = fs::copy(&backup_exe, &target_exe);
+                }
+                return Err(format!("替换 Gortex 可执行文件失败 ({}): {}", rename_err, copy_err));
             }
-            let _ = fs::remove_dir_all(&staging_dir);
-            return Err(format!("替换 Gortex 可执行文件失败: {}", e));
         }
-
-        if backup_exe.is_file() {
-            let _ = fs::remove_file(&backup_exe);
-        }
-        let _ = fs::remove_dir_all(&staging_dir);
 
         // 5. Clean up obsolete legacy single-file prompt doc and register user PATH
         cleanup_legacy_global_prompts(&install_root);
         let _ = fs::write(install_root.join(".gortex-version"), &target_release.tag_name);
         let user_path_ok = register_gortex_user_path(&bin_dir).is_ok();
         Self::set_cached_user_path_status(user_path_ok);
+        temp_guard.cleanup();
 
         // 6. Invalidate caches
         {
@@ -3377,9 +3529,10 @@ impl GortexService {
 
 
 
-    fn remove_global_mcp_config_only(
+    fn remove_global_mcp_config_only_with_hooks(
         agent: &str,
         install_root: &Path,
+        clean_legacy_hooks: bool,
         warnings: &mut Vec<String>,
     ) {
         match agent {
@@ -3402,7 +3555,17 @@ impl GortexService {
                 }
             }
         }
-        crate::tools::gortex::legacy_hook_cleaner::clean_legacy_gortex_hooks_for_agent(agent, install_root);
+        if clean_legacy_hooks {
+            crate::tools::gortex::legacy_hook_cleaner::clean_legacy_gortex_hooks_for_agent(agent, install_root);
+        }
+    }
+
+    fn remove_global_mcp_config_only(
+        agent: &str,
+        install_root: &Path,
+        warnings: &mut Vec<String>,
+    ) {
+        Self::remove_global_mcp_config_only_with_hooks(agent, install_root, true, warnings);
     }
 
     fn unique_all_global_prompt_paths() -> Vec<PathBuf> {
@@ -3694,6 +3857,110 @@ impl GortexService {
         Ok(warnings)
     }
 
+    /// 全局“移除 MCP”核心实现（可被“移除 MCP”按钮和“卸载”共用）：
+    /// 即使此前未点击过“注册 MCP”，也会全量清理 7 个平台的全局 MCP/提示词以及全部已知项目的项目级 MCP/规则/.gortex 目录。
+    fn remove_mcp_global_locked(
+        install_root: &Path,
+        exe_str: &str,
+        clean_legacy_hooks: bool,
+        clear_project_switches: bool,
+        extra_projects: &[String],
+    ) -> Result<(Vec<String>, bool), String> {
+        let config_path = install_root.join("config").join("gortex").join("config.yaml");
+
+        // 第一时间关闭总开关、全部平台开关、全部项目开关并清空巡检快照
+        let tracked_snapshot = Self::get_tracked_projects();
+        let _updated_cfg = Self::update_app_config_and_sync(|cfg| {
+            cfg.gortex_mcp_enabled = 0;
+            for &agent in GORTEX_AGENTS {
+                cfg.set_platform_mcp_enabled(agent, false);
+            }
+            if clear_project_switches {
+                cfg.gortex_project_mcp_switches.clear();
+            } else {
+                let existing_keys: Vec<String> =
+                    cfg.gortex_project_mcp_switches.keys().cloned().collect();
+                for k in existing_keys {
+                    if path_list_contains(&tracked_snapshot, &k) {
+                        cfg.set_project_mcp_enabled(&k, false);
+                    } else {
+                        cfg.remove_project_mcp_switch(&k);
+                    }
+                }
+                for p in &tracked_snapshot {
+                    cfg.set_project_mcp_enabled(p, false);
+                }
+            }
+        })?;
+        clear_mcp_patrol_snapshots();
+
+        let mut warnings = Vec::new();
+        cleanup_legacy_global_prompts(install_root);
+        if clean_legacy_hooks {
+            let _ = crate::tools::gortex::legacy_hook_cleaner::clean_all_legacy_gortex_hooks(install_root);
+        }
+
+        // 1. 全 7 个平台全局 MCP（Codex 仅删 [mcp_servers.gortex]，保留两项输入大小限制参数）
+        for agent in GORTEX_AGENTS {
+            Self::remove_global_mcp_config_only_with_hooks(
+                agent,
+                install_root,
+                clean_legacy_hooks,
+                &mut warnings,
+            );
+        }
+
+        // 2. 无条件移除所有全局内置提示词块（包含共享的 GEMINI.md）
+        for p in Self::unique_all_global_prompt_paths() {
+            if let Err(e) = remove_gortex_prompt(&p, "") {
+                warnings.push(format!("移除全局提示词 ({}): {}", p.display(), e));
+            }
+        }
+
+        // 3. 彻底移除所有已 track 与曾受管项目的 .gortex、.gortex.yaml、项目级 MCP、Cursor 规则与 git exclude
+        let ownership_snapshot = read_gortex_ownership(install_root).unwrap_or_default();
+        let mut targets = Self::collect_all_known_project_paths(&config_path, Some(exe_str));
+        for owned_proj in gortex_all_projects_from_ownership(&ownership_snapshot) {
+            if !path_list_contains(&targets, &owned_proj) {
+                targets.push(owned_proj);
+            }
+        }
+        for legacy_proj in Self::read_legacy_projects_json_only() {
+            if !path_list_contains(&targets, &legacy_proj) {
+                targets.push(legacy_proj);
+            }
+        }
+        for extra_proj in extra_projects {
+            let clean = clean_path_str(extra_proj);
+            if !clean.is_empty() && !path_list_contains(&targets, &clean) {
+                targets.push(clean);
+            }
+        }
+        Self::cleanup_project_gortex_artifacts(
+            exe_str,
+            &targets,
+            install_root,
+            true,
+            &mut warnings,
+        );
+
+        // 4. 清空 MCP/提示词归属账本（保留 PATH 归属）
+        if let Ok(mut ownership) = read_gortex_ownership(install_root) {
+            ownership.platforms.clear();
+            ownership.project_mcp.clear();
+            ownership.project_prompts.clear();
+            ownership.artifacts.clear();
+            ownership.project_mcp_enabled = false;
+            let _ = write_gortex_ownership(install_root, &ownership);
+        }
+
+        refresh_watch_enforcer_snapshots(&config_path, &Self::get_project_registry_path());
+        clear_mcp_patrol_snapshots();
+
+        let need_reload = !targets.is_empty() && Self::get_daemon_status().0;
+        Ok((warnings, need_reload))
+    }
+
     pub async fn remove_mcp(platform: Option<&str>) -> Result<Vec<String>, String> {
         let platform_owned = match platform {
             Some(raw) if !raw.trim().is_empty() => {
@@ -3727,74 +3994,8 @@ impl GortexService {
                 return Ok((warnings, false));
             }
 
-            // 第一时间关闭总开关、全部平台开关、全部项目开关并清空巡检快照
-            let tracked_snapshot = Self::get_tracked_projects();
-            let _updated_cfg = Self::update_app_config_and_sync(|cfg| {
-                cfg.gortex_mcp_enabled = 0;
-                for &agent in GORTEX_AGENTS {
-                    cfg.set_platform_mcp_enabled(agent, false);
-                }
-                let existing_keys: Vec<String> =
-                    cfg.gortex_project_mcp_switches.keys().cloned().collect();
-                for k in existing_keys {
-                    if path_list_contains(&tracked_snapshot, &k) {
-                        cfg.set_project_mcp_enabled(&k, false);
-                    } else {
-                        cfg.remove_project_mcp_switch(&k);
-                    }
-                }
-                for p in &tracked_snapshot {
-                    cfg.set_project_mcp_enabled(p, false);
-                }
-            })?;
-            clear_mcp_patrol_snapshots();
-
-            let mut warnings = Vec::new();
-            cleanup_legacy_global_prompts(&install_root);
-            let _ = crate::tools::gortex::legacy_hook_cleaner::clean_all_legacy_gortex_hooks(&install_root);
-
-            // 1. 全 7 个平台全局 MCP（Codex 仅删 [mcp_servers.gortex]，保留两项输入大小限制参数）
-            for agent in GORTEX_AGENTS {
-                Self::remove_global_mcp_config_only(agent, &install_root, &mut warnings);
-            }
-
-            // 2. 无条件移除所有全局内置提示词块（包含共享的 GEMINI.md）
-            for p in Self::unique_all_global_prompt_paths() {
-                if let Err(e) = remove_gortex_prompt(&p, "") {
-                    warnings.push(format!("移除全局提示词 ({}): {}", p.display(), e));
-                }
-            }
-
-            // 3. 彻底移除所有已 track 与曾受管项目的 .gortex、.gortex.yaml、项目级 MCP、Cursor 规则与 git exclude
-            let ownership_snapshot = read_gortex_ownership(&install_root).unwrap_or_default();
-            let mut targets = Self::collect_all_known_project_paths(&config_path, Some(&exe_str));
-            for owned_proj in gortex_all_projects_from_ownership(&ownership_snapshot) {
-                if !path_list_contains(&targets, &owned_proj) {
-                    targets.push(owned_proj);
-                }
-            }
-            Self::cleanup_project_gortex_artifacts(
-                &exe_str,
-                &targets,
-                &install_root,
-                true,
-                &mut warnings,
-            );
-
-            // 4. 清空 MCP/提示词归属账本（保留 PATH 归属）
-            if let Ok(mut ownership) = read_gortex_ownership(&install_root) {
-                ownership.platforms.clear();
-                ownership.project_mcp.clear();
-                ownership.project_prompts.clear();
-                ownership.artifacts.clear();
-                ownership.project_mcp_enabled = false;
-                let _ = write_gortex_ownership(&install_root, &ownership);
-            }
-
-            refresh_watch_enforcer_snapshots(&config_path, &Self::get_project_registry_path());
-            clear_mcp_patrol_snapshots();
-
-            let need_reload = !targets.is_empty() && Self::get_daemon_status().0;
+            let (warnings, need_reload) =
+                Self::remove_mcp_global_locked(&install_root, &exe_str, true, false, &[])?;
             info!("已全面移除全平台及项目级 Gortex MCP 与提示词（总开关=0，已保留 Codex 大小参数与 track 列表）");
             Ok((warnings, need_reload))
         })
@@ -5206,97 +5407,81 @@ impl GortexService {
                 return Err("Gortex daemon 正在运行，请先停止 daemon 后再卸载".to_string());
             }
             let _pause_guard = pause_reconcile();
+            Self::cancel_daemon_ready_monitor();
 
+            let install_root = Self::get_install_dir();
+            let exe_str = Self::get_executable_path().to_string_lossy().to_string();
             let old_switches: Vec<String> = Self::read_app_config()
                 .gortex_project_mcp_switches
                 .into_keys()
                 .collect();
-            let _ = Self::set_mcp_enabled(false);
-            let _ = Self::update_app_config_and_sync(|cfg| {
-                cfg.gortex_mcp_enabled = 0;
-                for &agent in GORTEX_AGENTS {
-                    cfg.set_platform_mcp_enabled(agent, false);
-                }
-                cfg.gortex_project_mcp_switches.clear();
-            });
-            clear_mcp_patrol_snapshots();
 
-            let mut warnings = Vec::new();
-            let install_root = Self::get_install_dir();
-            let exe_str = Self::get_executable_path().to_string_lossy().to_string();
-            let config_path = install_root.join("config").join("gortex").join("config.yaml");
-            let ownership_snapshot = read_gortex_ownership(&install_root).unwrap_or_default();
-
-            // 0. 收集所有已记录或曾配置过的项目路径，确保卸载时不残留任何项目级 MCP / .gortex / .gortex.yaml / exclude
-            let mut cleanup_targets = Self::get_tracked_projects();
-            for p in read_gortex_config_repo_paths(&config_path) {
-                if !path_list_contains(&cleanup_targets, &p) {
-                    cleanup_targets.push(p);
-                }
-            }
-            for p in gortex_all_projects_from_ownership(&ownership_snapshot) {
-                if !path_list_contains(&cleanup_targets, &p) {
-                    cleanup_targets.push(p);
-                }
-            }
-            for p in old_switches {
-                if !path_list_contains(&cleanup_targets, &p) {
-                    cleanup_targets.push(p);
-                }
-            }
-
-            // 1. 移除全部全局 MCP、全局提示词与旧版全局提示词/Hook
-            cleanup_legacy_global_prompts(&install_root);
-            let _ = crate::tools::gortex::legacy_hook_cleaner::clean_all_legacy_gortex_hooks(&install_root);
-            for agent in GORTEX_AGENTS {
-                Self::remove_global_mcp_config_only(agent, &install_root, &mut warnings);
-            }
-            for p in Self::unique_all_global_prompt_paths() {
-                if let Err(e) = remove_gortex_prompt(&p, "") {
-                    warnings.push(format!("移除全局提示词 ({}): {}", p.display(), e));
-                }
-            }
-
-            // 2. 彻底清理全部项目级 MCP、规则文件、.gortex 目录、.gortex.yaml 受管段与 .git/info/exclude
-            Self::cleanup_project_gortex_artifacts(
-                &exe_str,
-                &cleanup_targets,
+            // 1. 调用后台全局“移除 MCP”功能：
+            // 即使此前未点击“注册 MCP”，也全面清理 7 个平台的全局 MCP/提示词及全部项目级 MCP/.gortex 配置；
+            // 本项目 Gortex 未设计 Hook，卸载流程不处理 Hook，也不触发 daemon reload。
+            let (mut warnings, _) = Self::remove_mcp_global_locked(
                 &install_root,
+                &exe_str,
+                false,
                 true,
-                &mut warnings,
-            );
-            if let Ok(mut ownership) = read_gortex_ownership(&install_root) {
-                ownership.platforms.clear();
-                ownership.project_mcp.clear();
-                ownership.project_prompts.clear();
-                ownership.artifacts.clear();
-                ownership.project_mcp_enabled = false;
-                let _ = write_gortex_ownership(&install_root, &ownership);
+                &old_switches,
+            )?;
+
+            // 2. 移除当前用户 PATH 中受管 gortex\bin 条目（兼容不同大小写目录名）
+            let mut bin_dirs = vec![install_root.join("bin")];
+            for dir in Self::find_sibling_gortex_dirs() {
+                let candidate = dir.join("bin");
+                if !bin_dirs.contains(&candidate) {
+                    bin_dirs.push(candidate);
+                }
             }
-
-            // 3. Stop monitor & all processes
-            Self::cancel_daemon_ready_monitor();
-            let _ = Self::stop_all_processes(GORTEX_PROCESS_STOP_TIMEOUT);
-
-            // 4. Clear tracked projects registry
-            let _ = Self::save_tracked_projects(&[]);
-
-            // 5. Remove managed user PATH entry
-            let bin_dir = install_root.join("bin");
-            if query_gortex_user_path_status(&bin_dir).0 {
-                let _ = remove_gortex_user_path(&bin_dir);
+            for bin_dir in bin_dirs {
+                if query_gortex_user_path_status(&bin_dir).0 {
+                    if let Err(e) = remove_gortex_user_path(&bin_dir) {
+                        warnings.push(format!("移除用户 PATH 失败 ({}): {}", bin_dir.display(), e));
+                    }
+                }
             }
             Self::set_cached_user_path_status(false);
 
-            // 6. Remove Gortex directory
-            if install_root.is_dir() {
-                if let Err(e) = fs::remove_dir_all(&install_root) {
-                    warnings.push(format!("删除 Gortex 目录失败: {}", e));
+            // 3. 强制杀死系统内所有 gortex 相关进程（包括全部 gortex-bridge 桥接进程和全部 gortex.exe 进程），
+            // 不管进程是否属于本项目，彻底释放文件占用并防止桥接断线重拉新进程。
+            if let Err(e) = Self::force_kill_all_gortex_processes_for_uninstall(GORTEX_PROCESS_STOP_TIMEOUT) {
+                warnings.push(e);
+            }
+
+            // 4. 清空本地 track 项目记录与状态缓存（含旧版 gortex-projects.json）
+            let _ = Self::save_tracked_projects(&[]);
+            let legacy_projects = crate::common::config::runtime_config_dir().join("gortex-projects.json");
+            if legacy_projects.is_file() {
+                let _ = fs::remove_file(&legacy_projects);
+            }
+            Self::clear_tracked_status_cache();
+            Self::clear_active_task();
+            {
+                let mut lock = PENDING_TASKS.lock().unwrap_or_else(|e| e.into_inner());
+                lock.clear();
+            }
+            {
+                let mut lock = CACHED_VERSION.lock().unwrap_or_else(|e| e.into_inner());
+                *lock = None;
+            }
+
+            // 5. 删除主程序 exe 同级目录下所有名为 gortex 的目录（不区分大小写，兼容 gortex / Gortex / GORTEX 等命名）
+            let mut dirs_to_remove = Self::find_sibling_gortex_dirs();
+            if install_root.is_dir() && !dirs_to_remove.contains(&install_root) {
+                dirs_to_remove.push(install_root);
+            }
+            for dir in dirs_to_remove {
+                if dir.is_dir() {
+                    if let Err(e) = fs::remove_dir_all(&dir) {
+                        warnings.push(format!("删除 Gortex 目录失败 ({}): {}", dir.display(), e));
+                    }
                 }
             }
 
             Ok(GortexOperationResponse {
-                message: "Gortex MCP、项目级接入配置、daemon、项目记录及同级 Gortex 目录已彻底清理；其他 MCP 和项目源码保留。".to_string(),
+                message: "Gortex 全平台与项目级 MCP、用户 PATH、全部 gortex/gortex-bridge 进程、项目记录及同级 gortex 目录已彻底清理；其他 MCP 和项目源码保留。".to_string(),
                 warnings: if warnings.is_empty() { None } else { Some(warnings) },
             })
         })

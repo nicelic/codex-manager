@@ -144,6 +144,21 @@ impl Default for AppConfig {
     }
 }
 
+pub fn runtime_exe_dir() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        let clean = crate::common::windows::strip_windows_verbatim_prefix(&exe);
+        if let Some(parent) = clean.parent() {
+            return parent.to_path_buf();
+        }
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+/// 返回主程序同级目录下的临时下载/解压目录 `<exe所在目录>/temp`
+pub fn runtime_temp_dir() -> PathBuf {
+    runtime_exe_dir().join("temp")
+}
+
 pub fn runtime_config_dir() -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(parent) = exe.parent() {

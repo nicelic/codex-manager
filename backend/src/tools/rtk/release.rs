@@ -9,7 +9,10 @@ use super::assistant::{
     RTK_CLAUDE_AGENT_INSTRUCTIONS, RTK_CODEX_AGENT_INSTRUCTIONS, RTK_CODEX_COMMANDS,
 };
 use super::types::{RtkReleaseListResponse, RtkReleaseOption};
-use crate::common::downloader::{build_http_client, fetch_github_releases, parse_sha256_manifest, GithubRelease};
+use crate::common::downloader::{
+    build_http_client, fetch_github_releases, move_staging_dir_into, parse_sha256_manifest,
+    GithubRelease, ScopedTempWorkDir,
+};
 
 const RTK_REPO: &str = "rtk-ai/rtk";
 const RTK_WINDOWS_ASSET_NAME: &str = "rtk-x86_64-pc-windows-msvc.zip";
@@ -127,8 +130,9 @@ pub async fn download_and_install_rtk(
 
     let expected_hash = parse_checksum(&checksum_text, &zip_asset.name)?;
 
-    // 3. 下载 ZIP 文件到临时目录
-    let temp_zip_path = std::env::temp_dir().join(format!("rtk_download_{}.zip", chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)));
+    // 3. 在主程序同级 temp 目录创建本次下载与解压工作区（离开作用域自动清理，不留临时残留）
+    let temp_guard = ScopedTempWorkDir::new_in_runtime_temp("rtk")?;
+    let temp_zip_path = temp_guard.path().join("rtk.zip");
     let zip_bytes = client
         .get(&zip_asset.browser_download_url)
         .send()
@@ -148,19 +152,14 @@ pub async fn download_and_install_rtk(
     let actual_hash = hex::encode(hasher.finalize()).to_lowercase();
 
     if actual_hash != expected_hash {
-        let _ = fs::remove_file(&temp_zip_path);
         return Err(format!("RTK 安装包 SHA-256 校验失败，期望 {}，实际 {}", expected_hash, actual_hash));
     }
 
-    // 5. 解压到临时 staging 目录
-    let parent_dir = install_dir.parent().unwrap_or(Path::new("."));
-    fs::create_dir_all(parent_dir).map_err(|e| format!("创建安装目录失败: {}", e))?;
-
-    let staging_dir = parent_dir.join(format!(".rtk-staging-{}", chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)));
-    let _ = fs::remove_dir_all(&staging_dir);
+    // 5. 解压到主程序同级 temp 内的 staging 目录
+    let staging_dir = temp_guard.path().join("staging");
     fs::create_dir_all(&staging_dir).map_err(|e| format!("创建临时解压目录失败: {}", e))?;
 
-    let extract_res = (|| -> Result<(), String> {
+    {
         let file = File::open(&temp_zip_path).map_err(|e| format!("打开 ZIP 失败: {}", e))?;
         let mut archive = ZipArchive::new(BufReader::new(file)).map_err(|e| format!("解析 ZIP 失败: {}", e))?;
 
@@ -189,32 +188,22 @@ pub async fn download_and_install_rtk(
         if !seen_rtk_exe {
             return Err("RTK ZIP 中未找到 rtk.exe".to_string());
         }
-
-        Ok(())
-    })();
-
-    let _ = fs::remove_file(&temp_zip_path);
-
-    if let Err(err) = extract_res {
-        let _ = fs::remove_dir_all(&staging_dir);
-        return Err(err);
     }
 
-    // 6. 原子替换并写入文档
+    // 6. 原子替换安装目录（若跨盘符则自动复制兜底）
     if install_dir.exists() {
         let _ = fs::remove_dir_all(install_dir);
     }
 
-    if let Err(e) = fs::rename(&staging_dir, install_dir) {
-        let _ = fs::remove_dir_all(&staging_dir);
-        return Err(format!("重命名 RTK-AI 目录失败: {}", e));
-    }
+    move_staging_dir_into(&staging_dir, install_dir)
+        .map_err(|e| format!("部署 RTK-AI 目录失败: {}", e))?;
 
-    // 7. 写入内置文档与版本标记
+    // 7. 写入内置文档与版本标记并显式清理 temp 目录
     let _ = fs::write(install_dir.join(".rtk-version"), format!("{}\n", release.tag_name));
     let _ = fs::write(install_dir.join("RTK-Codex-commands.md"), RTK_CODEX_COMMANDS);
     let _ = fs::write(install_dir.join("RTK-Codex-agent-instructions.md"), RTK_CODEX_AGENT_INSTRUCTIONS);
     let _ = fs::write(install_dir.join("RTK-Claude-agent-instructions.md"), RTK_CLAUDE_AGENT_INSTRUCTIONS);
+    temp_guard.cleanup();
 
     info!("RTK {} installed to {:?}", release.tag_name, install_dir);
     Ok(())

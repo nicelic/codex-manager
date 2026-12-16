@@ -9,7 +9,8 @@ use crate::common::windows::{canonicalize_clean, strip_windows_verbatim_prefix};
 
 use super::types::{SnipReleaseListResponse, SnipReleaseOption};
 use crate::common::downloader::{
-    download_file, fetch_github_releases, parse_sha256_manifest, GithubRelease, GithubReleaseAsset,
+    download_file, fetch_github_releases, move_staging_dir_into, parse_sha256_manifest,
+    GithubRelease, GithubReleaseAsset, ScopedTempWorkDir,
 };
 
 const SNIP_REPO: &str = "edouard-claude/snip";
@@ -106,22 +107,17 @@ pub async fn download_and_install_snip(
         .find(|a| a.name == "checksums.txt")
         .ok_or_else(|| "该版本缺少 checksums.txt，无法校验 snip 安装包".to_string())?;
 
-    let temp_dir = std::env::temp_dir();
-    let temp_zip = temp_dir.join(format!(
-        "snip_download_{}.zip",
-        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
-    ));
-    let temp_checksum = temp_dir.join(format!(
-        "snip_checksum_{}.txt",
-        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
-    ));
+    // 在主程序同级 temp 目录创建本次下载与解压工作区（离开作用域自动清理，不留临时残留）
+    let temp_guard = ScopedTempWorkDir::new_in_runtime_temp("snip")?;
+    let temp_zip = temp_guard.path().join("snip.zip");
+    let temp_checksum = temp_guard.path().join("checksums.txt");
+    let staging_dir = temp_guard.path().join("staging");
 
     info!("Downloading Snip checksums from {}", checksum_asset.browser_download_url);
     download_file(&checksum_asset.browser_download_url, &temp_checksum, proxy_url).await?;
 
-    let checksum_text = fs::read_to_string(&temp_checksum);
-    let _ = fs::remove_file(&temp_checksum);
-    let checksum_text = checksum_text.map_err(|e| format!("读取 snip 校验文件失败: {}", e))?;
+    let checksum_text = fs::read_to_string(&temp_checksum)
+        .map_err(|e| format!("读取 snip 校验文件失败: {}", e))?;
     let expected_hash = parse_checksum(&checksum_text, &asset.name)?;
 
     info!("Downloading Snip ZIP from {}", asset.browser_download_url);
@@ -134,26 +130,20 @@ pub async fn download_and_install_snip(
     let actual_hash = hex::encode(hasher.finalize()).to_ascii_lowercase();
 
     if expected_hash != actual_hash {
-        let _ = fs::remove_file(&temp_zip);
         return Err("snip 安装包 SHA-256 校验失败".to_string());
     }
 
-    let install_result = install_snip_zip(&temp_zip, install_dir);
-    let _ = fs::remove_file(&temp_zip);
+    let install_result = install_snip_zip(&temp_zip, &staging_dir, install_dir);
+    temp_guard.cleanup();
     install_result
 }
 
-fn install_snip_zip(zip_path: &Path, install_dir: &Path) -> Result<(), String> {
+fn install_snip_zip(zip_path: &Path, staging_dir: &Path, install_dir: &Path) -> Result<(), String> {
     let file = File::open(zip_path).map_err(|e| format!("打开 snip ZIP 失败: {}", e))?;
     let mut archive = ZipArchive::new(BufReader::new(file))
         .map_err(|e| format!("解析 snip ZIP 失败: {}", e))?;
 
-    let parent_dir = install_dir.parent().unwrap_or_else(|| Path::new("."));
-    let staging_dir = parent_dir.join(format!(
-        ".snip-install-{}",
-        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
-    ));
-    fs::create_dir_all(&staging_dir)
+    fs::create_dir_all(staging_dir)
         .map_err(|e| format!("创建临时安装目录失败: {}", e))?;
 
     let mut found = false;
@@ -170,7 +160,6 @@ fn install_snip_zip(zip_path: &Path, install_dir: &Path) -> Result<(), String> {
         let file_name = Path::new(&name).file_name().and_then(|f| f.to_str()).unwrap_or("");
         if file_name.eq_ignore_ascii_case("snip.exe") {
             if found {
-                let _ = fs::remove_dir_all(&staging_dir);
                 return Err("snip ZIP 中存在多个 snip.exe".to_string());
             }
 
@@ -184,19 +173,13 @@ fn install_snip_zip(zip_path: &Path, install_dir: &Path) -> Result<(), String> {
     }
 
     if !found {
-        let _ = fs::remove_dir_all(&staging_dir);
         return Err("snip ZIP 中没有 snip.exe".to_string());
     }
 
-    if let Err(e) = remove_owned_snip_directory(install_dir) {
-        let _ = fs::remove_dir_all(&staging_dir);
-        return Err(e);
-    }
+    remove_owned_snip_directory(install_dir)?;
 
-    if let Err(e) = fs::rename(&staging_dir, install_dir) {
-        let _ = fs::remove_dir_all(&staging_dir);
-        return Err(format!("重命名 Snip 目录失败: {}", e));
-    }
+    move_staging_dir_into(staging_dir, install_dir)
+        .map_err(|e| format!("部署 Snip 目录失败: {}", e))?;
 
     Ok(())
 }

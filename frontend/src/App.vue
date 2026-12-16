@@ -2042,10 +2042,10 @@ async function untrackGortexProject(pathValue, allowRecordCleanup = false) {
 }
 
 function requestUninstallGortex(event) {
-  if (gortexUninstallBlocked.value || (!gortex.managedInstalled && !gortex.managedRootExists && !gortex.trackedProjects.length && !gortex.projectMCPEnabled && !gortex.patrolActive && !gortex.projectMCPProjects.length && !gortex.codexConfigured && !gortex.claudeConfigured && !gortex.cursorConfigured && !gortex.copilotConfigured && !gortex.openCodeConfigured && !gortex.antigravityConfigured && !gortex.geminiConfigured && !gortex.userPath)) return
+  if (gortexUninstallBlocked.value || (!gortex.integrationPresent && !gortex.managedInstalled && !gortex.managedRootExists && !gortex.anyProcessRunning && !gortex.trackedProjects.length && !gortex.projectMCPEnabled && !gortex.patrolActive && !gortex.projectMCPProjects.length && !gortex.codexConfigured && !gortex.claudeConfigured && !gortex.cursorConfigured && !gortex.copilotConfigured && !gortex.openCodeConfigured && !gortex.antigravityConfigured && !gortex.geminiConfigured && !gortex.userPath)) return
   openConfirmation({
     title: '确定卸载 Gortex 吗？',
-    description: '将停止 daemon、取消已记录项目的 track、移除名为 gortex 的 MCP 配置，清理当前受管路径下仍在运行的 Gortex 进程，并删除 code-Manager.exe 同级受管 Gortex 目录。即使 Codex 的 gortex mcp 仍在运行，也会在卸载时结束它；其他 MCP、项目文件和用户目录中的非受管文件会保留。',
+    description: '将调用后台全局“移除 MCP”功能全面清理 7 个平台及项目级 MCP 与提示词（即使未点击过注册 MCP 也会全量清理防残留），移除用户级 PATH，强制杀死系统内所有 gortex.exe 与 gortex-bridge 进程（不限是否属于本项目），并删除主程序同级 gortex 目录（不区分大小写）；其他 MCP 和项目源码会保留。',
     onConfirm: uninstallGortex,
     trigger: event?.currentTarget,
   })
@@ -3101,7 +3101,7 @@ onBeforeUnmount(() => {
             >
               {{ gortexGlobalMcpButtonText }}
             </button>
-            <button type="button" class="delete-button" :disabled="gortexUninstallBlocked || !gortex.integrationPresent" @click="requestUninstallGortex">{{ gortex.installing || gortex.installWorking ? '安装中…' : (gortex.running ? '运行中不可卸载' : ((!gortex.statusKnown || gortex.loading) ? '确认状态…' : '卸载')) }}</button>
+            <button type="button" class="delete-button" :disabled="gortexUninstallBlocked || (!gortex.integrationPresent && !gortex.managedInstalled && !gortex.managedRootExists && !gortex.anyProcessRunning)" @click="requestUninstallGortex">{{ gortex.installing || gortex.installWorking ? '安装中…' : (gortex.running ? '运行中不可卸载' : ((!gortex.statusKnown || gortex.loading) ? '确认状态…' : '卸载')) }}</button>
             <button type="button" :disabled="gortexBusy || !gortex.managedInstalled" @click="runGortexDiagnostics">{{ gortexDiagnostics.loading ? '验证中…' : '验证 doctor/status' }}</button>
             <button
               type="button"

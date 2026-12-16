@@ -1,10 +1,109 @@
 use std::fs::{self, File};
 use std::io::{BufReader, copy};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 use zip::ZipArchive;
+
+static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// 主程序同级 `temp` 临时目录管理守卫：
+/// 统一在 `<主程序所在目录>/temp/<prefix>-<pid>-<seq>` 下存放下载包与解压临时文件；
+/// 无论任务成功、失败或提前返回，离开作用域后都会自动删除工作子目录，
+/// 并在 `temp` 目录为空时一并移除 `temp` 本身，确保不留任何临时残留。
+pub struct ScopedTempWorkDir {
+    temp_root: PathBuf,
+    work_dir: PathBuf,
+}
+
+impl ScopedTempWorkDir {
+    pub fn new_in(temp_root: PathBuf, prefix: &str) -> Result<Self, String> {
+        fs::create_dir_all(&temp_root)
+            .map_err(|e| format!("创建临时根目录失败 ({}): {}", temp_root.display(), e))?;
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let seq = TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let work_dir = temp_root.join(format!("{}-{}-{}-{}", prefix, std::process::id(), nanos, seq));
+        fs::create_dir_all(&work_dir)
+            .map_err(|e| format!("创建临时工作目录失败 ({}): {}", work_dir.display(), e))?;
+        Ok(Self {
+            temp_root,
+            work_dir,
+        })
+    }
+
+    pub fn new_in_runtime_temp(prefix: &str) -> Result<Self, String> {
+        Self::new_in(crate::common::config::runtime_temp_dir(), prefix)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.work_dir
+    }
+
+    pub fn cleanup(&self) {
+        if self.work_dir.exists() {
+            let _ = fs::remove_dir_all(&self.work_dir);
+        }
+        if self.temp_root.is_dir() {
+            let is_empty = fs::read_dir(&self.temp_root)
+                .map(|mut entries| entries.next().is_none())
+                .unwrap_or(false);
+            if is_empty {
+                let _ = fs::remove_dir(&self.temp_root);
+            }
+        }
+    }
+}
+
+impl Drop for ScopedTempWorkDir {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
+/// 递归复制目录内容（当跨卷无法原子重命名时的兜底方案）
+pub fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst)
+        .map_err(|e| format!("创建目标目录失败 ({}): {}", dst.display(), e))?;
+    let entries = fs::read_dir(src)
+        .map_err(|e| format!("读取源目录失败 ({}): {}", src.display(), e))?;
+    for entry in entries.flatten() {
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        if src_path.is_dir() {
+            copy_dir_recursive(&src_path, &dst_path)?;
+        } else {
+            fs::copy(&src_path, &dst_path)
+                .map_err(|e| format!("复制文件失败 ({} -> {}): {}", src_path.display(), dst_path.display(), e))?;
+        }
+    }
+    Ok(())
+}
+
+/// 将暂存目录移动至目标目录；若跨盘符重命名失败则回退为递归复制
+pub fn move_staging_dir_into(staging_dir: &Path, target_dir: &Path) -> Result<(), String> {
+    if let Some(parent) = target_dir.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("创建目标父目录失败 ({}): {}", parent.display(), e))?;
+    }
+    match fs::rename(staging_dir, target_dir) {
+        Ok(()) => Ok(()),
+        Err(rename_err) => {
+            warn!(
+                "重命名暂存目录失败，尝试复制兜底 ({} -> {}): {}",
+                staging_dir.display(),
+                target_dir.display(),
+                rename_err
+            );
+            copy_dir_recursive(staging_dir, target_dir)
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GithubReleaseAsset {
@@ -236,17 +335,15 @@ pub async fn download_and_extract_zip(
     dest_dir: &Path,
     proxy_url: Option<&str>,
 ) -> Result<(), String> {
-    let temp_dir = std::env::temp_dir();
-    let temp_zip = temp_dir.join(format!("cm_download_{}.zip", chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)));
+    let temp_guard = ScopedTempWorkDir::new_in_runtime_temp("download")?;
+    let temp_zip = temp_guard.path().join("download.zip");
 
     info!("Downloading {} to {:?}", download_url, temp_zip);
     download_file(download_url, &temp_zip, proxy_url).await?;
 
     info!("Extracting {:?} to {:?}", temp_zip, dest_dir);
     let result = extract_zip(&temp_zip, dest_dir);
-
-    // Clean up temporary zip file
-    let _ = fs::remove_file(&temp_zip);
+    temp_guard.cleanup();
     result
 }
 
@@ -283,5 +380,36 @@ mod checksum_tests {
             &format!("{}  {}\n{}  {}", hash, asset, hash, asset),
             asset,
         ).is_err());
+    }
+
+    #[test]
+    fn scoped_temp_work_dir_cleans_up_without_residue() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let host_dir = std::env::temp_dir().join(format!("cm_scoped_temp_{}_{}", std::process::id(), nonce));
+        let temp_root = host_dir.join("temp");
+
+        {
+            let guard = super::ScopedTempWorkDir::new_in(temp_root.clone(), "gortex").unwrap();
+            assert!(temp_root.is_dir());
+            assert!(guard.path().is_dir());
+            std::fs::write(guard.path().join("gortex.zip"), b"dummy").unwrap();
+        }
+        assert!(!temp_root.exists(), "temp root must be deleted once empty");
+
+        // Concurrent tasks share temp_root safely and delete it after last task completes
+        let g1 = super::ScopedTempWorkDir::new_in(temp_root.clone(), "rtk").unwrap();
+        let g2 = super::ScopedTempWorkDir::new_in(temp_root.clone(), "snip").unwrap();
+        std::fs::write(g1.path().join("rtk.zip"), b"a").unwrap();
+        std::fs::write(g2.path().join("snip.zip"), b"b").unwrap();
+        drop(g1);
+        assert!(temp_root.is_dir(), "temp root must remain while g2 is active");
+        assert!(g2.path().is_dir());
+        drop(g2);
+        assert!(!temp_root.exists(), "temp root must be removed after g2 finishes");
+
+        let _ = std::fs::remove_dir_all(&host_dir);
     }
 }

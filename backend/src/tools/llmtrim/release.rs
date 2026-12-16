@@ -2,11 +2,14 @@ use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{BufReader, Read};
 use std::path::Path;
-use tracing::{info, warn};
+use tracing::info;
 use zip::ZipArchive;
 
 use super::types::{LlmtrimReleaseListResponse, LlmtrimReleaseOption};
-use crate::common::downloader::{build_http_client, fetch_github_releases, parse_sha256_manifest, GithubReleaseAsset};
+use crate::common::downloader::{
+    build_http_client, fetch_github_releases, move_staging_dir_into, parse_sha256_manifest,
+    GithubReleaseAsset, ScopedTempWorkDir,
+};
 
 pub const LLMTRIM_REPO: &str = "fkiene/llmtrim";
 pub const LLMTRIM_RELEASE_PAGE_SIZE: usize = 5;
@@ -151,13 +154,9 @@ pub async fn download_and_install_llmtrim(
         None => parse_sha256_manifest(&checksum_text, &zip_asset.name)?,
     };
 
-    // 2. 下载 ZIP 安装包到临时文件
-    let temp_dir = std::env::temp_dir();
-    let temp_zip = temp_dir.join(format!(
-        "llmtrim_install_{}_{}.zip",
-        version_tag,
-        chrono::Utc::now().timestamp_millis()
-    ));
+    // 2. 在主程序同级 temp 目录创建本次下载与解压工作区（离开作用域自动清理，不留临时残留）
+    let temp_guard = ScopedTempWorkDir::new_in_runtime_temp("llmtrim")?;
+    let temp_zip = temp_guard.path().join("llmtrim.zip");
 
     let zip_res = client
         .get(&zip_asset.browser_download_url)
@@ -176,7 +175,6 @@ pub async fn download_and_install_llmtrim(
     // 3. 计算并校验 SHA-256
     let actual_hash = compute_file_sha256(&temp_zip)?;
     if !actual_hash.eq_ignore_ascii_case(&expected_hash) {
-        let _ = fs::remove_file(&temp_zip);
         return Err(format!(
             "安装包 SHA-256 校验失败，期望 {}，实际 {}",
             expected_hash, actual_hash
@@ -184,15 +182,12 @@ pub async fn download_and_install_llmtrim(
     }
     info!("LLMTrim 安装包 SHA-256 校验通过: {}", actual_hash);
 
-    // 4. 安全解压至 staging 临时目录
-    let staging_dir = temp_dir.join(format!(
-        "llmtrim_staging_{}_{}",
-        version_tag,
-        chrono::Utc::now().timestamp_millis()
-    ));
-    let _ = fs::create_dir_all(&staging_dir);
+    // 4. 安全解压至主程序同级 temp 内的 staging 目录
+    let staging_dir = temp_guard.path().join("staging");
+    fs::create_dir_all(&staging_dir)
+        .map_err(|e| format!("创建临时解压目录失败: {}", e))?;
 
-    let extract_res = (|| -> Result<(), String> {
+    {
         let file = File::open(&temp_zip).map_err(|e| format!("打开 ZIP 失败: {}", e))?;
         let mut archive = ZipArchive::new(BufReader::new(file)).map_err(|e| format!("解析 ZIP 失败: {}", e))?;
 
@@ -224,38 +219,17 @@ pub async fn download_and_install_llmtrim(
         if !found_exe {
             return Err("ZIP 中未找到 llmtrim.exe 可执行文件".to_string());
         }
-        Ok(())
-    })();
-
-    let _ = fs::remove_file(&temp_zip);
-    if let Err(err) = extract_res {
-        let _ = fs::remove_dir_all(&staging_dir);
-        return Err(err);
     }
 
-    // 5. 原子替换安装目录
+    // 5. 原子替换安装目录（若跨盘符则自动复制兜底）
     if install_dir.exists() {
         let _ = fs::remove_dir_all(install_dir);
     }
-    if let Some(parent) = install_dir.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
+    move_staging_dir_into(&staging_dir, install_dir)?;
 
-    if let Err(e) = fs::rename(&staging_dir, install_dir) {
-        // Fallback copy if rename across drives/mount points fails
-        let _ = fs::create_dir_all(install_dir);
-        if let Ok(entries) = fs::read_dir(&staging_dir) {
-            for entry in entries.flatten() {
-                let dest = install_dir.join(entry.file_name());
-                let _ = fs::copy(entry.path(), dest);
-            }
-        }
-        let _ = fs::remove_dir_all(&staging_dir);
-        warn!("重命名 staging 目录失败，已执行文件复制: {}", e);
-    }
-
-    // 写入版本标记
+    // 写入版本标记并显式清理 temp 目录
     let _ = fs::write(install_dir.join(".llmtrim-version"), format!("{}\n", version_tag));
+    temp_guard.cleanup();
     info!("LLMTrim {} 已成功安装至 {:?}", version_tag, install_dir);
 
     Ok(version_tag)

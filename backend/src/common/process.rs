@@ -270,7 +270,8 @@ pub fn kill_process_by_name(name: &str) -> bool {
         }
     }
 
-    // 2. 遍历 Toolhelp32 快照中所有匹配的 PID，使用 Win32 API TerminateProcess 再次逐个确认强杀
+    // 2. 强制刷新快照后遍历 Toolhelp32 中所有匹配的 PID，使用 Win32 API TerminateProcess 再次逐个确认强杀
+    invalidate_process_cache();
     let pids = find_all_process_ids(name);
     for pid in pids {
         if kill_process_by_pid(pid) {
@@ -278,6 +279,7 @@ pub fn kill_process_by_name(name: &str) -> bool {
         }
     }
 
+    invalidate_process_cache();
     any_killed
 }
 
@@ -382,23 +384,9 @@ pub fn classify_gortex_command_line(command_line: &str) -> GortexProcessKind {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
-pub(crate) fn query_command_lines_for_pids(_pids: &[u32]) -> std::collections::HashMap<u32, String> {
-    std::collections::HashMap::new()
-}
-
 #[cfg(target_os = "windows")]
-pub(crate) fn query_command_lines_for_pids(pids: &[u32]) -> std::collections::HashMap<u32, String> {
+fn query_win32_process_command_lines(filter: &str) -> std::collections::HashMap<u32, String> {
     let mut map = std::collections::HashMap::new();
-    if pids.is_empty() {
-        return map;
-    }
-
-    let filter = pids
-        .iter()
-        .map(|p| format!("ProcessId={}", p))
-        .collect::<Vec<_>>()
-        .join(" OR ");
     let ps_script = format!(
         "Get-CimInstance Win32_Process -Filter \"{}\" -ErrorAction SilentlyContinue | ForEach-Object {{ [PSCustomObject]@{{ ProcessId = $_.ProcessId; CommandLine = [string]$_.CommandLine }} }} | ConvertTo-Json -Compress",
         filter
@@ -447,6 +435,44 @@ pub(crate) fn query_command_lines_for_pids(pids: &[u32]) -> std::collections::Ha
         }
     }
     map
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn query_command_lines_for_pids(_pids: &[u32]) -> std::collections::HashMap<u32, String> {
+    std::collections::HashMap::new()
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn query_command_lines_for_pids(pids: &[u32]) -> std::collections::HashMap<u32, String> {
+    if pids.is_empty() {
+        return std::collections::HashMap::new();
+    }
+    let filter = pids
+        .iter()
+        .map(|p| format!("ProcessId={}", p))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    query_win32_process_command_lines(&filter)
+}
+
+/// 查找系统内所有正在运行的 `gortex-bridge` 桥接子进程 PID（排除当前主进程自身，不限制可执行文件路径或来源项目）
+pub fn find_all_gortex_bridge_pids() -> Vec<u32> {
+    let current_pid = std::process::id();
+    let mut result = Vec::new();
+    #[cfg(target_os = "windows")]
+    {
+        let cmd_map = query_win32_process_command_lines("CommandLine LIKE '%gortex-bridge%'");
+        for (pid, cmd) in cmd_map {
+            if pid == 0 || pid == current_pid || !is_pid_alive(pid) {
+                continue;
+            }
+            // 必须确认命令行参数包含独立的 `gortex-bridge` 子命令，避免目录名碰巧包含该字符串时误杀其他进程
+            if command_line_is_gortex_bridge(&cmd) && !result.contains(&pid) {
+                result.push(pid);
+            }
+        }
+    }
+    result
 }
 
 /// 收集与当前 exe 同路径且非 gortex-bridge 的所有主网关 PID（至少包含当前进程 PID）

@@ -4219,5 +4219,87 @@ projects:
         assert!(GortexService::detect_user_path_patrol_change(Some(true), false));
         assert!(GortexService::detect_user_path_patrol_change(Some(false), true));
     }
+
+    #[test]
+    fn test_find_gortex_dirs_in_is_case_insensitive_and_ignores_files() {
+        let uniq = format!(
+            "gortex_case_scan_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(uniq);
+        std::fs::create_dir_all(&root).unwrap();
+
+        // Empty parent -> no gortex dir
+        assert!(GortexService::find_gortex_dirs_in(&root).is_empty());
+
+        // Unrelated directory or plain file named "gortex" should not match
+        std::fs::create_dir_all(root.join("gortex-backup")).unwrap();
+        let gortex_dir = root.join("gortex");
+        std::fs::create_dir_all(&gortex_dir).unwrap();
+        let found = GortexService::find_gortex_dirs_in(&root);
+        assert_eq!(found.len(), 1);
+        assert!(found[0]
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|s| s.eq_ignore_ascii_case("gortex"))
+            .unwrap_or(false));
+
+        std::fs::remove_dir_all(&gortex_dir).unwrap();
+        std::fs::write(root.join("GORTEX"), b"not-a-dir").unwrap();
+        assert!(GortexService::find_gortex_dirs_in(&root).is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_clear_tracked_projects_in_config_file_preserves_mcp_switches() {
+        use crate::common::config::{update_app_config_file, AppConfig};
+
+        let uniq = format!(
+            "gortex_clear_tracks_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(uniq);
+        std::fs::create_dir_all(&root).unwrap();
+        let cfg_path = root.join("config.yaml");
+
+        update_app_config_file(&cfg_path, |cfg| {
+            cfg.gortex_mcp_enabled = 1;
+            cfg.set_platform_mcp_enabled("codex", true);
+            cfg.set_project_mcp_enabled(r"C:\repo\demo", true);
+            cfg.gortex_tracked_projects = vec![r"C:\repo\demo".to_string()];
+        })
+        .unwrap();
+
+        let updated = GortexService::clear_tracked_projects_in_config_file(&cfg_path)
+            .expect("should clear non-empty tracked projects");
+        assert!(updated.gortex_tracked_projects.is_empty());
+        // MCP switches remain untouched when user manually deletes Gortex dir
+        assert!(updated.is_gortex_mcp_enabled());
+        assert!(updated.is_platform_mcp_enabled("codex"));
+        assert!(updated.is_project_mcp_enabled(r"C:\repo\demo"));
+
+        // Second call is a no-op returning None
+        assert!(GortexService::clear_tracked_projects_in_config_file(&cfg_path).is_none());
+        let reloaded = AppConfig::load_or_default(&cfg_path);
+        assert!(reloaded.gortex_tracked_projects.is_empty());
+        assert!(reloaded.is_gortex_mcp_enabled());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_find_all_gortex_bridge_pids_excludes_self() {
+        let pids = crate::common::process::find_all_gortex_bridge_pids();
+        assert!(!pids.contains(&std::process::id()));
+    }
 }
 
