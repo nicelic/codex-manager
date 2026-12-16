@@ -1524,6 +1524,7 @@ pub async fn reconcile_tracks_once() -> bool {
     let (daemon_proc_running, _, _, _) = GortexService::get_daemon_detailed_status();
 
     if pending_tasks.is_empty() && !store_sqlite.is_file() && !daemon_proc_running {
+        GortexService::set_reconcile_followup_needed(false);
         if let Ok(mut lock) = LAST_STORE_DB_MOD.lock() {
             *lock = Some(store_db_stat_sig(&install_root));
         }
@@ -1576,7 +1577,7 @@ pub async fn reconcile_tracks_once() -> bool {
             suppressed_paths: &suppressed,
             daemon_alive,
             now_unix,
-            max_pending_age_secs: 600,
+            max_pending_age_secs: super::service::GORTEX_PENDING_TASK_MAX_AGE_SECS,
         };
         let plan = evaluate_managed_db_reconciliation(&reconcile_input, |p| Path::new(p).is_dir());
 
@@ -1676,6 +1677,27 @@ pub async fn reconcile_tracks_once() -> bool {
             changed_ui = true;
         }
 
+        let still_needs_followup = daemon_alive
+            && (daemon_projs.iter().any(|p| p.status == "indexing")
+                || config_paths.iter().any(|cp| {
+                    !GortexService::is_untrack_suppressed(cp)
+                        && !daemon_projs
+                            .iter()
+                            .any(|dp| paths_refer_same(&dp.path, cp))
+                })
+                || families.iter().any(|f| {
+                    f.checkouts.iter().any(|c| {
+                        c.coordinator_live && !GortexService::is_untrack_suppressed(&c.root_path)
+                    })
+                })
+                || daemon_projs.iter().any(|dp| {
+                    !GortexService::is_untrack_suppressed(&dp.path)
+                        && Path::new(&dp.path).is_dir()
+                        && matches!(dp.status.as_str(), "ready" | "empty")
+                        && !path_list_contains(&updated_tracked, &dp.path)
+                }));
+        GortexService::set_reconcile_followup_needed(still_needs_followup);
+
         refresh_watch_enforcer_snapshots(&config_clone, &GortexService::get_project_registry_path());
         if let Ok(mut lock) = LAST_STORE_DB_MOD.lock() {
             *lock = Some(store_db_stat_sig(&install_clone));
@@ -1742,11 +1764,12 @@ pub fn start_gortex_watch_enforcer() {
         let _ = reconcile_tracks_once().await;
 
         loop {
-            let tick_dur = if GortexService::has_pending_tasks() {
-                Duration::from_secs(2)
-            } else {
-                Duration::from_secs(5)
-            };
+            let tick_dur =
+                if GortexService::has_pending_tasks() || GortexService::needs_reconcile_followup() {
+                    Duration::from_secs(2)
+                } else {
+                    Duration::from_secs(5)
+                };
             tokio::time::sleep(tick_dur).await;
             if is_reconcile_paused() {
                 continue;
@@ -1818,7 +1841,11 @@ pub fn start_gortex_watch_enforcer() {
                 let lock = LAST_STORE_DB_MOD.lock().unwrap_or_else(|e| e.into_inner());
                 *lock != Some(cur_db_sig)
             };
-            if GortexService::has_pending_tasks() || db_changed || config_changed_externally {
+            if GortexService::has_pending_tasks()
+                || GortexService::needs_reconcile_followup()
+                || db_changed
+                || config_changed_externally
+            {
                 let _ = reconcile_tracks_once().await;
             }
 

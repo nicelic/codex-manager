@@ -130,6 +130,8 @@ input:focus { border-color: #66d9ef; box-shadow: 0 0 0 3px rgba(102, 217, 239, .
 input:disabled { border-color: #243b52; color: #60738b; background: #08111c; cursor: not-allowed; opacity: .65; }
 .setting-control button { min-width: 74px; padding-inline: 16px; background: #1e4d76; }
 .setting-control button:hover:not(:disabled), .status-card button:hover:not(:disabled) { border-color: #66d9ef; background: #245b8d; }
+.setting-control button.gortex-track-indexing-button,
+.setting-control button.gortex-track-indexing-button:disabled { border-color: #d6455d; color: #ffe3e8; background: #8f2436; cursor: not-allowed; opacity: .92; }
 .notice { margin: 10px 0 0; color: #89dcb2; font-size: 13px; line-height: 1.45; }
 .daemon-meta { margin: 8px 0 0; color: #7187a2; font: 12px Consolas, "Microsoft YaHei", monospace; }
 .version-meta { color: #c9e5ff; }

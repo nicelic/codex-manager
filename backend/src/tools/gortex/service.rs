@@ -40,7 +40,7 @@ const GORTEX_UNTRACK_TIMEOUT: Duration = Duration::from_secs(600);
 const GORTEX_TRACK_TRIGGER_TIMEOUT: Duration = Duration::from_secs(30);
 const GORTEX_QUERY_TIMEOUT: Duration = Duration::from_secs(4);
 const GORTEX_DIAGNOSTICS_TIMEOUT: Duration = Duration::from_secs(15);
-const GORTEX_PENDING_TASK_MAX_AGE_SECS: i64 = 600;
+pub(super) const GORTEX_PENDING_TASK_MAX_AGE_SECS: i64 = 600;
 
 type TrackedStatusCache = (Instant, Vec<GortexProjectInfo>, String, bool, Option<u32>);
 
@@ -58,9 +58,16 @@ static APP_CONFIG_HANDLE: OnceLock<(Arc<tokio::sync::RwLock<crate::common::AppCo
 static EVENT_SENDER: OnceLock<tokio::sync::broadcast::Sender<serde_json::Value>> = OnceLock::new();
 static CACHED_MCP_ENABLED: AtomicBool = AtomicBool::new(false);
 static CACHED_PATROL_ACTIVE: AtomicBool = AtomicBool::new(false);
+static GORTEX_TRACK_ADMISSION_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+static RECONCILE_FOLLOWUP_NEEDED: AtomicBool = AtomicBool::new(false);
+static TRACK_TRIGGER_RUNNING: AtomicBool = AtomicBool::new(false);
 
 fn query_daemon_guard() -> &'static Mutex<()> {
     QUERY_DAEMON_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn track_admission_lock() -> &'static tokio::sync::Mutex<()> {
+    GORTEX_TRACK_ADMISSION_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
 fn unix_timestamp_now() -> i64 {
@@ -1483,6 +1490,15 @@ impl GortexService {
     }
 
     pub fn upsert_pending_task(path: &str, action: &str, message: Option<String>) {
+        Self::upsert_pending_task_at(path, action, message, unix_timestamp_now());
+    }
+
+    fn upsert_pending_task_at(
+        path: &str,
+        action: &str,
+        message: Option<String>,
+        started_at_unix: i64,
+    ) {
         let clean = clean_path_str(path);
         if clean.is_empty() {
             return;
@@ -1492,9 +1508,19 @@ impl GortexService {
         lock.push(GortexPendingTask {
             path: clean,
             action: action.to_string(),
-            started_at_unix: unix_timestamp_now(),
+            started_at_unix,
             message,
         });
+    }
+
+    #[cfg(test)]
+    pub(super) fn upsert_pending_task_with_timestamp_for_test(
+        path: &str,
+        action: &str,
+        started_at_unix: i64,
+        message: Option<String>,
+    ) {
+        Self::upsert_pending_task_at(path, action, message, started_at_unix);
     }
 
     pub fn remove_pending_task(path: &str, expected_action: Option<&str>) {
@@ -1507,10 +1533,163 @@ impl GortexService {
     }
 
     pub fn get_pending_tasks() -> Vec<GortexPendingTask> {
-        let now = unix_timestamp_now();
-        let mut lock = PENDING_TASKS.lock().unwrap_or_else(|e| e.into_inner());
-        lock.retain(|t| now.saturating_sub(t.started_at_unix) < GORTEX_PENDING_TASK_MAX_AGE_SECS * 2);
-        lock.clone()
+        // 真实建图中的任务不设壁钟时间上限；是否完成或幽灵任务超时由 reconcile_tracks_once 统一判定
+        PENDING_TASKS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub(super) fn set_reconcile_followup_needed(needed: bool) {
+        RECONCILE_FOLLOWUP_NEEDED.store(needed, Ordering::SeqCst);
+    }
+
+    pub fn needs_reconcile_followup() -> bool {
+        RECONCILE_FOLLOWUP_NEEDED.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn is_track_trigger_running() -> bool {
+        TRACK_TRIGGER_RUNNING.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn is_project_info_indexing(
+        proj: &GortexProjectInfo,
+        pending_tasks: &[GortexPendingTask],
+    ) -> bool {
+        if proj.status == "indexing" {
+            return true;
+        }
+        let is_pending_tracking = pending_tasks
+            .iter()
+            .any(|t| t.action == "tracking" && paths_refer_same(&t.path, &proj.path));
+        is_pending_tracking
+            && !matches!(
+                proj.status.as_str(),
+                "ready" | "degraded" | "empty" | "stopped"
+            )
+    }
+
+    pub(super) fn find_blocking_indexing_project_in(
+        tracked_details: &[GortexProjectInfo],
+        pending_tasks: &[GortexPendingTask],
+    ) -> Option<String> {
+        if let Some(proj) = tracked_details
+            .iter()
+            .find(|p| Self::is_project_info_indexing(p, pending_tasks))
+        {
+            return Some(proj.path.clone());
+        }
+        pending_tasks
+            .iter()
+            .find(|t| {
+                t.action == "tracking"
+                    && !tracked_details
+                        .iter()
+                        .any(|p| paths_refer_same(&p.path, &t.path))
+            })
+            .map(|t| t.path.clone())
+    }
+
+    pub(super) fn is_target_indexing_in(
+        target_path: &str,
+        tracked_details: &[GortexProjectInfo],
+        pending_tasks: &[GortexPendingTask],
+    ) -> bool {
+        if let Some(proj) = tracked_details
+            .iter()
+            .find(|p| paths_refer_same(&p.path, target_path))
+        {
+            return Self::is_project_info_indexing(proj, pending_tasks);
+        }
+        pending_tasks
+            .iter()
+            .any(|t| t.action == "tracking" && paths_refer_same(&t.path, target_path))
+    }
+
+    pub(super) fn merge_pending_tracking_into_details(
+        tracked_details: &mut Vec<GortexProjectInfo>,
+        pending_tasks: &[GortexPendingTask],
+        config_paths: &[String],
+        daemon_active_or_starting: bool,
+    ) {
+        let allow_indexing_override =
+            daemon_active_or_starting || Self::is_track_trigger_running();
+        for task in pending_tasks {
+            if task.action == "tracking" {
+                if let Some(existing) = tracked_details
+                    .iter_mut()
+                    .find(|d| paths_refer_same(&d.path, &task.path))
+                {
+                    existing.tracked = true;
+                    existing.is_external = false;
+                    if existing.status == "unindexed"
+                        || (existing.status == "stopped" && allow_indexing_override)
+                    {
+                        existing.status = "indexing".to_string();
+                    }
+                } else {
+                    tracked_details.push(GortexProjectInfo {
+                        path: task.path.clone(),
+                        name: project_display_name(&task.path),
+                        status: if allow_indexing_override {
+                            "indexing".to_string()
+                        } else {
+                            "stopped".to_string()
+                        },
+                        is_external: false,
+                        tracked: true,
+                        in_config: path_list_contains(config_paths, &task.path),
+                        in_daemon: false,
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+        tracked_details.sort_by_key(|a| a.path.to_lowercase());
+    }
+
+    fn snapshot_live_tracking_context(
+        force_fresh_daemon: bool,
+    ) -> (Vec<GortexProjectInfo>, Vec<GortexPendingTask>) {
+        let pending_tasks = Self::get_pending_tasks();
+        let install_root = Self::get_install_dir();
+        let config_path = install_root.join("config").join("gortex").join("config.yaml");
+        let config_paths = read_gortex_config_repo_paths(&config_path);
+        let local_tracked = Self::get_tracked_projects();
+        let active_task = Self::get_active_task();
+
+        let (proc_running, proc_starting, _, _) = Self::get_daemon_detailed_status();
+        let any_process_running = is_process_running(GORTEX_EXECUTABLE_NAME);
+        let exe_path = Self::get_executable_path();
+        let managed_installed = Self::get_managed_executable_path().is_some();
+
+        let (daemon_projs, daemon_alive) =
+            if managed_installed && (any_process_running || proc_running || proc_starting) {
+                if force_fresh_daemon {
+                    Self::clear_tracked_status_cache();
+                }
+                let (projs, _health, alive, _pid) =
+                    Self::query_daemon_tracked_details(&exe_path.to_string_lossy());
+                (projs, alive)
+            } else {
+                (Vec::new(), false)
+            };
+
+        let mut tracked_details = build_gortex_project_infos(
+            daemon_projs,
+            &config_paths,
+            &local_tracked,
+            daemon_alive,
+            proc_starting,
+            active_task.as_ref(),
+        );
+        Self::merge_pending_tracking_into_details(
+            &mut tracked_details,
+            &pending_tasks,
+            &config_paths,
+            daemon_alive || proc_starting,
+        );
+        (tracked_details, pending_tasks)
     }
 
     pub fn has_pending_tasks() -> bool {
@@ -1782,32 +1961,12 @@ impl GortexService {
             starting,
             active_task.as_ref(),
         );
-        for task in &pending_tasks {
-            if task.action == "tracking" {
-                if let Some(existing) = tracked_details
-                    .iter_mut()
-                    .find(|d| paths_refer_same(&d.path, &task.path))
-                {
-                    existing.tracked = true;
-                    existing.is_external = false;
-                    if existing.status == "unindexed" || existing.status == "stopped" {
-                        existing.status = "indexing".to_string();
-                    }
-                } else {
-                    tracked_details.push(GortexProjectInfo {
-                        path: task.path.clone(),
-                        name: project_display_name(&task.path),
-                        status: "indexing".to_string(),
-                        is_external: false,
-                        tracked: true,
-                        in_config: path_list_contains(&config_paths, &task.path),
-                        in_daemon: false,
-                        ..Default::default()
-                    });
-                }
-            }
-        }
-        tracked_details.sort_by_key(|a| a.path.to_lowercase());
+        Self::merge_pending_tracking_into_details(
+            &mut tracked_details,
+            &pending_tasks,
+            &config_paths,
+            running || starting,
+        );
         let tracked_projects: Vec<String> = tracked_details.iter().map(|d| d.path.clone()).collect();
 
         let app_cfg = Self::read_app_config();
@@ -1872,6 +2031,18 @@ impl GortexService {
             if proj.project_mcp_configured {
                 detected_project_mcp_projects.push(proj.path.clone());
             }
+        }
+
+        if tracked_details.iter().any(|proj| {
+            proj.status == "indexing"
+                || (running
+                    && proj.is_external
+                    && proj.tracked
+                    && proj.project_dir_exists
+                    && !Self::is_untrack_suppressed(&proj.path)
+                    && matches!(proj.status.as_str(), "ready" | "empty"))
+        }) {
+            Self::set_reconcile_followup_needed(true);
         }
 
         let expected_prompt_block = normalize_gortex_line_endings(&gortex_prompt_block(
@@ -2993,10 +3164,33 @@ impl GortexService {
         keys
     }
 
+    async fn check_target_project_indexing(clean_input: &str) -> Result<bool, String> {
+        let check_target = Path::new(clean_input);
+        let check_path = if check_target.is_dir() {
+            canonicalize_clean(check_target)
+                .map(|c| clean_path_str(&c.to_string_lossy()))
+                .unwrap_or_else(|_| clean_input.to_string())
+        } else {
+            clean_input.to_string()
+        };
+        tokio::task::spawn_blocking(move || {
+            let (tracked_details, pending_tasks) = Self::snapshot_live_tracking_context(true);
+            Self::is_target_indexing_in(&check_path, &tracked_details, &pending_tasks)
+        })
+        .await
+        .map_err(|e| format!("检查项目建图状态失败: {}", e))
+    }
+
     pub async fn register_project_mcp(path_str: &str) -> Result<GortexOperationResponse, String> {
         let clean_input = clean_path_str(path_str);
         if clean_input.is_empty() {
             return Err("无效的项目路径".to_string());
+        }
+        if Self::check_target_project_indexing(&clean_input).await? {
+            return Err(format!(
+                "该项目正在建图中，请等待建图完成后再注册项目级 MCP: {}",
+                clean_input
+            ));
         }
         let _op_guard = gortex_lifecycle_lock().lock().await;
         let (resp, need_reload) = tokio::task::spawn_blocking(move || -> Result<(GortexOperationResponse, bool), String> {
@@ -3311,11 +3505,29 @@ impl GortexService {
         let _exe = Self::get_managed_executable_path()
             .ok_or_else(|| "未检测到受管 Gortex，请先安装到同级目录".to_string())?;
 
-        if Self::is_path_pending_action(&clean_path, "tracking") {
-            return Ok(GortexOperationResponse {
-                message: format!("该项目正在后台 track 建图中，将通过定时巡检自动确认完成: {}", clean_path),
-                warnings: None,
-            });
+        let _admission_guard = track_admission_lock().lock().await;
+
+        if Self::is_path_pending_action(&clean_path, "untracking") {
+            return Err(format!(
+                "该项目正在执行 untrack 清理中，请等待完成后再 track: {}",
+                clean_path
+            ));
+        }
+
+        let (tracked_details, pending_tasks) =
+            tokio::task::spawn_blocking(|| Self::snapshot_live_tracking_context(true))
+                .await
+                .map_err(|e| format!("检查 Gortex 建图状态失败: {}", e))?;
+        if let Some(active_path) =
+            Self::find_blocking_indexing_project_in(&tracked_details, &pending_tasks)
+        {
+            if paths_refer_same(&active_path, &clean_path) {
+                return Err(format!("该项目正在建图中，请等待建图完成: {}", active_path));
+            }
+            return Err(format!(
+                "已有项目正在建图中（{}），请等待建图完成后再 track 下一个项目。",
+                active_path
+            ));
         }
 
         Self::clear_untrack_suppress(&clean_path);
@@ -3325,6 +3537,8 @@ impl GortexService {
             "tracking",
             Some("正在触发 Gortex track，等待数据库与 daemon 建图确认...".to_string()),
         );
+        Self::set_reconcile_followup_needed(true);
+        TRACK_TRIGGER_RUNNING.store(true, Ordering::SeqCst);
         Self::clear_tracked_status_cache();
 
         let task_path = clean_path.clone();
@@ -3340,6 +3554,15 @@ impl GortexService {
     }
 
     async fn execute_track_trigger_background(clean_path: &str) {
+        struct TrackTriggerGuard;
+        impl Drop for TrackTriggerGuard {
+            fn drop(&mut self) {
+                TRACK_TRIGGER_RUNNING.store(false, Ordering::SeqCst);
+            }
+        }
+        TRACK_TRIGGER_RUNNING.store(true, Ordering::SeqCst);
+        let _trigger_guard = TrackTriggerGuard;
+
         let trigger_res = {
             let _op_guard = gortex_lifecycle_lock().lock().await;
             if !Self::is_path_pending_action(clean_path, "tracking") {
@@ -3351,6 +3574,7 @@ impl GortexService {
         match trigger_res {
             Ok(()) => {
                 // 立即尝试一次状态核验；若小项目已建图完毕可当场收口，否则交由 2s 轮询自动确认
+                Self::set_reconcile_followup_needed(true);
                 let _ = super::reconcile::reconcile_tracks_once().await;
                 Self::clear_tracked_status_cache();
                 Self::broadcast_status_update_async();
@@ -3838,6 +4062,13 @@ impl GortexService {
                 message: format!("该项目正在彻底 untrack 清理中，将自动确认完成: {}", clean),
                 warnings: None,
             });
+        }
+
+        if Path::new(&clean).is_dir() && Self::check_target_project_indexing(&clean).await? {
+            return Err(format!(
+                "该项目正在建图中，建图完成前暂不可执行 untrack: {}",
+                clean
+            ));
         }
 
         let mut init_keys = vec![clean.clone()];

@@ -145,6 +145,7 @@ function stopRotatingDots() {
 watch(
   () =>
     gortexBusy.value ||
+    gortexTrackWorking.value ||
     gortex.pendingTasks.length > 0 ||
     gortex.trackedDetails.some((p) => p.status === 'indexing'),
   (busy) => {
@@ -156,11 +157,6 @@ watch(
   },
   { immediate: true }
 )
-
-const isGortexTracking = computed(() => {
-  if (gortexTrackWorking.value) return true
-  return Boolean(gortex.activeTask && gortex.activeTask.action === 'track')
-})
 
 function isGortexProjectTracking(project) {
   const projectClean = cleanPathDisplay(project || '').toLowerCase()
@@ -492,6 +488,37 @@ const pendingGortexTrackingTasks = computed(() => {
     tasks.push({ path: gortex.activeTask.path, action: 'tracking' })
   }
   return tasks
+})
+
+function isGortexProjectRowIndexing(proj) {
+  if (!proj || !proj.path) return false
+  if (proj.status === 'indexing') return true
+  return (
+    isGortexProjectTracking(proj.path) &&
+    proj.status !== 'ready' &&
+    proj.status !== 'degraded' &&
+    proj.status !== 'empty' &&
+    proj.status !== 'stopped'
+  )
+}
+
+const activeGortexTrackingPath = computed(() => {
+  if (gortex.activeTask && gortex.activeTask.action === 'track' && gortex.activeTask.path) {
+    return cleanPathDisplay(gortex.activeTask.path)
+  }
+  const indexingProj = gortexDisplayProjects.value.find((proj) => isGortexProjectRowIndexing(proj))
+  if (indexingProj && indexingProj.path) {
+    return cleanPathDisplay(indexingProj.path)
+  }
+  if (pendingGortexTrackingTasks.value.length > 0 && pendingGortexTrackingTasks.value[0].path) {
+    return cleanPathDisplay(pendingGortexTrackingTasks.value[0].path)
+  }
+  return ''
+})
+
+const isGortexTracking = computed(() => {
+  if (gortexTrackWorking.value) return true
+  return Boolean(activeGortexTrackingPath.value)
 })
 
 function activationLabel(tool, activeLabel = '已安装/运行中') {
@@ -1802,7 +1829,7 @@ function removeGortexProject(pathValue) {
 }
 
 function toggleGortexProject(proj) {
-  if (!proj || !proj.path) return
+  if (!proj || !proj.path || isGortexProjectRowIndexing(proj)) return
   if (proj.project_mcp_enabled) {
     return removeGortexProject(proj.path)
   }
@@ -1810,10 +1837,18 @@ function toggleGortexProject(proj) {
 }
 
 async function trackGortexProject() {
+  if (gortexBusy.value || isGortexTracking.value || !gortex.managedInstalled) {
+    if (isGortexTracking.value) {
+      gortex.notice = activeGortexTrackingPath.value
+        ? `当前已有项目正在建图中（${activeGortexTrackingPath.value}），请等待建图完成后再 track 下一个。`
+        : '当前已有项目正在建图中，请等待建图完成后再 track 下一个。'
+    }
+    return
+  }
   const pathValue = cleanPathDisplay(gortexProjectPath.value.trim())
   gortexProjectPath.value = pathValue
-  if (gortexBusy.value || !gortex.managedInstalled || !pathValue) {
-    if (!pathValue) gortex.notice = '请输入要 track 的项目绝对路径。'
+  if (!pathValue) {
+    gortex.notice = '请输入要 track 的项目绝对路径。'
     return
   }
   gortexTrackWorking.value = true
@@ -1843,7 +1878,23 @@ async function trackGortexProject() {
 
 async function untrackGortexProject(pathValue, allowRecordCleanup = false) {
   const clean = cleanPathDisplay(pathValue)
-  if (gortexBusy.value || isGortexUntracking(clean) || (!gortex.managedInstalled && !allowRecordCleanup) || !clean) return
+  const cleanLower = clean.toLowerCase()
+  const rowIndexing =
+    gortexDisplayProjects.value.some(
+      (p) => cleanPathDisplay(p.path).toLowerCase() === cleanLower && isGortexProjectRowIndexing(p)
+    ) ||
+    pendingGortexTrackingTasks.value.some(
+      (t) => cleanPathDisplay(t.path).toLowerCase() === cleanLower
+    )
+  if (
+    gortexBusy.value ||
+    rowIndexing ||
+    isGortexUntracking(clean) ||
+    (!gortex.managedInstalled && !allowRecordCleanup) ||
+    !clean
+  ) {
+    return
+  }
   gortexUntrackingPath.value = clean
   gortex.working = true
   gortex.notice = ''
@@ -2993,8 +3044,23 @@ onBeforeUnmount(() => {
             <span>输入项目绝对路径后执行 track 建图并落盘；当上方全局 MCP 总开关为 1 时，新 track 项目默认自动部署 .gortex 分层提示词、.gortex.yaml、项目级 MCP 与 .git/info/exclude；每个项目右侧子按钮可独立注册 / 移除该项目的项目级 MCP（互不相干，不影响其他项目与全局平台）；点击 untrack 会彻底解除索引关联并删除该项目下的 .gortex 目录、.gortex.yaml 与项目级 MCP，不删除项目本身。</span>
           </label>
           <div class="setting-control">
-            <input id="gortex-project-path" v-model="gortexProjectPath" spellcheck="false" autocomplete="off" placeholder="D:\\你的项目所在的目录" :disabled="gortexBusy" />
-            <button type="button" :disabled="gortexBusy || !gortex.managedInstalled" @click="trackGortexProject">{{ isGortexTracking ? ('track' + rotatingDots) : 'track' }}</button>
+            <input
+              id="gortex-project-path"
+              v-model="gortexProjectPath"
+              spellcheck="false"
+              autocomplete="off"
+              :placeholder="isGortexTracking ? (activeGortexTrackingPath ? ('正在建图：' + activeGortexTrackingPath) : '当前正在建图中，请等待完成后再 track') : 'D:\\\\你的项目所在的目录'"
+              :disabled="gortexBusy || isGortexTracking"
+              @keydown.enter.prevent="trackGortexProject"
+            />
+            <button
+              type="button"
+              :class="{ 'gortex-track-indexing-button': isGortexTracking }"
+              :disabled="gortexBusy || isGortexTracking || !gortex.managedInstalled"
+              @click="trackGortexProject"
+            >
+              {{ isGortexTracking ? '建图中' : 'track' }}
+            </button>
           </div>
           <div v-if="gortexDisplayProjects.length || pendingGortexTrackingTasks.length" class="gortex-project-list">
             <div v-for="task in pendingGortexTrackingTasks" :key="'pending-' + task.path" class="gortex-project-item">
@@ -3016,7 +3082,7 @@ onBeforeUnmount(() => {
                     <span v-else class="project-tag untracked">未 track</span>
                     <span v-if="proj.in_daemon && proj.in_config === false" class="project-tag warning">仅数据库残留</span>
                     <span v-if="proj.is_external" class="project-tag external">外部接入</span>
-                    <span v-if="isGortexProjectTracking(proj.path) && proj.status !== 'ready' && proj.status !== 'degraded' && proj.status !== 'empty'" class="project-tag indexing">建图中{{ rotatingDots }}</span>
+                    <span v-if="isGortexProjectTracking(proj.path) && proj.status !== 'ready' && proj.status !== 'degraded' && proj.status !== 'empty' && proj.status !== 'stopped'" class="project-tag indexing">建图中{{ rotatingDots }}</span>
                     <span v-else-if="proj.status === 'ready'" class="project-tag ready">已就绪{{ proj.nodes ? (proj.nodes >= 1000 ? ` · ${(proj.nodes / 10000).toFixed(1)}万节点` : ` · ${proj.nodes}节点`) : '' }}</span>
                     <span v-else-if="proj.status === 'indexing'" class="project-tag indexing">建图中{{ rotatingDots }}</span>
                     <span v-else-if="proj.status === 'missing'" class="project-tag error">路径丢失</span>
@@ -3046,12 +3112,12 @@ onBeforeUnmount(() => {
                   v-if="proj.tracked !== false && proj.project_dir_exists !== false"
                   type="button"
                   :class="proj.project_mcp_enabled ? 'gortex-sub-remove-button' : ''"
-                  :disabled="gortexBusy || isGortexUntracking(proj.path) || (!proj.project_mcp_enabled && !gortex.managedInstalled)"
+                  :disabled="gortexBusy || isGortexUntracking(proj.path) || isGortexProjectRowIndexing(proj) || (!proj.project_mcp_enabled && !gortex.managedInstalled)"
                   @click="toggleGortexProject(proj)"
                 >
                   {{ proj.project_mcp_enabled ? '移除' : '注册' }}
                 </button>
-                <button type="button" :disabled="gortexBusy || isGortexUntracking(proj.path) || (!gortex.managedInstalled && proj.tracked !== false)" @click="untrackGortexProject(proj.path, proj.tracked === false)">{{ isGortexUntracking(proj.path) ? ('untrack' + rotatingDots) : (proj.tracked === false ? '清理记录' : 'untrack') }}</button>
+                <button type="button" :disabled="gortexBusy || isGortexUntracking(proj.path) || isGortexProjectRowIndexing(proj) || (!gortex.managedInstalled && proj.tracked !== false)" @click="untrackGortexProject(proj.path, proj.tracked === false)">{{ isGortexUntracking(proj.path) ? ('untrack' + rotatingDots) : (proj.tracked === false ? '清理记录' : 'untrack') }}</button>
               </div>
             </div>
           </div>

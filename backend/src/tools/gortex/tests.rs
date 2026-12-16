@@ -4,8 +4,9 @@ mod tests {
     use crate::tools::gortex::ownership::*;
     use crate::tools::gortex::reconcile::*;
     use crate::tools::gortex::service::{
-        UntrackCliOutcome, build_gortex_project_infos, classify_gortex_daemon_repo_status,
-        classify_gortex_untrack_cli_output, has_gortex_database_files,
+        GortexService, UntrackCliOutcome, build_gortex_project_infos,
+        classify_gortex_daemon_repo_status, classify_gortex_untrack_cli_output,
+        has_gortex_database_files,
     };
     use crate::tools::gortex::types::*;
     use crate::tools::gortex::windows::*;
@@ -3497,6 +3498,156 @@ projects:
         assert!(snapshot.lock().unwrap().is_none());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_long_running_pending_tracking_not_evicted_by_age() {
+        let test_path = "C:\\__gortex_unit_test_long_track__\\repo";
+        GortexService::remove_pending_task(test_path, None);
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        // 模拟超大项目持续建图超过 2 小时（远超旧逻辑 1200s 上限）
+        let old_started_at = now.saturating_sub(7200);
+        GortexService::upsert_pending_task_with_timestamp_for_test(
+            test_path,
+            "tracking",
+            old_started_at,
+            Some("long running track".to_string()),
+        );
+
+        let tasks = GortexService::get_pending_tasks();
+        assert!(
+            tasks
+                .iter()
+                .any(|t| t.action == "tracking" && t.path == test_path),
+            "pending tracking task should never be evicted solely by elapsed time"
+        );
+
+        // 只要仍在 config / daemon / store 中可见，reconcile 就不应超时淘汰
+        let config_paths = vec![test_path.to_string()];
+        let seen_input = ManagedDbReconcileInput {
+            tracked_projects: &[],
+            store_repos: &[],
+            store_available: true,
+            daemon_projs: &[],
+            families: &[],
+            config_paths: &config_paths,
+            pending_tasks: &tasks,
+            suppressed_paths: &[],
+            daemon_alive: true,
+            now_unix: now,
+            max_pending_age_secs: 600,
+        };
+        let seen_plan = evaluate_managed_db_reconciliation(&seen_input, |_| true);
+        assert!(seen_plan.expired_tracking.is_empty());
+
+        // 若三处均未出现，则按幽灵失败任务超时清理
+        let ghost_input = ManagedDbReconcileInput {
+            tracked_projects: &[],
+            store_repos: &[],
+            store_available: true,
+            daemon_projs: &[],
+            families: &[],
+            config_paths: &[],
+            pending_tasks: &tasks,
+            suppressed_paths: &[],
+            daemon_alive: true,
+            now_unix: now,
+            max_pending_age_secs: 600,
+        };
+        let ghost_plan = evaluate_managed_db_reconciliation(&ghost_input, |_| true);
+        assert_eq!(ghost_plan.expired_tracking, vec![test_path.to_string()]);
+
+        GortexService::remove_pending_task(test_path, None);
+    }
+
+    #[test]
+    fn test_indexing_guards_for_track_register_and_untrack() {
+        let indexing_ext = GortexProjectInfo {
+            path: r"E:\aex\Documents\sub2api-0.2.29\sub2api-0.2.29".to_string(),
+            name: "sub2api-0.2.29".to_string(),
+            status: "indexing".to_string(),
+            tracked: true,
+            is_external: true,
+            ..Default::default()
+        };
+        let ready_proj = GortexProjectInfo {
+            path: r"C:\EXEXX\edit-rust".to_string(),
+            name: "edit-rust".to_string(),
+            status: "ready".to_string(),
+            tracked: true,
+            ..Default::default()
+        };
+        let stopped_proj = GortexProjectInfo {
+            path: r"D:\repo\stopped".to_string(),
+            name: "stopped".to_string(),
+            status: "stopped".to_string(),
+            tracked: true,
+            ..Default::default()
+        };
+
+        // 外部接入建图中项目也必须阻塞新的 track，并阻塞其自身的注册/untrack，但允许其他 ready 项目操作
+        let details = vec![indexing_ext.clone(), ready_proj.clone(), stopped_proj.clone()];
+        assert_eq!(
+            GortexService::find_blocking_indexing_project_in(&details, &[]),
+            Some(indexing_ext.path.clone())
+        );
+        assert!(GortexService::is_target_indexing_in(
+            &indexing_ext.path,
+            &details,
+            &[]
+        ));
+        assert!(!GortexService::is_target_indexing_in(
+            &ready_proj.path,
+            &details,
+            &[]
+        ));
+
+        // 全部为终态 / 停机态时，即使 pending_tasks 中残留 stopped 项也不误锁
+        let pending_for_stopped = vec![GortexPendingTask {
+            path: stopped_proj.path.clone(),
+            action: "tracking".to_string(),
+            started_at_unix: 100,
+            message: None,
+        }];
+        let terminal_details = vec![ready_proj.clone(), stopped_proj.clone()];
+        assert_eq!(
+            GortexService::find_blocking_indexing_project_in(
+                &terminal_details,
+                &pending_for_stopped
+            ),
+            None
+        );
+
+        // 刚提交进 pending_tasks 且尚未出现在列表中的项目必须立即阻塞后续 track/register/untrack
+        let new_pending = vec![GortexPendingTask {
+            path: r"D:\repo\new-proj".to_string(),
+            action: "tracking".to_string(),
+            started_at_unix: 100,
+            message: None,
+        }];
+        assert_eq!(
+            GortexService::find_blocking_indexing_project_in(&terminal_details, &new_pending),
+            Some(r"D:\repo\new-proj".to_string())
+        );
+        assert!(GortexService::is_target_indexing_in(
+            r"D:\repo\new-proj",
+            &terminal_details,
+            &new_pending
+        ));
+
+        // daemon 停止且非触发中时，merge 不应把 stopped 强行翻成 indexing
+        let mut stopped_details = vec![stopped_proj.clone()];
+        GortexService::merge_pending_tracking_into_details(
+            &mut stopped_details,
+            &pending_for_stopped,
+            &[stopped_proj.path.clone()],
+            false,
+        );
+        assert_eq!(stopped_details[0].status, "stopped");
     }
 }
 
