@@ -3705,7 +3705,7 @@ projects:
         GortexService::merge_pending_tracking_into_details(
             &mut stopped_details,
             &pending_for_stopped,
-            &[stopped_proj.path.clone()],
+            std::slice::from_ref(&stopped_proj.path),
             false,
         );
         assert_eq!(stopped_details[0].status, "stopped");
