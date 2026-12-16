@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use tracing::{info, warn};
 
 use super::integrations::{
@@ -657,9 +657,16 @@ static LAST_PROJECTS_MOD: Mutex<Option<FileStatSig>> = Mutex::new(None);
 static LAST_APP_CONFIG_MOD: Mutex<Option<FileStatSig>> = Mutex::new(None);
 static LAST_STORE_DB_MOD: Mutex<Option<StoreDbStatSig>> = Mutex::new(None);
 static TRACK_RECONCILE_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+static PENDING_TRACK_MISS_COUNTS: OnceLock<Mutex<HashMap<String, u8>>> = OnceLock::new();
+
+const PENDING_TRACK_GHOST_MISS_THRESHOLD: u8 = 3;
 
 fn track_reconcile_lock() -> &'static tokio::sync::Mutex<()> {
     TRACK_RECONCILE_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+fn pending_track_miss_counts() -> &'static Mutex<HashMap<String, u8>> {
+    PENDING_TRACK_MISS_COUNTS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn store_db_stat_sig(install_root: &Path) -> StoreDbStatSig {
@@ -1384,8 +1391,10 @@ pub struct ManagedDbReconcileInput<'a> {
     pub pending_tasks: &'a [GortexPendingTask],
     pub suppressed_paths: &'a [String],
     pub daemon_alive: bool,
-    pub now_unix: i64,
-    pub max_pending_age_secs: i64,
+    pub daemon_starting: bool,
+    pub trigger_active: bool,
+    pub miss_counts: &'a HashMap<String, u8>,
+    pub miss_threshold: u8,
 }
 
 fn is_repo_confirmed_indexed_and_ready(
@@ -1443,7 +1452,7 @@ where
 {
     let mut plan = ManagedDbReconcilePlan::default();
 
-    // 1. 判定所有处于 tracking 中的任务是否已入库建图完成或已超时失败
+    // 1. 判定所有处于 tracking 中的任务是否已入库建图完成；仅在 daemon 稳定就绪且连续巡检彻底不可见时清理无效幽灵任务
     for task in input.pending_tasks {
         if task.action != "tracking" {
             continue;
@@ -1461,8 +1470,19 @@ where
                 .store_repos
                 .iter()
                 .any(|r| paths_refer_same(&r.path, &task.path));
+        let miss_count = input
+            .miss_counts
+            .iter()
+            .find(|(k, _)| paths_refer_same(k, &task.path))
+            .map(|(_, v)| *v)
+            .unwrap_or(0);
+        let threshold = input.miss_threshold.max(1);
         if !seen_anywhere
-            && input.now_unix.saturating_sub(task.started_at_unix) >= input.max_pending_age_secs
+            && input.daemon_alive
+            && !input.daemon_starting
+            && !input.trigger_active
+            && input.store_available
+            && miss_count >= threshold
         {
             plan.expired_tracking.push(task.path.clone());
         }
@@ -1521,9 +1541,9 @@ pub async fn reconcile_tracks_once() -> bool {
     let store_sqlite = install_root.join("data").join("gortex").join("store").join("store.sqlite");
     let config_path = install_root.join("config").join("gortex").join("config.yaml");
     let pending_tasks = GortexService::get_pending_tasks();
-    let (daemon_proc_running, _, _, _) = GortexService::get_daemon_detailed_status();
+    let (daemon_proc_running, daemon_proc_starting, _, _) = GortexService::get_daemon_detailed_status();
 
-    if pending_tasks.is_empty() && !store_sqlite.is_file() && !daemon_proc_running {
+    if pending_tasks.is_empty() && !store_sqlite.is_file() && !daemon_proc_running && !daemon_proc_starting {
         GortexService::set_reconcile_followup_needed(false);
         if let Ok(mut lock) = LAST_STORE_DB_MOD.lock() {
             *lock = Some(store_db_stat_sig(&install_root));
@@ -1537,6 +1557,12 @@ pub async fn reconcile_tracks_once() -> bool {
     let store_clone = store_sqlite.clone();
 
     let probe_res = tokio::task::spawn_blocking(move || {
+        // daemon 正处于 opening_store / migrating / starting 且 socket 尚未监听时，严禁触发 CLI 与 store.sqlite 直连，避免加剧锁竞争
+        if daemon_proc_starting && GortexService::query_daemon_probe_fast(&install_clone).is_none() {
+            GortexService::set_reconcile_followup_needed(true);
+            return (false, false, false);
+        }
+
         let exe_str = exe_clone.to_string_lossy().to_string();
         GortexService::clear_tracked_status_cache();
         let (daemon_projs, _, daemon_alive, _) = GortexService::query_daemon_tracked_details(&exe_str);
@@ -1561,10 +1587,38 @@ pub async fn reconcile_tracks_once() -> bool {
         let config_paths = read_gortex_config_repo_paths(&config_clone);
         let tracked = GortexService::get_tracked_projects();
         let suppressed = GortexService::active_untrack_suppress_keys();
-        let now_unix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
+        let trigger_active = GortexService::is_track_trigger_running();
+
+        let miss_counts = {
+            let mut counts = pending_track_miss_counts()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            counts.retain(|k, _| {
+                pending_tasks
+                    .iter()
+                    .any(|t| t.action == "tracking" && paths_refer_same(&t.path, k))
+            });
+            for task in &pending_tasks {
+                if task.action != "tracking" {
+                    continue;
+                }
+                let key = clean_path_str(&task.path).to_ascii_lowercase();
+                let seen_anywhere = path_list_contains(&config_paths, &task.path)
+                    || daemon_projs
+                        .iter()
+                        .any(|p| paths_refer_same(&p.path, &task.path))
+                    || store_repos
+                        .iter()
+                        .any(|r| paths_refer_same(&r.path, &task.path));
+                if seen_anywhere {
+                    counts.insert(key, 0);
+                } else if daemon_alive && !daemon_proc_starting && store_available && !trigger_active {
+                    let entry = counts.entry(key).or_insert(0);
+                    *entry = entry.saturating_add(1);
+                }
+            }
+            counts.clone()
+        };
 
         let reconcile_input = ManagedDbReconcileInput {
             tracked_projects: &tracked,
@@ -1576,8 +1630,10 @@ pub async fn reconcile_tracks_once() -> bool {
             pending_tasks: &pending_tasks,
             suppressed_paths: &suppressed,
             daemon_alive,
-            now_unix,
-            max_pending_age_secs: super::service::GORTEX_PENDING_TASK_MAX_AGE_SECS,
+            daemon_starting: daemon_proc_starting,
+            trigger_active,
+            miss_counts: &miss_counts,
+            miss_threshold: PENDING_TRACK_GHOST_MISS_THRESHOLD,
         };
         let plan = evaluate_managed_db_reconciliation(&reconcile_input, |p| Path::new(p).is_dir());
 
@@ -1659,6 +1715,19 @@ pub async fn reconcile_tracks_once() -> bool {
             changed_ui = true;
         }
 
+        if !plan.completed_tracking.is_empty() || !plan.expired_tracking.is_empty() {
+            let mut counts = pending_track_miss_counts()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for p in plan
+                .completed_tracking
+                .iter()
+                .chain(plan.expired_tracking.iter())
+            {
+                counts.retain(|k, _| !paths_refer_same(k, p));
+            }
+        }
+
         for p in &plan.completed_tracking {
             GortexService::remove_pending_task(p, Some("tracking"));
             changed_ui = true;
@@ -1671,7 +1740,7 @@ pub async fn reconcile_tracks_once() -> bool {
         for p in &plan.expired_tracking {
             GortexService::remove_pending_task(p, Some("tracking"));
             GortexService::set_task_notice(Some(format!(
-                "Gortex track 等待建图确认超时（10分钟），请检查路径或 daemon 日志: {}",
+                "Gortex daemon 已就绪但连续巡检未在配置或数据库中发现该项目记录，已清理无效 track 任务: {}",
                 p
             )));
             changed_ui = true;
@@ -1759,35 +1828,48 @@ pub fn start_gortex_watch_enforcer() {
         info!("暂无开启的 Gortex 平台或项目级 MCP 开关，已跳过巡检（仅保留 Codex / OMP 参数监测）。");
     }
 
-    // 2. 统一低耗能后台巡检循环（有进行中 track/untrack 任务时 2 秒快速确认，平时 5 秒基于 stat 零开销休眠）
+    // 2. 统一低耗能后台巡检循环（启动/有进行中任务时 600ms 轻量高频探针巡检，无壁钟上限；空闲时 5s 基于 stat 零开销休眠）
     tokio::spawn(async {
         let _ = reconcile_tracks_once().await;
+        let mut last_full_reconcile = Instant::now();
+        let mut last_slow_housekeeping = Instant::now();
+        let mut last_probe_sig: Option<Vec<(String, String)>> = None;
+        let mut last_startup_phase: Option<String> = None;
 
         loop {
-            let tick_dur =
-                if GortexService::has_pending_tasks() || GortexService::needs_reconcile_followup() {
-                    Duration::from_secs(2)
-                } else {
-                    Duration::from_secs(5)
-                };
+            let (_, daemon_starting, _, cur_phase) = GortexService::get_daemon_detailed_status();
+            let active_work = daemon_starting
+                || GortexService::has_pending_tasks()
+                || GortexService::needs_reconcile_followup();
+            let tick_dur = if active_work {
+                Duration::from_millis(600)
+            } else {
+                Duration::from_secs(5)
+            };
             tokio::time::sleep(tick_dur).await;
             if is_reconcile_paused() {
                 continue;
             }
 
-            // (a) 独立巡检 Codex 与 OMP 全局输出限额参数（不受 MCP 开关影响）
-            match reconcile_codex_global_limits() {
-                Ok(true) => info!("Codex 全局配置文件大小限制已自动恢复或补齐 (220 KiB)。"),
-                Ok(false) => {}
-                Err(e) => warn!("Codex 全局配置文件监测修复失败: {}", e),
-            }
+            let run_housekeeping =
+                !active_work || last_slow_housekeeping.elapsed() >= Duration::from_secs(5);
+            if run_housekeeping {
+                last_slow_housekeeping = Instant::now();
 
-            match reconcile_omp_global_limits() {
-                Ok(true) => {
-                    info!("OMP 全局配置文件输出上限已自动恢复或补齐 (outputMaxColumns=225280/0, artifactSpillThreshold=220 KB)。");
+                // (a) 独立巡检 Codex 与 OMP 全局输出限额参数（不受 MCP 开关影响）
+                match reconcile_codex_global_limits() {
+                    Ok(true) => info!("Codex 全局配置文件大小限制已自动恢复或补齐 (220 KiB)。"),
+                    Ok(false) => {}
+                    Err(e) => warn!("Codex 全局配置文件监测修复失败: {}", e),
                 }
-                Ok(false) => {}
-                Err(e) => warn!("OMP 全局配置文件监测修复失败: {}", e),
+
+                match reconcile_omp_global_limits() {
+                    Ok(true) => {
+                        info!("OMP 全局配置文件输出上限已自动恢复或补齐 (outputMaxColumns=225280/0, artifactSpillThreshold=220 KB)。");
+                    }
+                    Ok(false) => {}
+                    Err(e) => warn!("OMP 全局配置文件监测修复失败: {}", e),
+                }
             }
 
             // (b) 仅当 config.yaml / projects.json / Gortex config.yaml 文件元数据变更时才协调工作区映射
@@ -1835,25 +1917,58 @@ pub fn start_gortex_watch_enforcer() {
                 let _ = reconcile_gortex_workspaces("default");
             }
 
-            // (c) 受管数据库变动或存在进行中 track 任务时，通过 Gortex API/数据库确认收口及纳管外部新增 track
+            // (c) 高频轻量探针感知状态跳变（AF_UNIX probe 无子进程），状态变更或达到 2s 兜底窗口时执行完整数据库对账
+            let mut probe_changed = false;
+            if active_work {
+                if cur_phase != last_startup_phase {
+                    last_startup_phase = cur_phase;
+                    probe_changed = true;
+                    GortexService::clear_tracked_status_cache();
+                    GortexService::broadcast_status_update_async();
+                }
+                let root_clone = install_root.clone();
+                let cur_probe_sig = tokio::task::spawn_blocking(move || {
+                    GortexService::query_daemon_probe_fast(&root_clone).map(|p| {
+                        let mut rows: Vec<(String, String)> = p
+                            .tracked_repos
+                            .into_iter()
+                            .map(|r| (clean_path_str(&r.path).to_ascii_lowercase(), r.state))
+                            .collect();
+                        rows.sort();
+                        rows
+                    })
+                })
+                .await
+                .ok()
+                .flatten();
+                if cur_probe_sig != last_probe_sig {
+                    last_probe_sig = cur_probe_sig;
+                    probe_changed = true;
+                }
+            } else {
+                last_probe_sig = None;
+                last_startup_phase = cur_phase;
+            }
+
             let cur_db_sig = store_db_stat_sig(&install_root);
             let db_changed = {
                 let lock = LAST_STORE_DB_MOD.lock().unwrap_or_else(|e| e.into_inner());
                 *lock != Some(cur_db_sig)
             };
-            if GortexService::has_pending_tasks()
-                || GortexService::needs_reconcile_followup()
-                || db_changed
-                || config_changed_externally
-            {
+            let due_periodic_reconcile =
+                active_work && last_full_reconcile.elapsed() >= Duration::from_secs(2);
+            if probe_changed || due_periodic_reconcile || db_changed || config_changed_externally {
                 let _ = reconcile_tracks_once().await;
+                last_full_reconcile = Instant::now();
             }
 
             // (d) 只要存在任意开启的平台或项目级开关，即按各自开关状态执行低耗能独立巡检
-            if GortexService::is_patrol_active_cached() {
-                let _ = reconcile_mcp_patrol_once();
-            } else {
-                clear_mcp_patrol_snapshots();
+            if run_housekeeping {
+                if GortexService::is_patrol_active_cached() {
+                    let _ = reconcile_mcp_patrol_once();
+                } else {
+                    clear_mcp_patrol_snapshots();
+                }
             }
         }
     });

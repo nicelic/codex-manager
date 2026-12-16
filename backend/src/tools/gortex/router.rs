@@ -74,40 +74,52 @@ pub async fn install(
 }
 
 pub async fn start() -> impl IntoResponse {
-    match GortexService::start_daemon() {
-        Ok(()) => (
+    match tokio::task::spawn_blocking(GortexService::trigger_start_daemon).await {
+        Ok(Ok(msg)) => (
             StatusCode::OK,
-            Json(json!({ "message": "Gortex daemon 已启动", "success": true })),
+            Json(json!({ "message": msg, "success": true })),
+        ),
+        Ok(Err(err)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "message": err, "success": false })),
         ),
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "message": err, "success": false })),
+            Json(json!({ "message": format!("启动任务执行异常: {}", err), "success": false })),
         ),
     }
 }
 
 pub async fn stop() -> impl IntoResponse {
-    match GortexService::stop_daemon() {
-        Ok(()) => (
+    match tokio::task::spawn_blocking(GortexService::stop_daemon).await {
+        Ok(Ok(())) => (
             StatusCode::OK,
             Json(json!({ "message": "Gortex daemon 已停止", "success": true })),
         ),
-        Err(err) => (
+        Ok(Err(err)) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "message": err, "success": false })),
+        ),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "message": format!("停止任务执行异常: {}", err), "success": false })),
         ),
     }
 }
 
 pub async fn recover() -> impl IntoResponse {
-    match GortexService::recover_daemon() {
-        Ok(()) => (
+    match tokio::task::spawn_blocking(GortexService::trigger_recover_daemon).await {
+        Ok(Ok(msg)) => (
             StatusCode::OK,
-            Json(json!({ "message": "Gortex daemon 已重置并成功接管启动", "success": true })),
+            Json(json!({ "message": msg, "success": true })),
+        ),
+        Ok(Err(err)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "message": err, "success": false })),
         ),
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "message": err, "success": false })),
+            Json(json!({ "message": format!("重置接管任务执行异常: {}", err), "success": false })),
         ),
     }
 }
@@ -269,8 +281,8 @@ pub async fn set_prompt_docs(
 }
 
 pub async fn trust() -> impl IntoResponse {
-    match GortexService::trust_codex() {
-        Ok(res) => (
+    match tokio::task::spawn_blocking(GortexService::trust_codex).await {
+        Ok(Ok(res)) => (
             StatusCode::OK,
             Json(json!({
                 "message": res.message,
@@ -278,15 +290,25 @@ pub async fn trust() -> impl IntoResponse {
                 "success": true
             })),
         ),
-        Err(err) => (
+        Ok(Err(err)) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "message": err, "success": false })),
+        ),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "message": format!("执行 Codex 信任向导失败: {}", err), "success": false })),
         ),
     }
 }
 
 pub async fn diagnostics() -> impl IntoResponse {
-    Json(GortexService::run_diagnostics())
+    match tokio::task::spawn_blocking(GortexService::run_diagnostics).await {
+        Ok(res) => (StatusCode::OK, Json(json!(res))),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "message": format!("执行诊断任务失败: {}", err), "success": false })),
+        ),
+    }
 }
 
 pub async fn track(

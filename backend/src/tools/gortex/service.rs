@@ -1,9 +1,9 @@
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::{info, warn};
@@ -40,7 +40,6 @@ const GORTEX_UNTRACK_TIMEOUT: Duration = Duration::from_secs(600);
 const GORTEX_TRACK_TRIGGER_TIMEOUT: Duration = Duration::from_secs(30);
 const GORTEX_QUERY_TIMEOUT: Duration = Duration::from_secs(4);
 const GORTEX_DIAGNOSTICS_TIMEOUT: Duration = Duration::from_secs(15);
-pub(super) const GORTEX_PENDING_TASK_MAX_AGE_SECS: i64 = 600;
 
 type TrackedStatusCache = (Instant, Vec<GortexProjectInfo>, String, bool, Option<u32>);
 
@@ -61,6 +60,67 @@ static CACHED_PATROL_ACTIVE: AtomicBool = AtomicBool::new(false);
 static GORTEX_TRACK_ADMISSION_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 static RECONCILE_FOLLOWUP_NEEDED: AtomicBool = AtomicBool::new(false);
 static TRACK_TRIGGER_RUNNING: AtomicBool = AtomicBool::new(false);
+static ACTIVE_MANAGED_CLI_PIDS: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
+static DAEMON_MONITOR_GENERATION: AtomicU64 = AtomicU64::new(0);
+static DAEMON_STARTUP_GRACE_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+fn active_managed_cli_pids() -> &'static Mutex<HashSet<u32>> {
+    ACTIVE_MANAGED_CLI_PIDS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+struct ActiveCliPidGuard(u32);
+
+impl ActiveCliPidGuard {
+    fn register(pid: u32) -> Self {
+        if pid != 0 {
+            let mut lock = active_managed_cli_pids()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            lock.insert(pid);
+        }
+        Self(pid)
+    }
+}
+
+impl Drop for ActiveCliPidGuard {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            let mut lock = active_managed_cli_pids()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            lock.remove(&self.0);
+        }
+    }
+}
+
+pub(super) fn filter_non_cli_gortex_pids<F>(all_pids: Vec<u32>, active_cli: &HashSet<u32>, is_alive_fn: F) -> Vec<u32>
+where
+    F: Fn(u32) -> bool,
+{
+    all_pids
+        .into_iter()
+        .filter(|pid| !active_cli.contains(pid) && is_alive_fn(*pid))
+        .collect()
+}
+
+pub(super) fn read_daemon_stderr_tail(install_root: &Path, max_lines: usize) -> String {
+    let run_dir = install_root.join("run");
+    for name in ["daemon.stderr.log", "daemon.log"] {
+        let p = run_dir.join(name);
+        if let Ok(content) = fs::read_to_string(&p) {
+            let lines: Vec<&str> = content
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect();
+            if !lines.is_empty() {
+                let start = lines.len().saturating_sub(max_lines.max(1));
+                return lines[start..].join(" | ");
+            }
+        }
+    }
+    String::new()
+}
 
 fn query_daemon_guard() -> &'static Mutex<()> {
     QUERY_DAEMON_LOCK.get_or_init(|| Mutex::new(()))
@@ -95,6 +155,7 @@ fn run_command_capture_timeout(
     cmd.stderr(std::process::Stdio::piped());
 
     let mut child = cmd.spawn().map_err(|e| format!("启动命令失败: {}", e))?;
+    let _cli_pid_guard = ActiveCliPidGuard::register(child.id());
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
@@ -624,6 +685,7 @@ impl GortexService {
             ("GORTEX_DAEMON_STATEFILE".to_string(), root.join("run").join("daemon.state.json").to_string_lossy().to_string()),
             ("GORTEX_RECONCILE_INTERVAL".to_string(), "1h".to_string()),
             ("GORTEX_DAEMON_IDLE_TIMEOUT".to_string(), "0".to_string()),
+            ("GORTEX_INDEX_WORKERS".to_string(), "8".to_string()),
         ]
     }
 
@@ -676,44 +738,96 @@ impl GortexService {
         None
     }
 
-    pub fn get_daemon_detailed_status() -> (bool, bool, Option<u32>, Option<String>) {
-        let install_root = Self::get_install_dir();
-        let pid_file = install_root.join("run").join("daemon.pid");
+    pub(super) fn find_non_cli_gortex_pids() -> Vec<u32> {
+        let active_cli = active_managed_cli_pids()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        filter_non_cli_gortex_pids(
+            find_all_process_ids(GORTEX_EXECUTABLE_NAME),
+            &active_cli,
+            is_pid_alive,
+        )
+    }
 
-        // 1. 优先校验正式就绪标志：daemon.pid 存在且进程存活
-        if pid_file.exists() {
-            if let Ok(pid_str) = fs::read_to_string(&pid_file) {
-                if let Ok(pid) = pid_str.trim().parse::<u32>() {
-                    if is_pid_alive(pid) {
-                        return (true, false, Some(pid), Some("serving".to_string()));
-                    }
-                }
-            }
-        }
+    pub(super) fn classify_daemon_detailed_status_with_probe<F>(
+        state: Option<&GortexRuntimeState>,
+        file_pid: Option<u32>,
+        startup_grace: bool,
+        non_cli_pids: &[u32],
+        is_alive_fn: F,
+    ) -> (bool, bool, Option<u32>, Option<String>)
+    where
+        F: Fn(u32) -> bool,
+    {
+        // 1. 优先检查 daemon.state.json：防止 gortex 在 opening_store / migrating 期间提前创建 daemon.pid 导致误判就绪或失联
+        if let Some(state) = state {
+            let phase = state
+                .startup_phase
+                .clone()
+                .unwrap_or_else(|| "starting".to_string());
+            let effective_pid = state.pid.filter(|&p| p != 0).or(file_pid);
+            let has_error = state
+                .startup_error
+                .as_deref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
 
-        // 2. 检查 daemon.state.json，感知启动中阶段（如 opening_store、migrating）
-        if let Some(state) = Self::read_daemon_state() {
-            if let Some(pid) = state.pid {
-                if is_pid_alive(pid) {
-                    let phase = state.startup_phase.unwrap_or_else(|| "starting".to_string());
-                    if phase == "serving" {
-                        return (true, false, Some(pid), Some(phase));
+            if let Some(pid) = effective_pid {
+                if is_alive_fn(pid) {
+                    if phase == "failed" || has_error {
+                        return (false, false, Some(pid), Some("unresponsive".to_string()));
                     }
                     if phase == "opening_store" || phase == "migrating" || phase == "starting" {
                         return (false, true, Some(pid), Some(phase));
                     }
+                    if phase == "serving" {
+                        return (true, false, Some(pid), Some(phase));
+                    }
                 }
             }
         }
 
-        // 3. 检查操作系统中是否有 gortex.exe 进程残留
-        let pids = find_all_process_ids(GORTEX_EXECUTABLE_NAME);
-        if let Some(&pid) = pids.first() {
-            // 有进程在跑，但既无就绪 pid 也非启动中，说明为失联/孤儿进程占用
+        // 2. 校验 daemon.pid（仅当未处于 daemon.state.json 标注的初始化/失败阶段时使用）
+        if let Some(pid) = file_pid.filter(|&p| p != 0) {
+            if is_alive_fn(pid) {
+                return (true, false, Some(pid), Some("serving".to_string()));
+            }
+        }
+
+        // 3. 若刚触发受管 daemon 启动，在 daemon.state.json 落盘前短暂窗口内仍视存活的非 CLI 进程为 starting
+        if startup_grace {
+            if let Some(&pid) = non_cli_pids.first() {
+                return (false, true, Some(pid), Some("starting".to_string()));
+            }
+        }
+
+        // 4. 检查操作系统中是否有非 CLI 的残留/失联 gortex.exe 进程占用
+        if let Some(&pid) = non_cli_pids.first() {
             return (false, false, Some(pid), Some("unresponsive".to_string()));
         }
 
         (false, false, None, None)
+    }
+
+    pub fn get_daemon_detailed_status() -> (bool, bool, Option<u32>, Option<String>) {
+        let install_root = Self::get_install_dir();
+        let pid_file = install_root.join("run").join("daemon.pid");
+        let file_pid = fs::read_to_string(&pid_file)
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .filter(|&p| p != 0);
+        let state = Self::read_daemon_state();
+        let non_cli_pids = Self::find_non_cli_gortex_pids();
+        let startup_grace = DAEMON_STARTUP_GRACE_ACTIVE.load(Ordering::SeqCst);
+
+        Self::classify_daemon_detailed_status_with_probe(
+            state.as_ref(),
+            file_pid,
+            startup_grace,
+            &non_cli_pids,
+            is_pid_alive,
+        )
     }
 
     pub fn get_daemon_status() -> (bool, Option<u32>) {
@@ -915,7 +1029,17 @@ impl GortexService {
             }
             Ok(out) => {
                 let err_text = String::from_utf8_lossy(&out.stderr);
-                if err_text.contains("daemon not reachable") || err_text.contains("no gortex daemon is running") {
+                let err_lower = err_text.to_ascii_lowercase();
+                let (_, proc_starting, pid_opt, phase_opt) = Self::get_daemon_detailed_status();
+                if proc_starting
+                    || err_lower.contains("opening")
+                    || err_lower.contains("migrating")
+                    || err_lower.contains("identity_pending")
+                {
+                    resolved_pid = resolved_pid.or(pid_opt);
+                    daemon_health = phase_opt.unwrap_or_else(|| "starting".to_string());
+                    daemon_active = false;
+                } else if err_text.contains("daemon not reachable") || err_text.contains("no gortex daemon is running") {
                     daemon_health = "stopped".to_string();
                     daemon_active = false;
                 } else if err_text.contains("unknown --format") || err_text.contains("unknown command") {
@@ -985,14 +1109,19 @@ impl GortexService {
             }
         }
 
-        if let Ok(mut lock) = CACHED_TRACKED_STATUS.lock() {
-            *lock = Some((
-                Instant::now(),
-                projects.clone(),
-                daemon_health.clone(),
-                daemon_active,
-                resolved_pid,
-            ));
+        if !matches!(
+            daemon_health.as_str(),
+            "opening_store" | "migrating" | "starting"
+        ) {
+            if let Ok(mut lock) = CACHED_TRACKED_STATUS.lock() {
+                *lock = Some((
+                    Instant::now(),
+                    projects.clone(),
+                    daemon_health.clone(),
+                    daemon_active,
+                    resolved_pid,
+                ));
+            }
         }
         (projects, daemon_health, daemon_active, resolved_pid)
     }
@@ -1659,18 +1788,22 @@ impl GortexService {
         let active_task = Self::get_active_task();
 
         let (proc_running, proc_starting, _, _) = Self::get_daemon_detailed_status();
-        let any_process_running = is_process_running(GORTEX_EXECUTABLE_NAME);
+        let any_process_running = !Self::find_non_cli_gortex_pids().is_empty() || proc_running || proc_starting;
         let exe_path = Self::get_executable_path();
         let managed_installed = Self::get_managed_executable_path().is_some();
 
         let (daemon_projs, daemon_alive) =
             if managed_installed && (any_process_running || proc_running || proc_starting) {
-                if force_fresh_daemon {
-                    Self::clear_tracked_status_cache();
+                if proc_starting && Self::query_daemon_probe_fast(&install_root).is_none() {
+                    (Vec::new(), false)
+                } else {
+                    if force_fresh_daemon {
+                        Self::clear_tracked_status_cache();
+                    }
+                    let (projs, _health, alive, _pid) =
+                        Self::query_daemon_tracked_details(&exe_path.to_string_lossy());
+                    (projs, alive)
                 }
-                let (projs, _health, alive, _pid) =
-                    Self::query_daemon_tracked_details(&exe_path.to_string_lossy());
-                (projs, alive)
             } else {
                 (Vec::new(), false)
             };
@@ -1810,7 +1943,9 @@ impl GortexService {
         let is_installing = *INSTALLING.lock().unwrap();
 
         let (proc_running, proc_starting, process_id, startup_phase) = Self::get_daemon_detailed_status();
-        let any_process_running = is_process_running(GORTEX_EXECUTABLE_NAME);
+        let all_gortex_pids = Self::find_non_cli_gortex_pids();
+        let gortex_process_count = all_gortex_pids.len();
+        let any_process_running = !all_gortex_pids.is_empty() || proc_running || proc_starting;
         let unmanaged_process_running = any_process_running && !managed_installed;
 
         let version = if installed && !is_installing {
@@ -1908,14 +2043,23 @@ impl GortexService {
         let trust_info = query_codex_trust_status(&exe_path.to_string_lossy());
 
         // 双向对账与实时 Daemon 状态探测
-        let all_gortex_pids = find_all_process_ids(GORTEX_EXECUTABLE_NAME);
-        let gortex_process_count = all_gortex_pids.len();
-
         let (daemon_projs, detected_health, daemon_alive, daemon_pid_opt) = if installed {
             if !any_process_running && !proc_running && !proc_starting {
                 // 没有任何 Gortex 进程存在，明确为已停止，直接返回 stopped，清除缓存并避免无效探针与误报
                 Self::clear_tracked_status_cache();
                 (Vec::new(), "stopped".to_string(), false, None)
+            } else if proc_starting && Self::query_daemon_probe_fast(&install_root).is_none() {
+                // daemon 正处于 opening_store / migrating / starting 阶段且 socket 尚未监听：
+                // 跳过 `gortex daemon status` CLI 探针，防止在数据库迁移期间触发失联误判与锁竞争
+                Self::clear_tracked_status_cache();
+                (
+                    Vec::new(),
+                    startup_phase
+                        .clone()
+                        .unwrap_or_else(|| "starting".to_string()),
+                    false,
+                    process_id,
+                )
             } else {
                 Self::query_daemon_tracked_details(&exe_path.to_string_lossy())
             }
@@ -2471,7 +2615,12 @@ impl GortexService {
             return Err("Gortex ZIP 中未找到 gortex.exe".to_string());
         }
 
-        if let Err(err) = Self::stop_all_processes(GORTEX_PROCESS_STOP_TIMEOUT) {
+        let stop_res = tokio::task::spawn_blocking(|| {
+            Self::stop_all_processes(GORTEX_PROCESS_STOP_TIMEOUT)
+        })
+        .await
+        .map_err(|e| format!("停止 Gortex 进程任务异常: {}", e))?;
+        if let Err(err) = stop_res {
             let _ = fs::remove_dir_all(&staging_dir);
             return Err(format!("停止 Gortex 进程失败: {}", err));
         }
@@ -2518,87 +2667,248 @@ impl GortexService {
         let _ = fs::remove_file(run_dir.join("daemon.state.json"));
     }
 
+    fn cancel_daemon_ready_monitor() {
+        DAEMON_MONITOR_GENERATION.fetch_add(1, Ordering::SeqCst);
+        DAEMON_STARTUP_GRACE_ACTIVE.store(false, Ordering::SeqCst);
+    }
+
+    fn daemon_startup_failure_from_state(install_root: &Path) -> Option<String> {
+        let state = Self::read_daemon_state()?;
+        let phase = state.startup_phase.as_deref().unwrap_or("");
+        let err = state.startup_error.as_deref().map(str::trim).unwrap_or("");
+        if phase == "failed" || !err.is_empty() {
+            let tail = read_daemon_stderr_tail(install_root, 6);
+            if !err.is_empty() && !tail.is_empty() {
+                Some(format!("{} ({})", err, tail))
+            } else if !err.is_empty() {
+                Some(err.to_string())
+            } else if !tail.is_empty() {
+                Some(tail)
+            } else {
+                Some("daemon 上报启动失败状态".to_string())
+            }
+        } else {
+            None
+        }
+    }
+
+    fn is_any_daemon_process_alive() -> bool {
+        let state_pid_alive = Self::read_daemon_state()
+            .and_then(|s| s.pid)
+            .map(is_pid_alive)
+            .unwrap_or(false);
+        state_pid_alive || !Self::find_non_cli_gortex_pids().is_empty()
+    }
+
     fn spawn_daemon_process(exe: &Path) -> Result<(), String> {
         let install_root = Self::get_install_dir();
         let run_dir = install_root.join("run");
         let _ = fs::create_dir_all(&run_dir);
+        DAEMON_STARTUP_GRACE_ACTIVE.store(true, Ordering::SeqCst);
         let mut cmd = new_silent_command(exe);
         cmd.args(["daemon", "start", "--detach"]);
         for (k, v) in Self::get_managed_env_vars(exe) {
             cmd.env(k, v);
         }
-        cmd.spawn().map_err(|e| format!("启动 Gortex daemon 失败: {}", e))?;
+        if let Err(e) = cmd.spawn() {
+            DAEMON_STARTUP_GRACE_ACTIVE.store(false, Ordering::SeqCst);
+            return Err(format!("启动 Gortex daemon 失败: {}", e));
+        }
+        invalidate_process_cache();
         Ok(())
     }
 
-    fn wait_for_daemon_ready(exe: &Path) -> Result<(), String> {
-        let exe_str = exe.to_string_lossy().to_string();
+    /// 轻量高频巡检等待 daemon 就绪（无硬时间上限）：
+    /// 只要 daemon 仍处于初始化或进程存活就持续每 250ms 通过 AF_UNIX probe 与 daemon.state.json 确认，
+    /// 仅在就绪或进程意外崩溃退出时返回。
+    fn wait_for_daemon_ready(_exe: &Path) -> Result<(), String> {
         let install_root = Self::get_install_dir();
-        let deadline = Instant::now() + Duration::from_secs(60);
-        while Instant::now() < deadline {
-            if Self::query_daemon_probe_fast(&install_root).is_some() {
-                return Ok(());
-            }
-            Self::clear_tracked_status_cache();
-            let (_, health, alive, _) = Self::query_daemon_tracked_details(&exe_str);
-            if alive && (health == "serving" || health == "indexing") {
-                return Ok(());
-            }
-            std::thread::sleep(Duration::from_millis(300));
-        }
+        let wait_started_at = Instant::now();
+        let mut zero_pid_ticks: u8 = 0;
 
-        let (_, health, alive, _) = Self::query_daemon_tracked_details(&exe_str);
-        if alive || health == "indexing" || Self::query_daemon_probe_fast(&install_root).is_some() {
-            Ok(())
-        } else {
-            Err("启动 Gortex daemon 超时，请检查 run/daemon.log 或 run/daemon.stderr.log".to_string())
+        loop {
+            if Self::query_daemon_probe_fast(&install_root).is_some() {
+                DAEMON_STARTUP_GRACE_ACTIVE.store(false, Ordering::SeqCst);
+                Self::clear_tracked_status_cache();
+                Self::broadcast_status_update_async();
+                return Ok(());
+            }
+            if let Some(fail_msg) = Self::daemon_startup_failure_from_state(&install_root) {
+                DAEMON_STARTUP_GRACE_ACTIVE.store(false, Ordering::SeqCst);
+                return Err(format!("启动 Gortex daemon 失败: {}", fail_msg));
+            }
+            if Self::is_any_daemon_process_alive() {
+                zero_pid_ticks = 0;
+            } else {
+                invalidate_process_cache();
+                zero_pid_ticks = zero_pid_ticks.saturating_add(1);
+                if wait_started_at.elapsed() >= Duration::from_secs(3) && zero_pid_ticks >= 4 {
+                    DAEMON_STARTUP_GRACE_ACTIVE.store(false, Ordering::SeqCst);
+                    let tail = read_daemon_stderr_tail(&install_root, 6);
+                    let detail = if tail.is_empty() {
+                        "请检查 run/daemon.log 或 run/daemon.stderr.log".to_string()
+                    } else {
+                        tail
+                    };
+                    return Err(format!("Gortex daemon 启动过程中意外退出: {}", detail));
+                }
+            }
+            std::thread::sleep(Duration::from_millis(250));
         }
     }
 
-    pub fn start_daemon() -> Result<(), String> {
+    fn spawn_daemon_ready_monitor() {
+        let gen = DAEMON_MONITOR_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+        let install_root = Self::get_install_dir();
+        std::thread::spawn(move || {
+            let started_at = Instant::now();
+            let mut last_phase = Self::read_daemon_state().and_then(|s| s.startup_phase);
+            let mut zero_pid_ticks: u8 = 0;
+
+            loop {
+                if DAEMON_MONITOR_GENERATION.load(Ordering::SeqCst) != gen {
+                    return;
+                }
+
+                if Self::query_daemon_probe_fast(&install_root).is_some() {
+                    DAEMON_STARTUP_GRACE_ACTIVE.store(false, Ordering::SeqCst);
+                    Self::clear_tracked_status_cache();
+                    Self::set_task_notice(None);
+                    Self::set_reconcile_followup_needed(true);
+                    Self::broadcast_status_update_async();
+                    return;
+                }
+
+                if let Some(fail_msg) = Self::daemon_startup_failure_from_state(&install_root) {
+                    DAEMON_STARTUP_GRACE_ACTIVE.store(false, Ordering::SeqCst);
+                    Self::clear_tracked_status_cache();
+                    Self::set_task_notice(Some(format!("Gortex daemon 启动失败: {}", fail_msg)));
+                    Self::broadcast_status_update_async();
+                    return;
+                }
+
+                let cur_state = Self::read_daemon_state();
+                let cur_phase = cur_state.as_ref().and_then(|s| s.startup_phase.clone());
+                if cur_phase != last_phase {
+                    last_phase = cur_phase;
+                    Self::clear_tracked_status_cache();
+                    Self::broadcast_status_update_async();
+                }
+
+                if Self::is_any_daemon_process_alive() {
+                    zero_pid_ticks = 0;
+                } else {
+                    invalidate_process_cache();
+                    zero_pid_ticks = zero_pid_ticks.saturating_add(1);
+                    if started_at.elapsed() >= Duration::from_secs(3) && zero_pid_ticks >= 4 {
+                        DAEMON_STARTUP_GRACE_ACTIVE.store(false, Ordering::SeqCst);
+                        let tail = read_daemon_stderr_tail(&install_root, 6);
+                        let notice = if tail.is_empty() {
+                            "Gortex daemon 启动过程中意外退出，请检查 run/daemon.log 或 run/daemon.stderr.log。".to_string()
+                        } else {
+                            format!("Gortex daemon 启动失败（进程已退出）: {}", tail)
+                        };
+                        Self::clear_tracked_status_cache();
+                        Self::set_task_notice(Some(notice));
+                        Self::broadcast_status_update_async();
+                        return;
+                    }
+                }
+
+                std::thread::sleep(Duration::from_millis(300));
+            }
+        });
+    }
+
+    fn finish_spawn_and_start_monitor(
+        install_root: &Path,
+        ready_msg: &str,
+        initializing_msg: &str,
+    ) -> Result<String, String> {
+        for _ in 0..8 {
+            if Self::query_daemon_probe_fast(install_root).is_some() {
+                DAEMON_STARTUP_GRACE_ACTIVE.store(false, Ordering::SeqCst);
+                Self::clear_tracked_status_cache();
+                Self::broadcast_status_update_async();
+                return Ok(ready_msg.to_string());
+            }
+            if let Some(fail_msg) = Self::daemon_startup_failure_from_state(install_root) {
+                DAEMON_STARTUP_GRACE_ACTIVE.store(false, Ordering::SeqCst);
+                return Err(format!("启动 Gortex daemon 失败: {}", fail_msg));
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+
+        if Self::is_any_daemon_process_alive() {
+            Self::spawn_daemon_ready_monitor();
+            Self::clear_tracked_status_cache();
+            Self::broadcast_status_update_async();
+            return Ok(initializing_msg.to_string());
+        }
+
+        DAEMON_STARTUP_GRACE_ACTIVE.store(false, Ordering::SeqCst);
+        let tail = read_daemon_stderr_tail(install_root, 6);
+        let detail = if tail.is_empty() {
+            "请检查 run/daemon.log 或 run/daemon.stderr.log".to_string()
+        } else {
+            tail
+        };
+        Err(format!("启动 Gortex daemon 失败（进程已退出）: {}", detail))
+    }
+
+    pub fn trigger_start_daemon() -> Result<String, String> {
         let exe = Self::get_executable_path();
         if !exe.is_file() {
             return Err("gortex.exe 不存在，请先安装 Gortex".to_string());
         }
+        let install_root = Self::get_install_dir();
 
-        // 1. 防重入 / 自动接管：若已有活体 daemon 正常通信，直接原地接管，绝不重复拉起！
-        let exe_str = exe.to_string_lossy().to_string();
-        let (_, health, alive, daemon_pid) = Self::query_daemon_tracked_details(&exe_str);
-        if alive && (health == "serving" || health == "indexing") {
-            info!("检测到 Gortex daemon 正在运行中 (PID: {:?})，自动完成受管接管，无需重复启动", daemon_pid);
-            return Ok(());
+        if Self::query_daemon_probe_fast(&install_root).is_some() {
+            DAEMON_STARTUP_GRACE_ACTIVE.store(false, Ordering::SeqCst);
+            return Ok("检测到 Gortex daemon 正在运行中，已自动完成受管接管。".to_string());
         }
 
-        // 2. 检查操作系统中是否已有 gortex 进程
-        let pids = find_all_process_ids(GORTEX_EXECUTABLE_NAME);
-        if !pids.is_empty() {
-            // 检查是否正在合法的数据库迁移或校验启动阶段
-            if let Some(state) = Self::read_daemon_state() {
-                let phase = state.startup_phase.unwrap_or_default();
-                if (phase == "migrating" || phase == "opening_store")
-                    && state.pid.map(is_pid_alive).unwrap_or(false)
-                {
-                    info!("检测到 Gortex 守护进程正在启动初始化 ({})，无需重复启动，进入就绪等待...", phase);
-                    return Self::wait_for_daemon_ready(&exe);
-                }
-            }
+        let (proc_running, proc_starting, daemon_pid, startup_phase) = Self::get_daemon_detailed_status();
+        if proc_starting {
+            let phase_str = startup_phase.as_deref().unwrap_or("starting");
+            info!("检测到 Gortex 守护进程正在启动初始化 ({}, PID: {:?})，挂载后台无上限巡检...", phase_str, daemon_pid);
+            Self::spawn_daemon_ready_monitor();
+            let msg = match phase_str {
+                "migrating" => "Gortex daemon 正在迁移与优化数据库，后台巡检将持续跟踪直到就绪。",
+                "opening_store" => "Gortex daemon 正在打开并校验数据存储，后台巡检将持续跟踪直到就绪。",
+                _ => "Gortex daemon 正在启动初始化，后台巡检将持续跟踪直到就绪。",
+            };
+            return Ok(msg.to_string());
+        }
 
-            // 存在无法通信的残留/死锁/冲突进程，严禁直接 spawn 导致存储锁踩踏！自动执行安全清理并释放排他锁
+        if proc_running {
+            let exe_str = exe.to_string_lossy().to_string();
+            let (_, health, alive, _) = Self::query_daemon_tracked_details(&exe_str);
+            if alive && (health == "serving" || health == "indexing") {
+                return Ok("检测到 Gortex daemon 正在运行中，已自动完成受管接管。".to_string());
+            }
+        }
+
+        let pids = Self::find_non_cli_gortex_pids();
+        if !pids.is_empty() || proc_running {
             warn!("检测到残留的未响应 Gortex 进程 (PIDs: {:?})，自动清理残留并释放存储排他锁...", pids);
             let _ = Self::stop_all_processes(GORTEX_PROCESS_STOP_TIMEOUT);
-            Self::clear_runtime_files(&Self::get_install_dir());
+            Self::clear_runtime_files(&install_root);
             Self::clear_tracked_status_cache();
             invalidate_process_cache();
         }
 
-        // 3. 全新干净启动
+        Self::cancel_daemon_ready_monitor();
+        Self::set_task_notice(None);
         Self::spawn_daemon_process(&exe)?;
-
-        // 4. 等待就绪
-        Self::wait_for_daemon_ready(&exe)
+        Self::finish_spawn_and_start_monitor(
+            &install_root,
+            "Gortex daemon 已启动",
+            "Gortex daemon 已发起启动，正在后台初始化并通过高频巡检自动确认就绪。",
+        )
     }
 
-    pub fn recover_daemon() -> Result<(), String> {
+    pub fn trigger_recover_daemon() -> Result<String, String> {
         let exe = Self::get_executable_path();
         if !exe.is_file() {
             return Err("gortex.exe 不存在，请先安装 Gortex".to_string());
@@ -2606,16 +2916,67 @@ impl GortexService {
         let install_root = Self::get_install_dir();
 
         info!("正在执行 Gortex daemon 强力接管与重置自愈...");
+        Self::cancel_daemon_ready_monitor();
         let _ = Self::stop_all_processes(GORTEX_PROCESS_STOP_TIMEOUT);
         Self::clear_runtime_files(&install_root);
         Self::clear_tracked_status_cache();
         invalidate_process_cache();
+        Self::set_task_notice(None);
+
+        Self::spawn_daemon_process(&exe)?;
+        Self::finish_spawn_and_start_monitor(
+            &install_root,
+            "Gortex daemon 已重置并成功接管启动",
+            "Gortex daemon 已重置并重新拉起，正在后台初始化并通过高频巡检自动确认就绪。",
+        )
+    }
+
+    pub fn start_daemon() -> Result<(), String> {
+        let exe = Self::get_executable_path();
+        if !exe.is_file() {
+            return Err("gortex.exe 不存在，请先安装 Gortex".to_string());
+        }
+        let install_root = Self::get_install_dir();
+
+        if Self::query_daemon_probe_fast(&install_root).is_some() {
+            return Ok(());
+        }
+
+        // 先检查是否正在合法初始化，避免对开库中的 daemon 触发 CLI 状态探针或误杀
+        let (proc_running, proc_starting, daemon_pid, startup_phase) = Self::get_daemon_detailed_status();
+        if proc_starting {
+            info!(
+                "检测到 Gortex 守护进程正在启动初始化 ({}, PID: {:?})，无需重复启动，进入无上限就绪巡检...",
+                startup_phase.unwrap_or_else(|| "starting".to_string()),
+                daemon_pid
+            );
+            return Self::wait_for_daemon_ready(&exe);
+        }
+
+        if proc_running {
+            let exe_str = exe.to_string_lossy().to_string();
+            let (_, health, alive, _) = Self::query_daemon_tracked_details(&exe_str);
+            if alive && (health == "serving" || health == "indexing") {
+                info!("检测到 Gortex daemon 正在运行中 (PID: {:?})，自动完成受管接管，无需重复启动", daemon_pid);
+                return Ok(());
+            }
+        }
+
+        let pids = Self::find_non_cli_gortex_pids();
+        if !pids.is_empty() || proc_running {
+            warn!("检测到残留的未响应 Gortex 进程 (PIDs: {:?})，自动清理残留并释放存储排他锁...", pids);
+            let _ = Self::stop_all_processes(GORTEX_PROCESS_STOP_TIMEOUT);
+            Self::clear_runtime_files(&install_root);
+            Self::clear_tracked_status_cache();
+            invalidate_process_cache();
+        }
 
         Self::spawn_daemon_process(&exe)?;
         Self::wait_for_daemon_ready(&exe)
     }
 
     pub fn stop_daemon() -> Result<(), String> {
+        Self::cancel_daemon_ready_monitor();
         let exe = Self::get_executable_path();
         if exe.is_file() {
             let mut cmd = new_silent_command(&exe);
@@ -3596,34 +3957,10 @@ impl GortexService {
         let config_path = install_root.join("config").join("gortex").join("config.yaml");
         let exe_str = exe.to_string_lossy().to_string();
 
-        let (running, _) = Self::get_daemon_status();
-        if !running {
-            let exe_clone = exe.clone();
-            tokio::task::spawn_blocking(move || {
-                let (alive_now, _) = Self::get_daemon_status();
-                if alive_now {
-                    return Ok(());
-                }
-                let pids = find_all_process_ids(GORTEX_EXECUTABLE_NAME);
-                if !pids.is_empty() {
-                    if let Some(state) = Self::read_daemon_state() {
-                        let phase = state.startup_phase.unwrap_or_default();
-                        if (phase == "migrating" || phase == "opening_store" || phase == "starting")
-                            && state.pid.map(is_pid_alive).unwrap_or(false)
-                        {
-                            return Self::wait_for_daemon_ready(&exe_clone);
-                        }
-                    }
-                    let _ = Self::stop_all_processes(GORTEX_PROCESS_STOP_TIMEOUT);
-                    Self::clear_runtime_files(&Self::get_install_dir());
-                    Self::clear_tracked_status_cache();
-                    invalidate_process_cache();
-                }
-                Self::spawn_daemon_process(&exe_clone)?;
-                Self::wait_for_daemon_ready(&exe_clone)
-            })
-            .await
-            .map_err(|e| format!("启动 Gortex daemon 失败: {}", e))??;
+        if !Self::get_daemon_status().0 || Self::query_daemon_probe_fast(&install_root).is_none() {
+            tokio::task::spawn_blocking(Self::start_daemon)
+                .await
+                .map_err(|e| format!("启动 Gortex daemon 失败: {}", e))??;
         }
 
         info!("Triggering gortex track on {}", clean_path);
@@ -3756,6 +4093,55 @@ impl GortexService {
         (primary, keys)
     }
 
+    async fn wait_until_target_not_indexing(
+        install_root: &Path,
+        exe_str: Option<&str>,
+        target_keys: &[String],
+    ) -> Result<(), String> {
+        loop {
+            if let Some(probe) = Self::query_daemon_probe_fast(install_root) {
+                let still_indexing = probe.tracked_repos.iter().any(|r| {
+                    path_matches_any_key(&r.path, target_keys)
+                        && matches!(
+                            r.state.to_ascii_lowercase().as_str(),
+                            "indexing" | "loading" | "uninitialized"
+                        )
+                });
+                if !still_indexing {
+                    return Ok(());
+                }
+            } else if let Some(exe) = exe_str {
+                let (_, proc_starting, _, _) = Self::get_daemon_detailed_status();
+                if proc_starting {
+                    if !Self::is_any_daemon_process_alive() {
+                        return Err(
+                            "Gortex daemon 在启动初始化期间断开，请重试或执行“重置接管”。"
+                                .to_string(),
+                        );
+                    }
+                } else {
+                    Self::clear_tracked_status_cache();
+                    let (projs, _, alive_now, _) = Self::query_daemon_tracked_details(exe);
+                    if !alive_now {
+                        return Err(
+                            "Gortex daemon 在清理前断开连接，请重试或执行“重置接管”。"
+                                .to_string(),
+                        );
+                    }
+                    let is_loading = projs.iter().any(|p| {
+                        path_matches_any_key(&p.path, target_keys) && p.status == "indexing"
+                    });
+                    if !is_loading {
+                        return Ok(());
+                    }
+                }
+            } else {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    }
+
     async fn execute_gortex_untrack_purge(
         exe: &Path,
         exe_str: &str,
@@ -3818,22 +4204,13 @@ impl GortexService {
             return Ok(());
         }
 
-        // Wait briefly if target is currently indexing/loading before removing
-        let loading_deadline = Instant::now() + Duration::from_secs(60);
-        let mut daemon_projs = loop {
-            Self::clear_tracked_status_cache();
-            let (projs, _, alive_now, _) = Self::query_daemon_tracked_details(exe_str);
-            if !alive_now {
-                return Err("Gortex daemon 在清理前断开连接，请重试或执行“重置接管”。".to_string());
-            }
-            let is_loading = projs
-                .iter()
-                .any(|p| path_matches_any_key(&p.path, target_keys) && p.status == "indexing");
-            if !is_loading || Instant::now() >= loading_deadline {
-                break projs;
-            }
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        };
+        let install_root = Self::get_install_dir();
+        Self::wait_until_target_not_indexing(&install_root, Some(exe_str), target_keys).await?;
+        Self::clear_tracked_status_cache();
+        let (daemon_projs, _, alive_now, _) = Self::query_daemon_tracked_details(exe_str);
+        if !alive_now {
+            return Err("Gortex daemon 在清理前断开连接，请重试或执行“重置接管”。".to_string());
+        }
 
         let in_daemon_now = daemon_projs
             .iter()
@@ -3997,41 +4374,64 @@ impl GortexService {
             .await;
         }
 
-        // Poll until daemon tracked_repos, store DB, and config.yaml no longer contain the project
-        let verify_deadline = Instant::now() + Duration::from_secs(45);
+        // 无硬时间上限的高频轻量化验证：优先用 AF_UNIX probe 与 config.yaml 确认，清空后再单次查库核对
+        let mut config_locked_ticks: u8 = 0;
         loop {
-            Self::clear_tracked_status_cache();
-            let (cur_daemon, _, cur_alive, _) = Self::query_daemon_tracked_details(exe_str);
-            if !cur_alive {
-                return Err("Gortex daemon 在清理验证期间断开，无法确认数据库图谱已清理。".to_string());
-            }
-            daemon_projs = cur_daemon;
-            let still_in_daemon = daemon_projs
-                .iter()
-                .any(|p| path_matches_any_key(&p.path, target_keys));
+            let probe_opt = Self::query_daemon_probe_fast(&install_root);
+            let still_in_daemon = if let Some(ref probe) = probe_opt {
+                probe
+                    .tracked_repos
+                    .iter()
+                    .any(|p| path_matches_any_key(&p.path, target_keys))
+            } else {
+                Self::clear_tracked_status_cache();
+                let (cur_daemon, _, cur_alive, _) = Self::query_daemon_tracked_details(exe_str);
+                if !cur_alive {
+                    return Err("Gortex daemon 在清理验证期间断开，无法确认数据库图谱已清理。".to_string());
+                }
+                cur_daemon
+                    .iter()
+                    .any(|p| path_matches_any_key(&p.path, target_keys))
+            };
+
             let still_in_config = read_gortex_config_repo_paths(config_path)
                 .iter()
                 .any(|p| path_matches_any_key(p, target_keys));
-            let still_in_store = Self::query_gortex_store_repos(exe, None)
-                .map(|rows| rows.iter().any(|r| path_matches_any_key(&r.path, target_keys)))
-                .unwrap_or(false);
 
-            if !still_in_daemon && !still_in_config && !still_in_store {
-                return Ok(());
-            }
-            if Instant::now() >= verify_deadline {
-                if still_in_config {
+            if still_in_config && !still_in_daemon {
+                config_locked_ticks = config_locked_ticks.saturating_add(1);
+                if config_locked_ticks >= 5 {
                     return Err(
                         "彻底 untrack 未完成：Gortex config.yaml 仍保留该项目记录（可能受 projects 配置锁定），本地记录未移除。"
                             .to_string(),
                     );
                 }
-                return Err(
-                    "彻底 untrack 未完成：Gortex daemon 或数据库仍保留该项目图谱记录，本地记录未移除。"
-                        .to_string(),
-                );
+            } else {
+                config_locked_ticks = 0;
             }
-            tokio::time::sleep(Duration::from_millis(500)).await;
+
+            if !still_in_daemon && !still_in_config {
+                match Self::query_gortex_store_repos(exe, None) {
+                    Ok(rows) => {
+                        let still_in_store = rows
+                            .iter()
+                            .any(|r| path_matches_any_key(&r.path, target_keys));
+                        if !still_in_store {
+                            return Ok(());
+                        }
+                    }
+                    Err(err) => {
+                        if !Self::is_any_daemon_process_alive() {
+                            return Err(format!(
+                                "Gortex daemon 在清理验证期间断开，无法确认数据库图谱已清理: {}",
+                                err
+                            ));
+                        }
+                    }
+                }
+            }
+
+            tokio::time::sleep(Duration::from_millis(300)).await;
         }
     }
 
@@ -4043,7 +4443,7 @@ impl GortexService {
 
         let install_root = Self::get_install_dir();
         if Self::get_managed_executable_path().is_none() {
-            if is_process_running(GORTEX_EXECUTABLE_NAME) {
+            if !Self::find_non_cli_gortex_pids().is_empty() {
                 return Err(
                     "未检测到受管 Gortex，但仍有 Gortex 进程在运行，无法安全清理数据库；请先停止或安装 Gortex 后再执行 untrack。"
                         .to_string(),
@@ -4103,8 +4503,24 @@ impl GortexService {
     }
 
     async fn execute_untrack_background(clean_path: &str) {
+        let mut pre_keys = vec![clean_path.to_string()];
+        let p = Path::new(clean_path);
+        if p.exists() {
+            if let Ok(canon) = canonicalize_clean(p) {
+                let c = clean_path_str(&canon.to_string_lossy());
+                if !c.is_empty() && !path_list_contains(&pre_keys, &c) {
+                    pre_keys.push(c);
+                }
+            }
+        }
+        let install_root = Self::get_install_dir();
+        let _ = Self::wait_until_target_not_indexing(&install_root, None, &pre_keys).await;
+
         let res = {
             let _op_guard = gortex_lifecycle_lock().lock().await;
+            if !Self::is_path_pending_action(clean_path, "untracking") {
+                return;
+            }
             let _pause_guard = pause_reconcile();
             Self::untrack_project_inner(clean_path).await
         };
@@ -4140,7 +4556,7 @@ impl GortexService {
         let config_path = install_root.join("config").join("gortex").join("config.yaml");
 
         let Some(exe) = Self::get_managed_executable_path() else {
-            let any_process_running = is_process_running(GORTEX_EXECUTABLE_NAME);
+            let any_process_running = !Self::find_non_cli_gortex_pids().is_empty();
             if any_process_running {
                 return Err(
                     "未检测到受管 Gortex，但仍有 Gortex 进程在运行，无法安全清理数据库；请先停止或安装 Gortex 后再执行 untrack。"
@@ -4227,10 +4643,13 @@ impl GortexService {
         let exe_str = exe.to_string_lossy().to_string();
 
         let (proc_running, proc_starting, _, _) = Self::get_daemon_detailed_status();
-        let any_process_running = is_process_running(GORTEX_EXECUTABLE_NAME);
+        let any_process_running =
+            !Self::find_non_cli_gortex_pids().is_empty() || proc_running || proc_starting;
         Self::clear_tracked_status_cache();
         let (mut daemon_projs, _, mut daemon_alive, _) =
-            if proc_running || proc_starting || any_process_running {
+            if proc_starting && Self::query_daemon_probe_fast(&install_root).is_none() {
+                (Vec::new(), "starting".to_string(), false, None)
+            } else if proc_running || proc_starting || any_process_running {
                 Self::query_daemon_tracked_details(&exe_str)
             } else {
                 (Vec::new(), "stopped".to_string(), false, None)
@@ -4411,7 +4830,8 @@ impl GortexService {
                 let _ = write_gortex_ownership(&install_root, &ownership);
             }
 
-            // 3. Stop all processes
+            // 3. Stop monitor & all processes
+            Self::cancel_daemon_ready_monitor();
             let _ = Self::stop_all_processes(GORTEX_PROCESS_STOP_TIMEOUT);
 
             // 4. Clear tracked projects registry

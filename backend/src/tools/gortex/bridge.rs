@@ -3,6 +3,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
@@ -1985,23 +1986,57 @@ fn bridge_env_path(runtime: &BridgeRuntimePaths, key: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn bridge_daemon_is_actively_initializing(runtime: &BridgeRuntimePaths) -> bool {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BridgeDaemonInitState {
+    Initializing(u32),
+    Failed(String),
+    Serving,
+    InactiveOrDeadPid,
+}
+
+fn inspect_bridge_daemon_init_state(runtime: &BridgeRuntimePaths) -> BridgeDaemonInitState {
     let Some(state_path) = bridge_env_path(runtime, "GORTEX_DAEMON_STATEFILE") else {
-        return false;
+        return BridgeDaemonInitState::InactiveOrDeadPid;
     };
     let Ok(content) = fs::read_to_string(state_path) else {
-        return false;
+        return BridgeDaemonInitState::InactiveOrDeadPid;
     };
     let Ok(val) = serde_json::from_str::<Value>(&content) else {
-        return false;
+        return BridgeDaemonInitState::InactiveOrDeadPid;
     };
     let phase = val
         .get("startup_phase")
         .and_then(|v| v.as_str())
         .unwrap_or("");
+    let startup_error = val
+        .get("startup_error")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if phase == "failed" || !startup_error.is_empty() {
+        return BridgeDaemonInitState::Failed(if startup_error.is_empty() {
+            "daemon reported failed phase".to_string()
+        } else {
+            startup_error.to_string()
+        });
+    }
     let pid = val.get("pid").and_then(|v| v.as_u64()).map(|n| n as u32);
-    matches!(phase, "migrating" | "opening_store" | "starting")
-        && pid.map(is_pid_alive).unwrap_or(false)
+    if matches!(phase, "migrating" | "opening_store" | "starting") {
+        if let Some(p) = pid.filter(|&p| is_pid_alive(p)) {
+            return BridgeDaemonInitState::Initializing(p);
+        }
+    }
+    if phase == "serving" && pid.map(is_pid_alive).unwrap_or(false) {
+        return BridgeDaemonInitState::Serving;
+    }
+    BridgeDaemonInitState::InactiveOrDeadPid
+}
+
+fn bridge_daemon_is_actively_initializing(runtime: &BridgeRuntimePaths) -> bool {
+    matches!(
+        inspect_bridge_daemon_init_state(runtime),
+        BridgeDaemonInitState::Initializing(_)
+    )
 }
 
 fn cleanup_stale_bridge_daemon_runtime_files(runtime: &BridgeRuntimePaths) {
@@ -2101,7 +2136,11 @@ fn ensure_daemon_ready_for_bridge(
     exe_path: &Path,
     runtime: &BridgeRuntimePaths,
     max_wait: Duration,
+    abort_flag: Option<&AtomicBool>,
 ) -> Result<(), String> {
+    if abort_flag.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false) {
+        return Err("MCP 客户端已断开连接，终止等待 daemon 启动".to_string());
+    }
     if !runtime.socket_path.as_os_str().is_empty()
         && query_daemon_probe(&runtime.socket_path).is_ok()
     {
@@ -2118,6 +2157,7 @@ fn ensure_daemon_ready_for_bridge(
         .map(PathBuf::from)
         .unwrap_or_else(|| runtime.install_root.join("run"));
 
+    let mut last_spawn_instant: Option<Instant> = None;
     {
         let _lock = acquire_bridge_start_lock(&run_dir);
         if !runtime.socket_path.as_os_str().is_empty()
@@ -2129,26 +2169,77 @@ fn ensure_daemon_ready_for_bridge(
         if !bridge_daemon_is_actively_initializing(runtime) {
             cleanup_stale_bridge_daemon_runtime_files(runtime);
             spawn_gortex_daemon_detached(exe_path, &runtime.install_root, &runtime.env_vars)?;
+            last_spawn_instant = Some(Instant::now());
         }
     }
 
-    let base_deadline = Instant::now() + max_wait;
-    let hard_deadline = Instant::now() + Duration::from_secs(90);
+    const DAEMON_SPAWN_GRACE: Duration = Duration::from_secs(10);
+    const MAX_RESPAWN_ON_CRASH: u8 = 1;
+
+    let mut non_init_deadline = Instant::now() + max_wait;
+    let mut saw_active_init = false;
+    let mut respawn_attempts: u8 = 0;
     let mut last_err = String::from("daemon socket not ready");
 
     loop {
+        if abort_flag.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false) {
+            return Err("MCP 客户端已断开连接，终止等待 daemon 就绪".to_string());
+        }
         if !runtime.socket_path.as_os_str().is_empty() {
             match query_daemon_probe(&runtime.socket_path) {
                 Ok(_) => return Ok(()),
                 Err(e) => last_err = e,
             }
         }
-        let now = Instant::now();
-        let active_init = bridge_daemon_is_actively_initializing(runtime);
-        if now >= hard_deadline || (!active_init && now >= base_deadline) {
-            return Err(format!("等待 Gortex daemon 就绪超时: {}", last_err));
+        match inspect_bridge_daemon_init_state(runtime) {
+            BridgeDaemonInitState::Initializing(_) => {
+                saw_active_init = true;
+                // daemon 正在迁移或打开数据库且进程存活：无硬时间上限，高频巡检直到就绪或进程退出
+                non_init_deadline = Instant::now() + max_wait;
+            }
+            BridgeDaemonInitState::Failed(err) => {
+                return Err(format!("Gortex daemon 启动失败: {}", err));
+            }
+            BridgeDaemonInitState::Serving => {}
+            BridgeDaemonInitState::InactiveOrDeadPid => {
+                let spawn_grace_active = last_spawn_instant
+                    .map(|t| t.elapsed() < DAEMON_SPAWN_GRACE && is_process_running("gortex.exe"))
+                    .unwrap_or(false);
+                if !spawn_grace_active
+                    && (saw_active_init || last_spawn_instant.is_some())
+                    && !is_process_running("gortex.exe")
+                {
+                    if respawn_attempts < MAX_RESPAWN_ON_CRASH {
+                        let _lock = acquire_bridge_start_lock(&run_dir);
+                        if !runtime.socket_path.as_os_str().is_empty()
+                            && query_daemon_probe(&runtime.socket_path).is_ok()
+                        {
+                            return Ok(());
+                        }
+                        if !bridge_daemon_is_actively_initializing(runtime) {
+                            cleanup_stale_bridge_daemon_runtime_files(runtime);
+                            spawn_gortex_daemon_detached(
+                                exe_path,
+                                &runtime.install_root,
+                                &runtime.env_vars,
+                            )?;
+                            respawn_attempts += 1;
+                            saw_active_init = false;
+                            last_spawn_instant = Some(Instant::now());
+                            non_init_deadline = Instant::now() + max_wait;
+                            std::thread::sleep(Duration::from_millis(200));
+                            continue;
+                        }
+                    } else {
+                        return Err(format!("Gortex daemon 启动过程中意外退出: {}", last_err));
+                    }
+                }
+                if !spawn_grace_active && Instant::now() >= non_init_deadline {
+                    return Err(format!("等待 Gortex daemon 就绪超时: {}", last_err));
+                }
+            }
         }
-        std::thread::sleep(Duration::from_millis(150));
+        std::thread::sleep(Duration::from_millis(200));
     }
 }
 
@@ -2157,16 +2248,23 @@ fn ensure_daemon_and_dial_mcp(
     runtime: &BridgeRuntimePaths,
     client_name: &str,
     logical_session_id: &str,
+    abort_flag: Option<&AtomicBool>,
 ) -> Result<(Arc<DaemonSocket>, BufReader<SocketReader>), String> {
+    if abort_flag.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false) {
+        return Err("MCP 客户端已断开连接".to_string());
+    }
     if let Ok(conn) = dial_mcp_session(&runtime.socket_path, client_name, logical_session_id) {
         return Ok(conn);
     }
 
-    ensure_daemon_ready_for_bridge(exe_path, runtime, Duration::from_secs(45))?;
+    ensure_daemon_ready_for_bridge(exe_path, runtime, Duration::from_secs(45), abort_flag)?;
 
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut last_err = String::new();
     while Instant::now() < deadline {
+        if abort_flag.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false) {
+            return Err("MCP 客户端已断开连接".to_string());
+        }
         match dial_mcp_session(&runtime.socket_path, client_name, logical_session_id) {
             Ok(conn) => return Ok(conn),
             Err(e) => last_err = e,
@@ -2268,25 +2366,10 @@ fn run_unbound_global_relay(
         .map(|p| clean_path_str(&p.to_string_lossy()))
         .filter(|s| !s.is_empty());
 
-    let (initial_sock, initial_reader) = match ensure_daemon_and_dial_mcp(
-        exe_path,
-        runtime,
-        &client_name,
-        &logical_session_id,
-    ) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("[gortex-bridge] 全局未绑定中继连接失败: {}", e);
-            std::process::exit(1);
-        }
-    };
-
     let (tx, rx) = mpsc::channel::<RelayEvent>();
-    let mut current_conn_id: u64 = 1;
-    let mut current_sock: Option<Arc<DaemonSocket>> = Some(initial_sock);
-    spawn_socket_reader_thread(current_conn_id, initial_reader, tx.clone());
-
+    let stdin_eof = Arc::new(AtomicBool::new(false));
     let stdin_tx = tx.clone();
+    let stdin_eof_writer = Arc::clone(&stdin_eof);
     std::thread::spawn(move || {
         let stdin = std::io::stdin();
         let mut reader = BufReader::new(stdin.lock());
@@ -2294,6 +2377,7 @@ fn run_unbound_global_relay(
             let mut line = String::new();
             match reader.read_line(&mut line) {
                 Ok(0) => {
+                    stdin_eof_writer.store(true, Ordering::SeqCst);
                     let _ = stdin_tx.send(RelayEvent::ClientEof);
                     break;
                 }
@@ -2308,12 +2392,34 @@ fn run_unbound_global_relay(
                     }
                 }
                 Err(_) => {
+                    stdin_eof_writer.store(true, Ordering::SeqCst);
                     let _ = stdin_tx.send(RelayEvent::ClientEof);
                     break;
                 }
             }
         }
     });
+
+    let (initial_sock, initial_reader) = match ensure_daemon_and_dial_mcp(
+        exe_path,
+        runtime,
+        &client_name,
+        &logical_session_id,
+        Some(&stdin_eof),
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            if stdin_eof.load(Ordering::SeqCst) {
+                std::process::exit(0);
+            }
+            eprintln!("[gortex-bridge] 全局未绑定中继连接失败: {}", e);
+            std::process::exit(1);
+        }
+    };
+
+    let mut current_conn_id: u64 = 1;
+    let mut current_sock: Option<Arc<DaemonSocket>> = Some(initial_sock);
+    spawn_socket_reader_thread(current_conn_id, initial_reader, tx.clone());
 
     let mut pending_intercepts: HashMap<String, InterceptKind> = HashMap::new();
     let mut pending_raw_ids: HashMap<String, Value> = HashMap::new();
@@ -2414,6 +2520,7 @@ fn run_unbound_global_relay(
                         runtime,
                         &client_name,
                         &logical_session_id,
+                        Some(&stdin_eof),
                     ) {
                         Ok((new_sock, new_reader)) => {
                             current_conn_id += 1;
@@ -2500,7 +2607,7 @@ fn spawn_bound_direct_mcp(
     target_cwd: &Path,
     runtime: &BridgeRuntimePaths,
 ) -> ! {
-    if let Err(e) = ensure_daemon_ready_for_bridge(exe_path, runtime, Duration::from_secs(45)) {
+    if let Err(e) = ensure_daemon_ready_for_bridge(exe_path, runtime, Duration::from_secs(45), None) {
         eprintln!("[gortex-bridge] 自动启动或等待 Gortex daemon 失败: {}", e);
     }
     let mut cmd = Command::new(exe_path);

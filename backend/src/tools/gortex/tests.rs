@@ -2409,6 +2409,27 @@ projects:
         ];
 
         let suppressed = vec!["C:\\repo\\being-untracked".to_string()];
+        let mut miss_counts = std::collections::HashMap::new();
+        miss_counts.insert("c:\\repo\\ghost-timeout".to_string(), 3);
+
+        // 当 daemon 正处于启动初始化（daemon_starting = true）时，禁止淘汰幽灵任务
+        let starting_input = ManagedDbReconcileInput {
+            tracked_projects: &tracked_projects,
+            store_repos: &store_repos,
+            store_available: true,
+            daemon_projs: &daemon_projs,
+            families: &families,
+            config_paths: &[],
+            pending_tasks: &pending_tasks,
+            suppressed_paths: &suppressed,
+            daemon_alive: true,
+            daemon_starting: true,
+            trigger_active: false,
+            miss_counts: &miss_counts,
+            miss_threshold: 3,
+        };
+        let starting_plan = evaluate_managed_db_reconciliation(&starting_input, dir_exists);
+        assert!(starting_plan.expired_tracking.is_empty());
 
         let input = ManagedDbReconcileInput {
             tracked_projects: &tracked_projects,
@@ -2420,8 +2441,10 @@ projects:
             pending_tasks: &pending_tasks,
             suppressed_paths: &suppressed,
             daemon_alive: true,
-            now_unix: 1050,
-            max_pending_age_secs: 600,
+            daemon_starting: false,
+            trigger_active: false,
+            miss_counts: &miss_counts,
+            miss_threshold: 3,
         };
         let plan = evaluate_managed_db_reconciliation(&input, dir_exists);
 
@@ -3587,7 +3610,11 @@ projects:
             "pending tracking task should never be evicted solely by elapsed time"
         );
 
-        // 只要仍在 config / daemon / store 中可见，reconcile 就不应超时淘汰
+        let empty_misses = std::collections::HashMap::new();
+        let mut reached_misses = std::collections::HashMap::new();
+        reached_misses.insert(test_path.to_ascii_lowercase(), 3);
+
+        // 只要仍在 config / daemon / store 中可见，无论经过多久都不应被淘汰
         let config_paths = vec![test_path.to_string()];
         let seen_input = ManagedDbReconcileInput {
             tracked_projects: &[],
@@ -3599,13 +3626,50 @@ projects:
             pending_tasks: &tasks,
             suppressed_paths: &[],
             daemon_alive: true,
-            now_unix: now,
-            max_pending_age_secs: 600,
+            daemon_starting: false,
+            trigger_active: false,
+            miss_counts: &reached_misses,
+            miss_threshold: 3,
         };
         let seen_plan = evaluate_managed_db_reconciliation(&seen_input, |_| true);
         assert!(seen_plan.expired_tracking.is_empty());
 
-        // 若三处均未出现，则按幽灵失败任务超时清理
+        // 若三处均未出现但触发器仍在执行或未达连续漏检阈值，也不得仅按时间淘汰
+        let warming_input = ManagedDbReconcileInput {
+            tracked_projects: &[],
+            store_repos: &[],
+            store_available: true,
+            daemon_projs: &[],
+            families: &[],
+            config_paths: &[],
+            pending_tasks: &tasks,
+            suppressed_paths: &[],
+            daemon_alive: true,
+            daemon_starting: false,
+            trigger_active: true,
+            miss_counts: &reached_misses,
+            miss_threshold: 3,
+        };
+        assert!(evaluate_managed_db_reconciliation(&warming_input, |_| true).expired_tracking.is_empty());
+
+        let below_thresh_input = ManagedDbReconcileInput {
+            tracked_projects: &[],
+            store_repos: &[],
+            store_available: true,
+            daemon_projs: &[],
+            families: &[],
+            config_paths: &[],
+            pending_tasks: &tasks,
+            suppressed_paths: &[],
+            daemon_alive: true,
+            daemon_starting: false,
+            trigger_active: false,
+            miss_counts: &empty_misses,
+            miss_threshold: 3,
+        };
+        assert!(evaluate_managed_db_reconciliation(&below_thresh_input, |_| true).expired_tracking.is_empty());
+
+        // 仅当 daemon 就绪、未在启动/触发中、store 可读且连续漏检达到阈值时才按幽灵任务清理
         let ghost_input = ManagedDbReconcileInput {
             tracked_projects: &[],
             store_repos: &[],
@@ -3616,13 +3680,75 @@ projects:
             pending_tasks: &tasks,
             suppressed_paths: &[],
             daemon_alive: true,
-            now_unix: now,
-            max_pending_age_secs: 600,
+            daemon_starting: false,
+            trigger_active: false,
+            miss_counts: &reached_misses,
+            miss_threshold: 3,
         };
         let ghost_plan = evaluate_managed_db_reconciliation(&ghost_input, |_| true);
         assert_eq!(ghost_plan.expired_tracking, vec![test_path.to_string()]);
 
         GortexService::remove_pending_task(test_path, None);
+    }
+
+    #[test]
+    fn test_daemon_detailed_status_prioritizes_state_file_and_filters_cli_pids() {
+        use crate::tools::gortex::service::{
+            filter_non_cli_gortex_pids, GortexService,
+        };
+        use crate::tools::gortex::types::GortexRuntimeState;
+        use std::collections::HashSet;
+
+        // 1. 提前写出了 daemon.pid，但 daemon.state.json 仍在 opening_store，必须优先判为 starting 而非 ready
+        let opening_state = GortexRuntimeState {
+            pid: Some(12572),
+            startup_phase: Some("opening_store".to_string()),
+            ..Default::default()
+        };
+        let res = GortexService::classify_daemon_detailed_status_with_probe(
+            Some(&opening_state),
+            Some(12572),
+            false,
+            &[12572, 22334],
+            |pid| pid == 12572,
+        );
+        assert_eq!(res, (false, true, Some(12572), Some("opening_store".to_string())));
+
+        // 2. 启动宽限期 + state.json 尚未落盘，非 CLI 进程存活时应保持 starting
+        let grace_res = GortexService::classify_daemon_detailed_status_with_probe(
+            None,
+            None,
+            true,
+            &[9001],
+            |pid| pid == 9001,
+        );
+        assert_eq!(grace_res, (false, true, Some(9001), Some("starting".to_string())));
+
+        // 3. 上报 failed / startup_error 时不得误报为 serving，应进入 unresponsive
+        let failed_state = GortexRuntimeState {
+            pid: Some(12572),
+            startup_phase: Some("failed".to_string()),
+            startup_error: Some("migration aborted".to_string()),
+            ..Default::default()
+        };
+        let failed_res = GortexService::classify_daemon_detailed_status_with_probe(
+            Some(&failed_state),
+            Some(12572),
+            false,
+            &[12572],
+            |pid| pid == 12572,
+        );
+        assert_eq!(failed_res, (false, false, Some(12572), Some("unresponsive".to_string())));
+
+        // 4. 过滤活动 CLI 子进程及缓存中已退出的死 PID，防止“2 个残留进程”误报
+        let mut active_cli = HashSet::new();
+        active_cli.insert(3002);
+        let filtered = filter_non_cli_gortex_pids(
+            vec![12572, 3002, 3003],
+            &active_cli,
+            |pid| pid == 12572 || pid == 3002, // 3003 已退出
+        );
+        assert_eq!(filtered, vec![12572]);
     }
 
     #[test]

@@ -27,6 +27,7 @@ let llmtrimOperationToken = 0
 let confirmationAction = null
 let confirmationTrigger = null
 let applicationUpdatePollTimer = 0
+let applicationUpdateWaitToken = 0
 
 const online = ref(false)
 const applicationVersion = ref('')
@@ -37,6 +38,7 @@ const applicationLatestVersion = ref('')
 const applicationReleasesLoading = ref(false)
 const applicationUpdateWorking = ref(false)
 const applicationUpdateRestarting = ref(false)
+const applicationUpdateElapsedSeconds = ref(0)
 const applicationUpdateNotice = ref('')
 const checking = ref(false)
 const loadingSettings = ref(true)
@@ -146,6 +148,8 @@ watch(
   () =>
     gortexBusy.value ||
     gortexTrackWorking.value ||
+    gortex.starting ||
+    gortex.activationState === 'starting' ||
     gortex.pendingTasks.length > 0 ||
     gortex.trackedDetails.some((p) => p.status === 'indexing'),
   (busy) => {
@@ -327,7 +331,7 @@ function gortexDaemonLabel(tool) {
 
 const gortexMainButtonText = computed(() => {
   if (gortex.working) return '处理中' + rotatingDots.value
-  if (gortex.activationState === 'starting') return '启动中' + rotatingDots.value
+  if (gortex.starting || gortex.activationState === 'starting') return '启动中' + rotatingDots.value
   if (!gortex.managedInstalled) return '仅检测'
   if (gortex.daemonHealth === 'unresponsive' || gortex.takeoverState === 'conflict_unresponsive') return '重置并接管 daemon'
   if (gortex.running) return '停止 daemon'
@@ -335,6 +339,7 @@ const gortexMainButtonText = computed(() => {
 })
 
 function handleGortexMainAction() {
+  if (gortex.starting || gortex.activationState === 'starting') return
   if (gortex.daemonHealth === 'unresponsive' || gortex.takeoverState === 'conflict_unresponsive') {
     controlGortex('recover')
   } else if (gortex.running) {
@@ -350,19 +355,22 @@ const gortexDaemonDetailedText = computed(() => {
     if (gortex.takeoverState === 'managed_adopted') return '受管已接管运行中'
     return '受管运行中'
   }
-  if (gortex.daemonHealth === 'unresponsive' || gortex.takeoverState === 'conflict_unresponsive') {
-    return '异常失联/被残留进程占用 (建议重置接管)'
-  }
-  if (gortex.activationState === 'starting') {
+  if (gortex.starting || gortex.activationState === 'starting') {
     if (gortex.startupPhase === 'migrating') return '受管数据库迁移中'
     if (gortex.startupPhase === 'opening_store') return '受管数据校验中'
     return '受管启动初始化中'
+  }
+  if (gortex.daemonHealth === 'unresponsive' || gortex.takeoverState === 'conflict_unresponsive') {
+    return '异常失联/被残留进程占用 (建议重置接管)'
   }
   return '受管已停止'
 })
 
 const gortexProcessSummary = computed(() => {
   if (!gortex.anyProcessRunning) return '无'
+  if (gortex.starting || gortex.activationState === 'starting') {
+    return `正在启动初始化 (${gortex.gortexProcessCount || 1} 个受管进程)`
+  }
   if (gortex.daemonHealth === 'unresponsive' || (!gortex.running && gortex.anyProcessRunning)) {
     return `异常未响应 (${gortex.gortexProcessCount || 1} 个残留进程，建议重置)`
   }
@@ -671,14 +679,29 @@ async function installApplicationUpdate() {
   }
 }
 
+function cancelApplicationUpdateWait() {
+  applicationUpdateWaitToken += 1
+  window.clearTimeout(applicationUpdatePollTimer)
+  applicationUpdatePollTimer = 0
+  applicationUpdateRestarting.value = false
+  applicationUpdateWorking.value = false
+  applicationUpdateNotice.value = '已退出等待界面，后台升级/重启流程如仍在进行可稍后刷新页面查看。'
+  scheduleStatusPoll(0)
+}
+
 function waitForApplicationUpdate(targetVersion, currentVersion) {
   window.clearTimeout(applicationUpdatePollTimer)
-  let attempts = 0
+  const token = ++applicationUpdateWaitToken
+  const startTime = Date.now()
+  applicationUpdateElapsedSeconds.value = 0
   let disconnected = false
   const poll = async () => {
-    attempts += 1
+    if (token !== applicationUpdateWaitToken || !applicationUpdateRestarting.value) {
+      return
+    }
+    applicationUpdateElapsedSeconds.value = Math.max(0, Math.floor((Date.now() - startTime) / 1000))
     try {
-      const response = await fetch('/api/application/identity', { cache: 'no-store' })
+      const response = await fetchWithTimeout('/api/application/identity', { cache: 'no-store' }, 2000)
       if (!response.ok) throw new Error('新版服务尚未就绪')
       const data = await response.json()
       const version = typeof data.version === 'string' ? data.version.trim() : ''
@@ -696,14 +719,11 @@ function waitForApplicationUpdate(targetVersion, currentVersion) {
     } catch {
       disconnected = true
     }
-    if (attempts >= 120) {
-      applicationUpdateRestarting.value = false
-      applicationUpdateWorking.value = false
-      applicationUpdateNotice.value = '等待新版启动超时；请检查 code-Manager 是否已恢复运行。'
-      scheduleStatusPoll(0)
+    if (token !== applicationUpdateWaitToken || !applicationUpdateRestarting.value) {
       return
     }
-    applicationUpdatePollTimer = window.setTimeout(poll, 1000)
+    applicationUpdateElapsedSeconds.value = Math.max(0, Math.floor((Date.now() - startTime) / 1000))
+    applicationUpdatePollTimer = window.setTimeout(poll, 600)
   }
   poll()
 }
@@ -1498,33 +1518,76 @@ async function loadGortexStatus({ silent = false } = {}) {
 }
 
 let gortexPollTimer = null
-function pollGortexUntilReady(maxSeconds = 60) {
+let gortexPollToken = 0
+function stopGortexPolling() {
+  gortexPollToken += 1
   if (gortexPollTimer) {
     window.clearTimeout(gortexPollTimer)
     gortexPollTimer = null
   }
-  const startTime = Date.now()
+}
+
+function pollGortexUntilReady() {
+  stopGortexPolling()
+  const token = gortexPollToken
+  let consecutiveFailures = 0
+
+  const nextIntervalMs = () => {
+    if (gortex.starting || gortex.activationState === 'starting' || !gortex.statusKnown) {
+      return 600
+    }
+    return 1500
+  }
+
   const poll = async () => {
-    if (gortex.running || Date.now() - startTime > maxSeconds * 1000) {
+    if (token !== gortexPollToken || pageInteractionLocked.value) {
       gortexPollTimer = null
       return
     }
     await loadGortexStatus({ silent: true })
-    if (gortex.running) {
+    if (token !== gortexPollToken || pageInteractionLocked.value) {
       gortexPollTimer = null
       return
     }
-    gortexPollTimer = window.setTimeout(poll, 1500)
+    if (!gortex.statusKnown) {
+      consecutiveFailures += 1
+      const backoffMs = Math.min(5000, 800 + consecutiveFailures * 400)
+      gortexPollTimer = window.setTimeout(poll, backoffMs)
+      return
+    }
+    consecutiveFailures = 0
+    const stillTransitioning =
+      gortex.starting ||
+      gortex.activationState === 'starting' ||
+      gortex.daemonHealth === 'indexing' ||
+      (Array.isArray(gortex.pendingTasks) && gortex.pendingTasks.length > 0)
+    const terminal =
+      !stillTransitioning &&
+      (gortex.running ||
+        gortex.daemonHealth === 'unresponsive' ||
+        gortex.takeoverState === 'conflict_unresponsive' ||
+        gortex.activationState === 'conflict' ||
+        gortex.activationState === 'installed_stopped' ||
+        gortex.activationState === 'not_installed')
+    if (terminal || !stillTransitioning) {
+      gortexPollTimer = null
+      return
+    }
+    gortexPollTimer = window.setTimeout(poll, nextIntervalMs())
   }
-  gortexPollTimer = window.setTimeout(poll, 1500)
+
+  gortexPollTimer = window.setTimeout(poll, nextIntervalMs())
 }
 
 async function controlGortex(action) {
   if (gortexBusy.value || !gortex.managedInstalled) return
+  if (action === 'stop') {
+    stopGortexPolling()
+  }
   gortex.working = true
   gortex.notice = ''
   try {
-    const response = await fetch(`/api/gortex/${action}`, { method: 'POST' })
+    const response = await fetchWithTimeout(`/api/gortex/${action}`, { method: 'POST' }, 20000)
     const responseText = await response.text()
     let data = {}
     try { data = responseText ? JSON.parse(responseText) : {} } catch { throw new Error(responseText.trim() || 'Gortex 操作接口返回了无效响应') }
@@ -1536,7 +1599,14 @@ async function controlGortex(action) {
   } finally {
     gortex.working = false
     await loadGortexStatus({ silent: true })
-    if ((action === 'start' || action === 'recover') && !gortex.running && (gortex.activationState === 'starting' || gortex.starting || gortex.anyProcessRunning)) {
+    if (
+      (action === 'start' || action === 'recover') &&
+      (gortex.starting ||
+        gortex.activationState === 'starting' ||
+        gortex.daemonHealth === 'indexing' ||
+        !gortex.statusKnown ||
+        (!gortex.running && gortex.anyProcessRunning && gortex.daemonHealth !== 'unresponsive'))
+    ) {
       pollGortexUntilReady()
     }
   }
@@ -2664,6 +2734,8 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   stopManagementEvents()
+  stopGortexPolling()
+  applicationUpdateWaitToken += 1
   window.clearTimeout(statusPollTimer)
   window.clearTimeout(commandStatusPollTimer)
   window.clearTimeout(applicationUpdatePollTimer)
@@ -2935,13 +3007,13 @@ onBeforeUnmount(() => {
             <h2 id="gortex-title">Gortex 管理</h2>
           </div>
           <div class="llmtrim-actions">
-            <span class="daemon-badge" :class="{ running: gortex.running && (gortex.daemonHealth === 'serving' || !gortex.daemonHealth), attention: gortex.activationState === 'starting' || gortex.daemonHealth === 'indexing' || gortex.daemonHealth === 'unresponsive' || gortex.takeoverState === 'conflict_unresponsive' }">
+            <span class="daemon-badge" :class="{ running: gortex.running && (gortex.daemonHealth === 'serving' || !gortex.daemonHealth), attention: gortex.starting || gortex.activationState === 'starting' || gortex.daemonHealth === 'indexing' || gortex.daemonHealth === 'unresponsive' || gortex.takeoverState === 'conflict_unresponsive' }">
               {{ gortexDaemonLabel(gortex) }}
             </span>
-            <button type="button" :class="{ stop: gortex.running && gortex.daemonHealth !== 'unresponsive', recover: gortex.daemonHealth === 'unresponsive' || gortex.takeoverState === 'conflict_unresponsive' }" :disabled="gortex.loading || gortexBusy || !gortex.managedInstalled || gortex.activationState === 'starting'" @click="handleGortexMainAction">
+            <button type="button" :class="{ stop: gortex.running && gortex.daemonHealth !== 'unresponsive', recover: !(gortex.starting || gortex.activationState === 'starting') && (gortex.daemonHealth === 'unresponsive' || gortex.takeoverState === 'conflict_unresponsive') }" :disabled="gortex.loading || gortexBusy || !gortex.managedInstalled || gortex.starting || gortex.activationState === 'starting'" @click="handleGortexMainAction">
               {{ gortexMainButtonText }}
             </button>
-            <button v-if="gortex.daemonHealth === 'unresponsive' || (gortex.anyProcessRunning && !gortex.running)" type="button" class="recover" :disabled="gortex.loading || gortexBusy" @click="controlGortex('recover')">
+            <button v-if="!gortex.starting && gortex.activationState !== 'starting' && gortex.daemonHealth !== 'unresponsive' && gortex.takeoverState !== 'conflict_unresponsive' && !gortex.running && gortex.anyProcessRunning" type="button" class="recover" :disabled="gortex.loading || gortexBusy" @click="controlGortex('recover')">
               重置接管
             </button>
             <button type="button" :disabled="gortex.loading || gortexBusy" @click="loadGortexStatus">
@@ -3260,7 +3332,10 @@ onBeforeUnmount(() => {
     <section class="application-exit-dialog state-stopping" role="alertdialog" aria-modal="true" aria-labelledby="application-update-title" aria-describedby="application-update-description">
       <span class="application-exit-mark" aria-hidden="true"></span>
       <h2 id="application-update-title">正在安装并重启</h2>
-      <p id="application-update-description">{{ applicationUpdateNotice || '正在停止旧主程序、替换 code-Manager-rust.exe 并重新启动。' }}</p>
+      <p id="application-update-description">{{ applicationUpdateNotice || '正在停止旧主程序、替换 code-Manager-rust.exe 并重新启动。' }}（已等待 {{ applicationUpdateElapsedSeconds }}s，持续高频探测恢复状态）</p>
+      <div class="application-confirmation-actions">
+        <button type="button" class="confirmation-cancel-button" @click="cancelApplicationUpdateWait">后台继续更新（先返回面板）</button>
+      </div>
     </section>
   </div>
 </template>
