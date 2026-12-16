@@ -992,13 +992,13 @@ fn gortex_tool_override_description_for_docs(
         "search" => gortex_neutral_desc!("检索代码、符号、文件与知识资产。").to_string(),
 
         "read" if is_prompt_doc_enabled_opt("read.md", enabled_docs) => gortex_desc!(
-            "按目标项目 .gortex/read.md 规范精读文件与符号源码（首次调用前必读该文档）。Contract: file={operation:'file',target:{file:'<repo>/path'},options:{offset:1,limit:60},context:{compress_bodies:false}} (NO output.format, NO options.repo); source={operation:'source',target:{symbol:'<repo>/path::Sym'},context:{compress_bodies:false},output:{format:'json'}}; summary={operation:'summary',target:{file:'<repo>/path'},options:{repo:'<repo>'}}."
+            "按目标项目 .gortex/read.md 规范精读文件与符号源码（首次调用前必读该文档）。Contract: file={operation:'file',target:{file:'<repo>/path'},options:{offset:1,limit:60},context:{compress_bodies:false}} (omit output.format, NO options.repo); source={operation:'source',target:{symbol:'<repo>/path::Sym'},context:{compress_bodies:false},output:{format:'json'}}; summary={operation:'summary',target:{file:'<repo>/path'},options:{repo:'<repo>'}}."
         )
         .to_string(),
         "read" => gortex_neutral_desc!("精读文件内容、符号源码、编辑上下文与符号历史。").to_string(),
 
         "edit" if is_prompt_doc_enabled_opt("edit.md", enabled_docs) => gortex_desc!(
-            "按目标项目 .gortex/edit.md 规范修改代码与文件（首次调用前必读该文档）。Contract: file={operation:'file',target:{file:'<repo>/path'},match,replacement,guard?:{expected_occurrences},options?:{base_sha,replace_all}}; symbol={operation:'symbol',target:{symbol:'<repo>/path::Sym'},match,replacement,options?:{base_sha}}; write={operation:'write',target:{file:'<repo>/path'},content}; batch={operation:'batch',changes:[{op:'edit_file',path,old_string,new_string,replace_all?}|{op:'edit_symbol',id,old_source,new_source}|{op:'move_file',source,destination,expected_sha256?}|{op:'delete_file',path,expected_sha256?}]} (NO target/match/replacement/null in batch). FORBIDDEN: top-level old_string/new_string, options.repo/project/workspace, output.format."
+            "按目标项目 .gortex/edit.md 规范修改代码与文件（首次调用前必读该文档）。Contract: file={operation:'file',target:{file:'<repo>/path'},match,replacement,guard?:{expected_occurrences},options?:{base_sha,replace_all}}; symbol={operation:'symbol',target:{symbol:'<repo>/path::Sym'},match,replacement,options?:{base_sha}}; write={operation:'write',target:{file:'<repo>/path'},content}; batch={operation:'batch',changes:[{op:'edit_file',path,old_string,new_string,replace_all?}|{op:'edit_symbol',id,old_source,new_source}|{op:'move_file',source,destination,expected_sha256?}|{op:'delete_file',path,expected_sha256?}],commit_evidence?} (NO target/match/replacement/null in batch). FORBIDDEN: top-level old_string/new_string/op, options.repo/project/workspace."
         )
         .to_string(),
         "edit" => gortex_neutral_desc!("按文件、符号或原子事务批量修改源码与文件。").to_string(),
@@ -1121,7 +1121,7 @@ fn rewrite_edit_tool_schema(props: &mut serde_json::Map<String, Value>) {
         ),
         (
             "output",
-            "Omit for file/symbol/write (FORBIDDEN: output.format). For batch omit or {compact:false}.",
+            "Omit for file/symbol/write in normal calls. For batch omit or {compact:false}.",
         ),
     ];
     for &(key, desc) in EDIT_FIELD_DESCS {
@@ -1185,7 +1185,7 @@ fn build_tool_error_hint_with_docs(
                     "[Gortex 纠偏] 请先读取目标文件核对原文；唯一锚点取 3~8 行（多处匹配扩至 8~12 行），多仓路径带 <repo>/ 前缀，详情见 .gortex/edit.md："
                 }
             } else {
-                "[Gortex 纠偏] 请先读取目标项目 .gortex/edit.md 并严格照抄下方完整模板（禁顶层 old_string/new_string、options.repo/project/workspace、output.format；batch 禁 target/match/replacement/null）："
+                "[Gortex 纠偏] 请先读取目标项目 .gortex/edit.md 并严格照抄下方完整模板（禁顶层 old_string/new_string/op、options.repo/project/workspace；batch 禁 target/match/replacement/null；file/symbol/write 省略 output）："
             }
         }
         ToolErrorTarget::Trace
@@ -1514,9 +1514,9 @@ pub fn build_enriched_payload(
         .unwrap_or(Value::Null);
 
     let note = if repo_names.is_empty() {
-        "No repositories are currently tracked in Gortex. Track a repository in code-Manager (or call workspace_admin.track) before querying code."
+        "No repositories are currently tracked in Gortex. Track a repository manually in code-Manager before querying code."
     } else if host_cwd_val.is_string() {
-        "Global cross-project session active; host_cwd is not tracked in Gortex. Match your target project against `members[].path` and pass its `repo` prefix (or track host_cwd explicitly)."
+        "Global cross-project session active; host_cwd is not tracked in Gortex. Match your target project against `members[].path` and pass its `repo` prefix."
     } else {
         "Global cross-project session active across all tracked Gortex repositories. Match your conversation workspace path against `members[].path` and pass `repo` on tool calls."
     };

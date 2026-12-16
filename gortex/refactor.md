@@ -1,7 +1,7 @@
 ## 三（续）、 语义级重构与 LSP 修复 (`refactor` [6])
 ### 6. `refactor` — 语义级重构与 LSP 自动修复（平铺门面，共 6 个操作；省略 `operation` 默认 `"rename"` 写盘，务必显式传 `operation`！）
 > 分层与高危纠偏提醒：
-> 1. **主力跨语言重构（`rename`、`delete`）**：改前先用 `relations.callers`/`usages` 核对范围；**`refactor.delete` 的 `dry_run` 服务端默认是 `true`**（与 `rename`/`move`/`inline` 默认 `false` 不同！），高扇入符号删除建议先 `dry_run: true` 或 `cascade: "preview"` 预览，真正删除必须显式传 `"dry_run": false`！
+> 1. **主力跨语言重构（`rename`、`delete`）与挂起编辑保护**：改前先用 `relations.callers`/`usages` 核对范围；**`refactor.delete` 的 `dry_run` 服务端默认是 `true`**（与 `rename`/`move`/`inline` 默认 `false` 不同！），高扇入符号删除建议先 `dry_run: true` 或 `cascade: "preview"` 预览，真正删除必须显式传 `"dry_run": false`！若目标文件刚被 `edit` 写入但后台索引尚未发布完成，调用 `rename` / `delete` / `inline` 会安全拒写并返回可重试错误 `symbol_edit_pending`（`delete` 亦会拦住未落库编辑新增的临时引用）；紧跟改码后调用时请在顶层附 `"require_fresh": true`、`"freshness_scope": "relations"` 与绝对 RFC3339 时间 `"wait_deadline"`（或稍等再重试）。
 > 2. **受限操作（按环境与语种准入，不满足禁盲调）**：
 >    - `fix_all` 与 `apply_code_action` 强依赖对应语言 LSP 就绪且**直接写盘无 `dry_run`**（行列号均为 **0-based**）；**一旦遇 `no_lsp_for`，同会话对同语言立即熔断**、改走原生编译检查 + `edit.file`，禁止重试！（且 `apply_code_action` 依赖 `change.code_actions` 提供的 `index`）。
 >    - `move` 与 `inline` 当前**仅支持 Go 语言**（非 Go 仓库严禁调用，必报错）。
@@ -13,7 +13,7 @@
   搬移符号（受限，仅 Go）：{"operation":"move","target":{"symbol":"my-app/pkg/a.go::Helper"},"destination":"my-app/pkg/b.go","dry_run":false}
   内联函数（受限，仅 Go）：{"operation":"inline","target":{"symbol":"my-app/pkg/a.go::GetVal"},"options":{"delete_after":true},"dry_run":false}
 `operation` 位置可选参数（全部 6 个）：
-  `"rename"`（主力）：全仓拓扑协同重命名（重写定义、跨文件调用点/引用、接收器及嵌入旧名的测试函数名；带 `checkParseGate` 门禁，默认 `dry_run: false`）。
+  `"rename"`（主力）：全仓拓扑协同重命名（重写定义、跨文件调用点/引用、接收器及嵌入旧名的测试函数名；带写前语法预检查，默认 `dry_run: false`）。
   `"delete"`（主力）：符号安全删除与可选级联清理（删除符号体及前导文档注释；有入边引用时默认拒绝，除非 `force: true` 或 `propagate: true`；默认 `dry_run: true`）。
   `"fix_all"`（受限）：循环收敛应用 LSP 自动修复诊断（直接写盘，无 `dry_run`，需 LSP 就绪，遇 `no_lsp_for` 即熔断）。
   `"apply_code_action"`（受限）：按 `change.code_actions` 返回的 `index` 应用单个 LSP CodeAction（直接写盘，无 `dry_run`，须复传同一 `start_line`/`start_char`/`end_line`/`end_char`/`only` 元组，遇 `no_lsp_for` 即熔断）。
@@ -36,4 +36,4 @@
     `move` 专属：`target_package`（字符串，目标目录为空新包时覆写包名）。
     `inline` 专属：`delete_after`（布尔，默认 `true`，内联后是否删除原定义）。
   `output` 位置：
-    仅 `delete` 支持 `{"format": "json"}`（无 `max_bytes`）；其余 5 个操作不传 `output`。
+    `delete` 静态声明 `{"format": "json"}`（无 `max_bytes`）；其余 5 个操作按基准模板省略 `output`。

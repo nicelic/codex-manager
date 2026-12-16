@@ -17,13 +17,13 @@
 | `"cycles"` | 是（禁并发） | 禁传 | 允许 `repo`；`scope` 为路径前缀（多仓必带 `<repo>/`） | `{"format":"json","max_bytes":52000}` |
 | `"dead_code"` | 是（禁并发） | 禁传 | 允许 `repo`；`include_variables`、`include_fields`、`include_constants`、`include_cgo_exports`、`include_linkname_targets`、`skip_cross_repo_nodes` | `{"format":"json","max_bytes":52000}` |
 | `"hotspots"` | 是（禁并发） | 禁传 | 允许 `repo`；`threshold` | `{"format":"json","max_bytes":52000}` |
-| `"would_create_cycle"` | 否 | 禁传 | 允许 `repo`；必填 `from_id`、`to_id` | `{"format":"json","max_bytes":52000}` |
+| `"would_create_cycle"` | 否 | 禁传 | 必填 `from_id`、`to_id`（传 `repo` 不收窄范围，按工作区运行，可省略） | `{"format":"json","max_bytes":52000}` |
 | `"impact"` | 否 | 可选 `{"file":"<repo>/..."}` 或 `{"symbol":"<repo>/...::Sym"}` | 允许 `repo`；`id`、`ids`、`path`、`kinds`、`min_score`、`max_score`、`path_prefix`（多仓带 `<repo>/`） | `{"format":"json","max_bytes":52000,"limit":40}`（常规 `30~50`，上限 `<=120`，禁 `0`） |
-| `"def_use"` | 否 | 必填 `{"symbol":"<repo>/...::Sym"}` | 允许 `repo`（仅支持 7 语种的 `function`/`method`） | `{"format":"json","max_bytes":52000}` |
-| `"sast"` / `"hygiene"` | 否 | 禁传 | 允许 `repo`；`language`、`severity`、`detector`、`exclude_tests`（`sast` 另有 `cwe`、`kinds_only`） | `{"format":"json","max_bytes":52000}` |
+| `"def_use"` | 否 | 必填 `{"symbol":"<repo>/...::Sym"}` | 仅支持 7 语种的 `function`/`method`（传 `repo` 不收窄范围，按工作区运行，可省略） | `{"format":"json","max_bytes":52000}` |
+| `"sast"` / `"hygiene"` | 否 | 禁传 | 允许 `repo`；`language`、`severity`、`detector`、`exclude_tests`（`sast` 另有 `cwe`、`kinds_only`；未完全接地时返回 `grounding_withheld` 且 `complete: false`） | `{"format":"json","max_bytes":52000}` |
 | `"todos"` | 否 | 禁传 | 允许 `repo`；`tag`、`assignee`、`has_assignee`、`ticket` | `{"format":"json","max_bytes":52000}` |
 | `"race_writes"` / `"field_writers"` | 否 | 禁传 | 允许 `repo`（严格 Schema 无 `id`，勿传 `id`） | `{"format":"json","max_bytes":52000}` |
-| `"contracts"` | 否 | 禁传 | 仅允许 `action`、`repo`、`project`、`ref`（禁 `scope`/`workspace`） | `{"format":"json","max_bytes":52000}`（可加 `fields`/`cursor`） |
+| `"contracts"` | 否 | 禁传 | 允许 `action`（`list`/`check`/`validate`/`bridge`）、`repo`、`project`、`ref`、`all_repos`、`include_deps`、`type`、`role`、`paginate`；`bridge` 支持 `query`/`symbol`/`mode`（`rank`/`impact`）；禁 `scope`/`workspace` | `{"format":"json","max_bytes":52000}`（可加 `limit`/`fields`/`cursor`） |
 | `"cross_repo"` | 否 | 禁传 | 允许 `repo`（边界仓过滤）；`base_kind`（单选：`"calls"`、`"implements"`、`"extends"`） | `{"format":"json","max_bytes":52000,"limit":50}`（常规 `30~60`，上限 `<=100`，禁 `0`） |
 | `"untested"` | 否 | 禁传 | 禁 `repo`；`file_prefix`（多仓必带 `<repo>/`）、`min_fan_in` | `{"limit": 30}`（常规 `25~50`，上限 `<=120`，禁 `0`；禁 `format`/`max_bytes`） |
 | `"architecture"` | 否 | 禁传 | 禁 `repo`；`path_prefix`（多仓带 `<repo>/`）、`resolution`、`top_communities`、`top_entry_points`、`top_hotspots`、`top_processes`（`top_*` 常规 `10~15`，`<=30`，禁 `0`） | `{"format":"json"}`（禁 `max_bytes`） |

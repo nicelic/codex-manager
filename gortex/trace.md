@@ -1,9 +1,9 @@
 ## 七、 链路追踪中枢 (`trace` [7])
 > 源码关键边界与同源 Bug 提醒：
-> 1. `trace.flow` 与 `trace.taint` 始终在基图 `s.graph` 上计算数据流（响应附带 `base_scoped` 标注）。
+> 1. `trace.flow`、`trace.taint` 与 `trace.path` 均基于已提交的基图计算（不含未保存编辑缓冲；若刚完成 `edit` 写盘后立刻调用 `path`/`call_chain`，建议在顶层附带 `"require_fresh": true`、`"freshness_scope": "relations"` 与绝对 RFC3339 时间 `"wait_deadline"`）。
 > 2. `trace.cfg` 仅支持 `function`/`method` 且限定 **7 种语言**（`go, python, javascript, typescript, java, rust, ruby`），其余语言勿调。
-> 3. `trace.graph` DSL 最多 5 个管道阶段，`path=<prefix>` 直接前缀匹配 `n.FilePath`（**多仓模式下必须带 `<repo>/` 前缀**！）。
-> 4. **与 `change` 同源的 `facadeSelectorReaches` 误报警示**：服务端把 `trace.flow`/`path`/`taint` 列在 `facadeBespokeSelectorOperations` 中，误传 `target.file` 会绕过选择器检查且报错 `accepted_by` 会误报这 3 项——全 `trace` 门面均不接受 `target.file`，务必严格按下方端点类型传 `symbol` 或 `query`。
+> 3. `trace.graph` DSL 最多 5 个管道阶段，`path=<prefix>` 直接按图谱存储路径前缀匹配（**多仓模式下必须带 `<repo>/` 前缀**！）。
+> 4. **报错 `accepted_by` 误报警示**：误传 `target.file` 时，服务端报错提示中 `accepted_by` 可能误报 `flow`/`path`/`taint` 为可用操作——全 `trace` 门面均不接受 `target.file`，务必严格按下方端点类型传 `symbol` 或 `query`。
 > 5. **52 KB 控量与禁 0 红线**：链路追踪易组合膨胀，首跳一律用常规档（`taint: 10~20`、`call_chain: 20~40`、`graph: 25~50`、`walk.token_budget: 3000~6000`）；前 5 项显式传 `"max_bytes": 52000`；全门面严禁将 `limit`/`max_bytes`/`token_budget`/`max_tokens` 设为 `0`。
 ### 10. `trace` — 跨函数路径、数据流、污点与控制流追踪（平铺门面，共 7 个操作）
 完整基准调用模板（工具：`trace`）：
@@ -16,7 +16,7 @@
   图查询 DSL（多仓 `path=` 须含 `<repo>/`）：{"operation":"graph","options":{"query":"nodes kind=interface | traverse implements in | filter path=my-app/internal/mcp/","limit":35},"output":{"format":"json"}}
 `operation` 位置可选参数（全部 7 个）：
   `"path"`：双向 BFS 查找起点 `target` 到终点 `to` 的最短/K-最短调用路径，不可达时返回结构化诊断（双端点）。
-  `"flow"`：追踪起点 `target` 到终点 `to` 的过程间数据流路径（`EdgeValueFlow`/`EdgeArgOf`/`EdgeReturnsTo`；双端点；基图范围）。
+  `"flow"`：追踪起点 `target` 到终点 `to` 的过程间数据流路径（值流动/实参传入/返回去向；双端点；基图范围）。
   `"taint"`：从输入源模式 `target` 到危险汇点模式 `to` 的污点传播路径扫描（双端点；基图范围）。
   `"cfg"`：提取单个函数/方法的过程内控制流图（基本块、标签边、到达定义 def→use 链，可选 Mermaid；单端点；仅支持 7 语种）。
   `"call_chain"`：以目标符号为根向前展开多层调用链与行号（单端点；省略 `operation` 默认路由至此）。

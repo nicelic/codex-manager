@@ -1,9 +1,9 @@
 ## 六、 关系网络中枢 (`relations` [11])
 > 核心门禁与高危纠偏：
 > 1. 改公共函数/类型签名前必先 `callers` 或 `usages`；查向下依赖唯一合法操作名为 `dependencies`（严禁自创 `callees`）；查引用用 `usages`/`references`（严禁写 `instantiations`）。
-> 2. **`target.file` 必拒纠偏（`dependencies`/`dependents`）**：尽管 `dependencies` 描述提及“symbol or file”，其 Schema 仅接受 `target.symbol`，传 `target.file` 会直接触发 `rejectInertFacadeSelector`（`unsupported_target`）拒收！查文件依赖必须将文件节点 ID 放进 `target.symbol`。
-> 3. **致命 Bug 纠偏（`relations.import_path`）**：底层 `handleFindImportPath` 按最后一个 `.` 拆包名后调 `FindSymbols(bareName)`，**`target.symbol` 必须传裸符号名（如 `"Client"`）或包限定名（如 `"graph.Node"`）**——严禁传 `<repo>/file::Symbol`（含 `.rs::` 会拆成 `rs::Client` 必报找不到）！
-> 4. **参数纠偏**：`relations.cluster` **不支持** `min_tier` 与 `include_speculative`（仅前 7 项支持）；`relations.declaration` 支持 `json`/`toon`（无 `gcx`），且 `options.path_prefix` 存在分裂行为（`regex: false` 多仓须带 `<repo>/`，`regex: true` 为单仓相对前缀）。
+> 2. **`target.file` 必拒纠偏（`dependencies`/`dependents`）**：尽管通用描述提及文件，这几项仅接受 `target.symbol`，传 `target.file` 会直接报 `unsupported_target` 拒收！查文件依赖必须将文件节点 ID 放进 `target.symbol`。
+> 3. **易错格式纠偏（`relations.import_path`）**：服务端按最后一个 `.` 拆分包名与裸符号名后再查找，**`target.symbol` 必须传裸符号名（如 `"Client"`）或包限定名（如 `"graph.Node"`）**——严禁传 `<repo>/file::Symbol`（含 `.rs::` 会被拆成无效前缀而报找不到）！
+> 4. **参数与写后新鲜度纠偏**：`relations.cluster` **不支持** `min_tier` 与 `include_speculative`（仅前 7 项支持）；`relations.declaration` 支持 `json`/`toon`（无 `gcx`），且 `options.path_prefix` 存在分裂行为（`regex: false` 多仓须带 `<repo>/`，`regex: true` 为单仓相对前缀）。**若刚通过 `edit` 修改过源码且紧接查调用方/依赖/引用，须在顶层附带 `"require_fresh": true`、`"freshness_scope": "relations"` 与绝对 RFC3339 时间 `"wait_deadline"`，避免读到后台追平前的旧关系。**
 > 5. **52 KB 控量与禁 0 红线**：图关系单条体积较大，首跳一律用常规档（`20~40`）配合 `exclude_tests: true` / `min_tier` 降噪；**全操作严禁传 `0`**（`usages` 传 `limit: 0` 会禁用截断返回全量，亦严禁 `max_bytes: 0`）；前 8 项显式传 `"max_bytes": 52000`。
 ### 9. `relations` — 符号调用、依赖与继承关系查询（平铺门面，共 11 个操作）
 完整基准调用模板（工具：`relations`）：

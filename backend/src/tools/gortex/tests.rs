@@ -1461,6 +1461,9 @@ projects:
         assert_eq!(inner["global_scope"], true);
         assert_eq!(inner["repos"].as_array().unwrap().len(), 2);
         assert_eq!(inner["members"].as_array().unwrap().len(), 2);
+        let note = inner["note"].as_str().unwrap_or("");
+        assert!(!note.contains("workspace_admin.track"));
+        assert!(!note.contains("track host_cwd"));
 
         // 2. TOON unbound response gets enriched cleanly too
         let toon_resp = serde_json::to_string(&serde_json::json!({
@@ -2903,7 +2906,7 @@ projects:
         assert!(props["output"]["description"]
             .as_str()
             .unwrap()
-            .contains("FORBIDDEN: output.format"));
+            .contains("Omit for file/symbol/write in normal calls"));
 
         // Non-error tool result passes through untouched
         let ok_resp = r#"{"jsonrpc":"2.0","id":11,"result":{"content":[{"type":"text","text":"applied"}]}}"#;
