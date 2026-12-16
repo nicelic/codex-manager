@@ -986,19 +986,19 @@ fn gortex_tool_override_description_for_docs(
 
     match name {
         "search" if is_prompt_doc_enabled_opt("search.md", enabled_docs) => gortex_desc!(
-            "按目标项目 .gortex/search.md 规范检索代码与资产（首次调用前必读该文档）。Contract: text/symbols/files use options:{repo:'<repo>',path:'rel/dir'} (NO '<repo>/' in symbols/files options.path); winnow/ast use options:{repo:'<repo>',path_prefix:'<repo>/rel/dir'}."
+            "按目标项目 .gortex/search.md 规范检索代码与资产（首次调用前必读该文档）。Contract: text/symbols/files use options:{repo:'<repo>',path:'rel/dir'} (NO '<repo>/' in symbols/files options.path); winnow/ast use options:{repo:'<repo>',path_prefix:'<repo>/rel/dir'}; artifacts/completion FORBID options.repo/project."
         )
         .to_string(),
         "search" => gortex_neutral_desc!("检索代码、符号、文件与知识资产。").to_string(),
 
         "read" if is_prompt_doc_enabled_opt("read.md", enabled_docs) => gortex_desc!(
-            "按目标项目 .gortex/read.md 规范精读文件与符号源码（首次调用前必读该文档）。Contract: file={operation:'file',target:{file:'<repo>/path'},options:{offset:1,limit:60},context:{compress_bodies:false}} (omit output.format, NO options.repo); source={operation:'source',target:{symbol:'<repo>/path::Sym'},context:{compress_bodies:false},output:{format:'json'}}; summary={operation:'summary',target:{file:'<repo>/path'},options:{repo:'<repo>'}}."
+            "按目标项目 .gortex/read.md 规范精读文件与符号源码（首次调用前必读该文档）。Contract: file={operation:'file',target:{file:'<repo>/path'},options:{offset:1,limit:60},context:{compress_bodies:false}} (omit output.format, NO options.repo); source={operation:'source',target:{symbol:'<repo>/path::Sym'},context:{compress_bodies:false},output:{format:'json',max_bytes:52000}}; symbols={operation:'symbols',target:{symbols:['<repo>/path::Sym']},options:{include_source:true},output:{format:'json',max_bytes:52000}}; editing_context={operation:'editing_context',target:{file:'<repo>/path'},context:{compress_bodies:false},output:{format:'json',max_bytes:52000}}; summary={operation:'summary',target:{file:'<repo>/path'},options:{repo:'<repo>'}}. Note: max_bytes never truncates file content/source body."
         )
         .to_string(),
         "read" => gortex_neutral_desc!("精读文件内容、符号源码、编辑上下文与符号历史。").to_string(),
 
         "edit" if is_prompt_doc_enabled_opt("edit.md", enabled_docs) => gortex_desc!(
-            "按目标项目 .gortex/edit.md 规范修改代码与文件（首次调用前必读该文档）。Contract: file={operation:'file',target:{file:'<repo>/path'},match,replacement,guard?:{expected_occurrences},options?:{base_sha,replace_all}}; symbol={operation:'symbol',target:{symbol:'<repo>/path::Sym'},match,replacement,options?:{base_sha}}; write={operation:'write',target:{file:'<repo>/path'},content}; batch={operation:'batch',changes:[{op:'edit_file',path,old_string,new_string,replace_all?}|{op:'edit_symbol',id,old_source,new_source}|{op:'move_file',source,destination,expected_sha256?}|{op:'delete_file',path,expected_sha256?}],commit_evidence?} (NO target/match/replacement/null in batch). FORBIDDEN: top-level old_string/new_string/op, options.repo/project/workspace."
+            "按目标项目 .gortex/edit.md 规范修改代码与文件（首次调用前必读该文档）。Contract: file={operation:'file',target:{file:'<repo>/path'},match,replacement,guard?:{expected_occurrences},options?:{base_sha,replace_all}}; symbol={operation:'symbol',target:{symbol:'<repo>/path::Sym'},match,replacement,options?:{base_sha}}; write={operation:'write',target:{file:'<repo>/path'},content,options?:{base_sha}}; batch={operation:'batch',changes:[{op:'edit_file',path,old_string,new_string,replace_all?}|{op:'edit_symbol',id,old_source,new_source}|{op:'move_file',source,destination,expected_sha256?}|{op:'delete_file',path,expected_sha256?}],options?:{transaction_id,status_only},commit_evidence?} (NO target/match/replacement/null in batch). FORBIDDEN: top-level old_string/new_string/op, options.repo/project/workspace."
         )
         .to_string(),
         "edit" => gortex_neutral_desc!("按文件、符号或原子事务批量修改源码与文件。").to_string(),
@@ -1086,7 +1086,7 @@ fn set_schema_prop_description(
 }
 
 /// [母本同步审查必读]
-/// `EDIT_FIELD_DESCS` 中的 9 个字段约束硬编码自 `gortex/edit.md`；若上游 gortex 调整 `edit` 参数结构且母本已更新，
+/// `EDIT_FIELD_DESCS` 中的 11 个字段约束硬编码自 `gortex/edit.md`；若上游 gortex 调整 `edit` 参数结构且母本已更新，
 /// 审查时需读取 `gortex/edit.md` 比对是否过期，并在总结中报告差异。
 fn rewrite_edit_tool_schema(props: &mut serde_json::Map<String, Value>) {
     const EDIT_FIELD_DESCS: &[(&str, &str)] = &[
@@ -1117,7 +1117,15 @@ fn rewrite_edit_tool_schema(props: &mut serde_json::Map<String, Value>) {
         ),
         (
             "options",
-            "FORBIDDEN: repo, project, workspace, scope. Allowed: base_sha (file/symbol/write), mutation_id, replace_all (file), allow_parse_errors (file/write), transaction_id/status_only (batch).",
+            "FORBIDDEN: repo, project, workspace, scope. Allowed: base_sha/mutation_id/physical_evidence/digest (file/symbol/write), replace_all/allow_parse_errors (file), allow_parse_errors (write), transaction_id/status_only (batch).",
+        ),
+        (
+            "dry_run",
+            "Optional boolean (default false; pass false on real edits). file/symbol/write return unified-diff preview; batch dry_run:true only checks dependency order/paths (does NOT verify old_string/old_source match on disk). FORBIDDEN with options.physical_evidence:true.",
+        ),
+        (
+            "commit_evidence",
+            "Optional 'v1' ONLY for operation='batch' on initial write: attaches per-file before_sha256/after_sha256 and replacement byte offsets.",
         ),
         (
             "output",
@@ -1165,6 +1173,12 @@ fn build_tool_error_hint_with_docs(
     {
         return "[Gortex 纠偏] 重型图谱分析（cycles/dead_code/hotspots）服务端限单并发且须等预热完成，请串行调用。".to_string();
     }
+    if matches!(target, ToolErrorTarget::Search | ToolErrorTarget::Read)
+        && (lower.contains("projection: build past the deadline")
+            || (lower.contains("loading") && lower.contains("query indexes")))
+    {
+        return "[Gortex 纠偏] 后台索引或 200ms 单文件投影暂未完成，属正常异步窗口（非未纳管）；可先改用 search(operation:\"text\") / search(operation:\"files\") / read(operation:\"file\") 兜底或稍后重试，严禁更改 track 或在终端运行 gortex CLI。".to_string();
+    }
 
     let doc_name = tool_error_target_doc_name(target);
     let tool_name = tool_error_target_name(target);
@@ -1172,7 +1186,19 @@ fn build_tool_error_hint_with_docs(
 
     let lead = match target {
         ToolErrorTarget::Edit => {
-            if lower.contains("match")
+            if lower.contains("base_sha") || lower.contains("drift") {
+                if is_prompt_doc_enabled_opt("read.md", enabled_docs) {
+                    "[Gortex 纠偏] base_sha 漂移冲突（磁盘文件已被外部改动）：请先用 read(operation:\"file\", target:{file:\"<repo>/path\"}, options:{offset:1,limit:60}, context:{compress_bodies:false}) 重读原文并刷新 base_sha 后重试，详情见 .gortex/edit.md："
+                } else {
+                    "[Gortex 纠偏] base_sha 漂移冲突（磁盘文件已被外部改动）：请先重读目标文件获取最新内容与 SHA 后重试，详情见 .gortex/edit.md："
+                }
+            } else if lower.contains("mutation_commit=")
+                || lower.contains("may still complete in the background")
+                || lower.contains("mutation_not_applied")
+                || lower.contains("in_flight")
+            {
+                "[Gortex 纠偏] 写操作超时或处于不确定态，严禁盲目重放写盘！请按报错里的 receipt / transaction_id / mutation_id 调 change(operation:\"receipt\")（或 edit.batch 设 options.status_only:true）核查 disk_status，或用 read.file / git diff 核对磁盘，详情见 .gortex/edit.md："
+            } else if lower.contains("match")
                 || lower.contains("not found")
                 || lower.contains("not_found")
                 || lower.contains("multiple")
@@ -1188,6 +1214,9 @@ fn build_tool_error_hint_with_docs(
                 "[Gortex 纠偏] 请先读取目标项目 .gortex/edit.md 并严格照抄下方完整模板（禁顶层 old_string/new_string/op、options.repo/project/workspace；batch 禁 target/match/replacement/null；file/symbol/write 省略 output）："
             }
         }
+        ToolErrorTarget::Refactor if lower.contains("symbol_edit_pending") => {
+            "[Gortex 纠偏] 目标文件刚写盘且后台图谱尚未发布完成（symbol_edit_pending）；请在本调用顶层附带 \"require_fresh\": true、\"freshness_scope\": \"relations\" 与未来 RFC3339 时间 \"wait_deadline\"（或稍后重试），模板见 .gortex/refactor.md："
+        }
         ToolErrorTarget::Trace
             if lower.contains("target.file")
                 || lower.contains("unsupported_target")
@@ -1200,7 +1229,7 @@ fn build_tool_error_hint_with_docs(
                 || lower.contains("unsupported_target")
                 || lower.contains("accepted_by") =>
         {
-            "[Gortex 纠偏] 注意：报错中的 data.accepted_by 存在服务端误报；change.tests 严禁传 target.file（detect 禁传 target），请按 .gortex/change.md 照抄下方完整模板："
+            "[Gortex 纠偏] 注意：报错中的 data.accepted_by 存在服务端误报；change.tests 严禁传 target.file（edit_plan 亦禁传 file，detect 禁传 target），请按 .gortex/change.md 照抄下方完整模板："
         }
         _ => "",
     };
@@ -1379,7 +1408,7 @@ pub fn rewrite_mcp_tools_list_response_with_docs(
             set_schema_prop_description(
                 props,
                 "target",
-                "按 .gortex/read.md 选填单一属性：file、symbol 或 symbols。",
+                "按 .gortex/read.md 选填单一属性：file、symbol、symbols 或 artifact（history 可传 symbol 或省略 target）。",
             );
         } else if name == "edit" && edit_doc_on {
             rewrite_edit_tool_schema(props);

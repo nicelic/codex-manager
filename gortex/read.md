@@ -29,7 +29,7 @@
     `source`：必填 `{"symbol": "<repo>/path::Symbol"}`（支持无歧义短名解析）。
     `symbols`：必填 `{"symbols": ["<repo>/path::Sym1", ...]}`（严禁传空数组 `[]`，逐项走短名解析；勿传逗号串以防泛型逗号误切；传单个 `{"symbol": "..."}` 会被服务端归一化为 `source`）。
     `editing_context`：必填 `{"file": "<repo>/..."}` 或 `{"symbol": "<repo>/...::Sym"}`（严禁传 `symbols`；传 `target.symbol` 会解析为所属文件，实际返回**整个文件**的编辑上下文）。
-    `history`：可省略 `target`（列全部已改符号，按次数降序），或传 `{"symbol": "<repo>/...::Sym"}`（不走短名解析，必传 `file::Symbol` ID）。
+    `history`：已知目标必传 `{"symbol": "<repo>/...::Sym"}`（不走短名解析，必传 `file::Symbol` ID）；仅确需全局盘点时才省略 `target`（无 `limit`/`repo` 过滤，长会话直接裸调极易触发 40 KB 截断与落盘，省略时须配 `output: {"format":"json","max_bytes":52000}`）。
     `artifact`：必填 `{"artifact": "artifact::<path>"}`（或省略 `target` 改传 `options.path`）。
   `context` 位置：
     `"compress_bodies"`（布尔，必须显式传 `false`）：适用于 `file`、`source`、`editing_context`；绝对禁止设为 `true`。
@@ -48,4 +48,4 @@
     `file`：传 `{"max_bytes": 52000}`（静态 Schema 未声明 `format`，按基准模板省略即可；若确需保证返回合法 JSON 传 `{"format": "json"}` 运行时亦兼容；注意 `max_bytes` 仅裁 `omissions`/`dependents`，不截断 `content` 正文，**严禁传 `0`**）。
     `source`、`symbols`、`summary`、`editing_context`：`{"format": "json", "max_bytes": 52000}`（**严禁传 `0` 取消上限**，`summary` 禁传 `compact: true`；注意 `source` 的 `max_bytes` 同样不截断 `source` 标量正文）。
     `artifact`：`{"format": "json"}`（静态 Schema 无 `max_bytes`，仅 `json`/`toon` 无 `gcx`；运行时传入 `max_bytes`/`fields`/`max_tokens` 仍可生效，若传亦限 `52000`/`<=14800`，禁传 `0`）。
-    `history`：省略 `output` 或 `{"compact": false}`（静态 Schema 无 `format`/`max_bytes`；运行时传入 `format`/`fields`/`max_bytes`/`max_tokens` 仍可生效，若传亦限 `52000`/`<=14800`，禁传 `0`）。
+    `history`：传 `target.symbol` 时可省略 `output` 或 `{"compact": false}`；省略 `target` 查整会话列表时建议主动传 `{"format": "json", "max_bytes": 52000}`（静态 Schema 未声明 `format`/`max_bytes` 但运行时 `format`/`fields`/`max_bytes`/`max_tokens` 仍可生效，若传亦限 `52000`/`<=14800`，禁传 `0`）。

@@ -2871,7 +2871,20 @@ projects:
                             "changes":{"type":"array"},
                             "guard":{"type":"object"},
                             "options":{"type":"object"},
+                            "dry_run":{"type":"boolean"},
+                            "commit_evidence":{"type":"string"},
                             "output":{"type":"object"},
+                            "view":{"type":"object"}
+                        }
+                    }
+                },{
+                    "name":"read",
+                    "description":"Read file or symbol.",
+                    "inputSchema":{
+                        "type":"object",
+                        "properties":{
+                            "operation":{"type":"string"},
+                            "target":{"type":"object"},
                             "view":{"type":"object"}
                         }
                     }
@@ -2903,10 +2916,30 @@ projects:
             .as_str()
             .unwrap()
             .contains("FORBIDDEN: repo"));
+        assert!(props["options"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("physical_evidence/digest"));
+        assert!(props["dry_run"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("does NOT verify old_string"));
+        assert!(props["commit_evidence"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("ONLY for operation='batch'"));
         assert!(props["output"]["description"]
             .as_str()
             .unwrap()
             .contains("Omit for file/symbol/write in normal calls"));
+        let read_tool = &vt["result"]["tools"][1];
+        let read_desc = read_tool["description"].as_str().unwrap();
+        assert!(read_desc.contains("operation:'symbols'"));
+        assert!(read_desc.contains("max_bytes never truncates"));
+        assert!(read_tool["inputSchema"]["properties"]["target"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("artifact"));
 
         // Non-error tool result passes through untouched
         let ok_resp = r#"{"jsonrpc":"2.0","id":11,"result":{"content":[{"type":"text","text":"applied"}]}}"#;
@@ -2944,6 +2977,30 @@ projects:
             .as_str()
             .unwrap()
             .contains("[Gortex 纠偏]"));
+
+        // base_sha drift must route to base_sha drift hint, not substring-matched "match" anchor hint
+        let drift_err = r#"{"jsonrpc":"2.0","id":11,"result":{"isError":true,"content":[{"type":"text","text":"base_sha mismatch — re-read and resubmit"}]}}"#;
+        let hinted_drift = inject_tool_call_error_hint(drift_err, ToolErrorTarget::Edit).unwrap();
+        assert!(hinted_drift.contains("base_sha 漂移冲突"));
+        assert!(!hinted_drift.contains("唯一锚点取 3~8 行"));
+
+        // Uncertain write / timeout must direct caller to receipt / status_only instead of blind replay
+        let timeout_err = r#"{"jsonrpc":"2.0","id":11,"result":{"isError":true,"content":[{"type":"text","text":"mutation_commit=commit-1 the work may still complete in the background"}]}}"#;
+        let hinted_timeout =
+            inject_tool_call_error_hint(timeout_err, ToolErrorTarget::Edit).unwrap();
+        assert!(hinted_timeout.contains("change(operation:\\\"receipt\\\")"));
+
+        // Pending symbol edit on refactor gets require_fresh + freshness_scope hint
+        let pending_err = r#"{"jsonrpc":"2.0","id":12,"result":{"isError":true,"content":[{"type":"text","text":"symbol_edit_pending: wait for background publication"}]}}"#;
+        let hinted_pending =
+            inject_tool_call_error_hint(pending_err, ToolErrorTarget::Refactor).unwrap();
+        assert!(hinted_pending.contains("require_fresh"));
+        assert!(hinted_pending.contains("freshness_scope"));
+
+        // Projection deadline on search gets text/files fallback hint
+        let proj_err = r#"{"jsonrpc":"2.0","id":13,"result":{"isError":true,"content":[{"type":"text","text":"projection: build past the deadline"}]}}"#;
+        let hinted_proj = inject_tool_call_error_hint(proj_err, ToolErrorTarget::Search).unwrap();
+        assert!(hinted_proj.contains("search(operation:\\\"text\\\")"));
     }
 
     #[test]
@@ -3007,6 +3064,7 @@ projects:
             inject_tool_call_error_hint(change_err, ToolErrorTarget::Change).unwrap();
         assert!(hinted_change.contains("change.tests 严禁传 target.file"));
         assert!(hinted_change.contains("改前查爆炸半径"));
+        assert!(hinted_change.contains("跨文件改动前定修改顺序"));
 
         // no_lsp_for & file_not_indexed concise circuit breakers
         let lsp_err = r#"{"jsonrpc":"2.0","id":4,"result":{"isError":true,"content":[{"type":"text","text":"no_lsp_for: rust"}]}}"#;
