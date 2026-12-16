@@ -111,8 +111,9 @@ const selectedSnipVersion = ref('')
 const snipInstallWorking = ref(false)
 const snipDeleteWorking = ref(false)
 const snipTrustWorking = ref(false)
-const gortex = reactive({ path: '', managedInstalled: false, managedRootExists: false, version: '', installing: false, installed: false, running: false, starting: false, startupPhase: '', anyProcessRunning: false, unmanagedProcessRunning: false, integrationPresent: false, mcpEnabled: false, patrolActive: false, enabledPlatformCount: 0, enabledProjectCount: 0, hasMcpArtifacts: false, processId: 0, activationState: 'not_installed', daemonHealth: 'stopped', takeoverState: '', mcpClientCount: 0, gortexProcessCount: 0, trackedDetails: [], codexAvailable: false, codexConfigured: false, codexComplete: false, codexEnabled: false, claudeAvailable: false, claudeConfigured: false, claudeComplete: false, claudeEnabled: false, cursorAvailable: false, cursorConfigured: false, cursorComplete: false, cursorEnabled: false, copilotAvailable: false, copilotConfigured: false, copilotComplete: false, copilotEnabled: false, openCodeAvailable: false, openCodeConfigured: false, openCodeComplete: false, openCodeEnabled: false, antigravityAvailable: false, antigravityConfigured: false, antigravityComplete: false, antigravityEnabled: false, geminiAvailable: false, geminiConfigured: false, geminiComplete: false, geminiEnabled: false, codexPrompt: false, codexPromptComplete: false, claudePrompt: false, claudePromptComplete: false, cursorPrompt: false, cursorPromptComplete: false, copilotPrompt: false, copilotPromptComplete: false, openCodePrompt: false, openCodePromptComplete: false, antigravityPrompt: false, antigravityPromptComplete: false, geminiPrompt: false, geminiPromptComplete: false, codexHook: false, codexHookComplete: false, claudeHook: false, claudeHookComplete: false, copilotHook: false, copilotHookComplete: false, openCodeHook: false, openCodeHookComplete: false, antigravityHook: false, antigravityHookComplete: false, geminiHook: false, geminiHookComplete: false, userPath: false, systemPath: false, codexTrustStatus: 'not_applicable', codexTrustRequired: false, codexTrustNotice: '', codexTrustSteps: [], trackedProjects: [], projectMCPEnabled: false, projectMCPProjects: [], projectPromptReadyCount: 0, projectPromptTotalCount: 0, gortexDirReadyCount: 0, promptDocSwitches: [], legacyGlobalPromptPresent: false, defaultProject: '', activeTask: null, pendingTasks: [], taskNotice: '', statusKnown: false, loading: true, working: false, installWorking: false, notice: '' })
+const gortex = reactive({ path: '', managedInstalled: false, managedRootExists: false, version: '', installing: false, installed: false, running: false, starting: false, startupPhase: '', anyProcessRunning: false, unmanagedProcessRunning: false, integrationPresent: false, mcpEnabled: false, patrolActive: false, enabledPlatformCount: 0, enabledProjectCount: 0, hasMcpArtifacts: false, processId: 0, activationState: 'not_installed', daemonHealth: 'stopped', takeoverState: '', mcpClientCount: 0, gortexProcessCount: 0, trackedDetails: [], codexAvailable: false, codexConfigured: false, codexComplete: false, codexEnabled: false, claudeAvailable: false, claudeConfigured: false, claudeComplete: false, claudeEnabled: false, cursorAvailable: false, cursorConfigured: false, cursorComplete: false, cursorEnabled: false, copilotAvailable: false, copilotConfigured: false, copilotComplete: false, copilotEnabled: false, openCodeAvailable: false, openCodeConfigured: false, openCodeComplete: false, openCodeEnabled: false, antigravityAvailable: false, antigravityConfigured: false, antigravityComplete: false, antigravityEnabled: false, geminiAvailable: false, geminiConfigured: false, geminiComplete: false, geminiEnabled: false, codexPrompt: false, codexPromptComplete: false, claudePrompt: false, claudePromptComplete: false, cursorPrompt: false, cursorPromptComplete: false, copilotPrompt: false, copilotPromptComplete: false, openCodePrompt: false, openCodePromptComplete: false, antigravityPrompt: false, antigravityPromptComplete: false, geminiPrompt: false, geminiPromptComplete: false, codexHook: false, codexHookComplete: false, claudeHook: false, claudeHookComplete: false, copilotHook: false, copilotHookComplete: false, openCodeHook: false, openCodeHookComplete: false, antigravityHook: false, antigravityHookComplete: false, geminiHook: false, geminiHookComplete: false, userPath: false, codexTrustStatus: 'not_applicable', codexTrustRequired: false, codexTrustNotice: '', codexTrustSteps: [], trackedProjects: [], projectMCPEnabled: false, projectMCPProjects: [], projectPromptReadyCount: 0, projectPromptTotalCount: 0, gortexDirReadyCount: 0, promptDocSwitches: [], legacyGlobalPromptPresent: false, defaultProject: '', activeTask: null, pendingTasks: [], taskNotice: '', statusKnown: false, loading: true, working: false, installWorking: false, notice: '' })
 const gortexDiagnostics = reactive({ loading: false, doctorOk: false, doctorOutput: '', doctorError: '', statusOk: false, statusOutput: '', statusError: '' })
+const gortexUserPathWorking = ref(false)
 const gortexProjectPath = ref('')
 const gortexUntrackingPath = ref('')
 const gortexTrackWorking = ref(false)
@@ -926,7 +927,6 @@ function applyGortexStatus(data, { silent = false } = {}) {
   gortex.geminiHook = false
   gortex.geminiHookComplete = false
   gortex.userPath = Boolean(data.user_path)
-  gortex.systemPath = Boolean(data.system_path)
   gortex.codexTrustStatus = 'not_applicable'
   gortex.codexTrustRequired = false
   gortex.codexTrustNotice = data.codex_trust_notice || ''
@@ -1800,6 +1800,37 @@ function toggleGortexPlatform(platform, currentlyEnabled) {
   return registerGortex(platform)
 }
 
+const gortexUserPathButtonText = computed(() => {
+  if (gortexUserPathWorking.value) return gortex.userPath ? '移除中…' : '注册中…'
+  return gortex.userPath ? '移除用户path' : '注册用户path'
+})
+const gortexUserPathDisabled = computed(() =>
+  gortexBusy.value || !gortex.statusKnown || gortex.loading || (!gortex.userPath && !gortex.managedInstalled)
+)
+
+async function toggleGortexUserPath() {
+  if (gortexUserPathDisabled.value) return
+  const removing = Boolean(gortex.userPath)
+  const endpoint = removing ? '/api/gortex/path/remove' : '/api/gortex/path/register'
+  gortexUserPathWorking.value = true
+  gortex.working = true
+  gortex.notice = ''
+  try {
+    const response = await fetch(endpoint, { method: 'POST' })
+    const responseText = await response.text()
+    let data = {}
+    try { data = responseText ? JSON.parse(responseText) : {} } catch { throw new Error(responseText.trim() || 'Gortex 用户 PATH 接口返回了无效响应') }
+    if (!response.ok) throw new Error(data.message || responseText.trim() || (removing ? '移除用户 PATH 失败' : '注册用户 PATH 失败'))
+    gortex.notice = data.message || (removing ? '已移除当前项目 Gortex 用户级 PATH。' : '已注册当前项目 Gortex 用户级 PATH。')
+  } catch (error) {
+    gortex.notice = error.message || (removing ? '移除用户 PATH 失败' : '注册用户 PATH 失败')
+  } finally {
+    gortexUserPathWorking.value = false
+    gortex.working = false
+    await loadGortexStatus({ silent: true })
+  }
+}
+
 function toggleGortexGlobalMcp() {
   if (gortexGlobalMcpIsRemove.value) {
     return removeGortex()
@@ -2011,7 +2042,7 @@ async function untrackGortexProject(pathValue, allowRecordCleanup = false) {
 }
 
 function requestUninstallGortex(event) {
-  if (gortexUninstallBlocked.value || (!gortex.managedInstalled && !gortex.managedRootExists && !gortex.trackedProjects.length && !gortex.projectMCPEnabled && !gortex.patrolActive && !gortex.projectMCPProjects.length && !gortex.codexConfigured && !gortex.claudeConfigured && !gortex.cursorConfigured && !gortex.copilotConfigured && !gortex.openCodeConfigured && !gortex.antigravityConfigured && !gortex.geminiConfigured)) return
+  if (gortexUninstallBlocked.value || (!gortex.managedInstalled && !gortex.managedRootExists && !gortex.trackedProjects.length && !gortex.projectMCPEnabled && !gortex.patrolActive && !gortex.projectMCPProjects.length && !gortex.codexConfigured && !gortex.claudeConfigured && !gortex.cursorConfigured && !gortex.copilotConfigured && !gortex.openCodeConfigured && !gortex.antigravityConfigured && !gortex.geminiConfigured && !gortex.userPath)) return
   openConfirmation({
     title: '确定卸载 Gortex 吗？',
     description: '将停止 daemon、取消已记录项目的 track、移除名为 gortex 的 MCP 配置，清理当前受管路径下仍在运行的 Gortex 进程，并删除 code-Manager.exe 同级受管 Gortex 目录。即使 Codex 的 gortex mcp 仍在运行，也会在卸载时结束它；其他 MCP、项目文件和用户目录中的非受管文件会保留。',
@@ -3045,7 +3076,7 @@ onBeforeUnmount(() => {
         <div class="llmtrim-install-control">
           <label>
             <strong>Gortex 程序</strong>
-            <span>优先使用 code-Manager.exe 同级的 Gortex 受管目录；安装来自远端 Windows x64 ZIP，安装后自动写入用户和系统 PATH。</span>
+            <span>优先使用 code-Manager.exe 同级的 Gortex 受管目录；安装来自远端 Windows x64 ZIP，安装后自动写入当前用户的 PATH（不改系统 PATH，无需提权）。</span>
           </label>
           <code class="gortex-path">{{ gortex.path || '未检测到 gortex.exe' }}</code>
           <div class="llmtrim-install-row gortex-actions-row">
@@ -3072,6 +3103,14 @@ onBeforeUnmount(() => {
             </button>
             <button type="button" class="delete-button" :disabled="gortexUninstallBlocked || !gortex.integrationPresent" @click="requestUninstallGortex">{{ gortex.installing || gortex.installWorking ? '安装中…' : (gortex.running ? '运行中不可卸载' : ((!gortex.statusKnown || gortex.loading) ? '确认状态…' : '卸载')) }}</button>
             <button type="button" :disabled="gortexBusy || !gortex.managedInstalled" @click="runGortexDiagnostics">{{ gortexDiagnostics.loading ? '验证中…' : '验证 doctor/status' }}</button>
+            <button
+              type="button"
+              :class="{ 'gortex-sub-remove-button': gortex.userPath }"
+              :disabled="gortexUserPathDisabled"
+              @click="toggleGortexUserPath"
+            >
+              {{ gortexUserPathButtonText }}
+            </button>
           </div>
         </div>
         <div class="llmtrim-control">
@@ -3081,7 +3120,7 @@ onBeforeUnmount(() => {
           </label>
           <p class="daemon-meta version-meta">当前版本 {{ gortex.version || '未记录' }} · 总开关 {{ gortex.mcpEnabled ? '已开启 (1)' : '已关闭 (0)' }} · {{ gortex.patrolActive ? ('巡检中 (平台 ' + gortex.enabledPlatformCount + '/7 · 项目 ' + gortex.enabledProjectCount + '/' + gortex.projectPromptTotalCount + ')') : '未巡检' }}</p>
           <p class="daemon-meta">daemon {{ gortexDaemonDetailedText }}<span v-if="gortex.processId"> · PID {{ gortex.processId }}</span> · Gortex 进程 {{ gortexProcessSummary }}<span v-if="gortex.mcpClientCount > 0"> · MCP 客户端 {{ gortex.mcpClientCount }} 个</span></p>
-          <p class="daemon-meta">PATH 用户 {{ gortex.userPath ? '已配置' : '未配置' }} · 系统 {{ gortex.systemPath ? '已配置' : '未配置' }}</p>
+          <p class="daemon-meta">PATH 用户 {{ gortex.userPath ? '已配置' : '未配置' }}（5 分钟巡检同步，仅比对当前项目 Gortex 目录）</p>
           <div class="gortex-platform-rows">
             <div v-for="item in gortexPlatformItems" :key="item.key" class="gortex-platform-item">
               <div class="gortex-platform-item-info">

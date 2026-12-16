@@ -19,9 +19,9 @@ pub struct PageQuery {
 }
 
 pub async fn get_status() -> impl IntoResponse {
-    let status = tokio::task::spawn_blocking(GortexService::get_status)
+    let status = tokio::task::spawn_blocking(GortexService::get_status_fresh)
         .await
-        .unwrap_or_else(|_| GortexService::get_status());
+        .unwrap_or_else(|_| GortexService::get_status_fresh());
     Json(status)
 }
 
@@ -357,6 +357,40 @@ pub async fn untrack(
     }
 }
 
+pub async fn register_user_path() -> impl IntoResponse {
+    match GortexService::register_user_path().await {
+        Ok(res) => (
+            StatusCode::OK,
+            Json(json!({
+                "message": res.message,
+                "warnings": res.warnings,
+                "success": true
+            })),
+        ),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "message": err, "success": false })),
+        ),
+    }
+}
+
+pub async fn remove_user_path() -> impl IntoResponse {
+    match GortexService::remove_user_path().await {
+        Ok(res) => (
+            StatusCode::OK,
+            Json(json!({
+                "message": res.message,
+                "warnings": res.warnings,
+                "success": true
+            })),
+        ),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "message": err, "success": false })),
+        ),
+    }
+}
+
 pub async fn uninstall(State(state): State<AppState>) -> impl IntoResponse {
     match GortexService::uninstall().await {
         Ok(res) => {
@@ -394,5 +428,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/gortex/diagnostics", post(diagnostics))
         .route("/api/gortex/track", post(track))
         .route("/api/gortex/untrack", post(untrack))
+        .route("/api/gortex/path/register", post(register_user_path))
+        .route("/api/gortex/path/remove", post(remove_user_path))
         .route("/api/gortex/uninstall", post(uninstall))
 }

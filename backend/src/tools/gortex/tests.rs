@@ -4204,5 +4204,20 @@ projects:
         assert_eq!(normalize_probe_repo_status("stopped"), "stopped");
         assert_eq!(normalize_probe_repo_status("ready"), "ready");
     }
+
+    #[test]
+    fn test_user_path_patrol_interval_and_change_detection() {
+        assert_eq!(
+            GORTEX_USER_PATH_PATROL_INTERVAL,
+            std::time::Duration::from_secs(300)
+        );
+        // Initial observation does not emit spurious change; transition true <-> false emits change
+        assert!(!GortexService::detect_user_path_patrol_change(None, false));
+        assert!(!GortexService::detect_user_path_patrol_change(None, true));
+        assert!(!GortexService::detect_user_path_patrol_change(Some(true), true));
+        assert!(!GortexService::detect_user_path_patrol_change(Some(false), false));
+        assert!(GortexService::detect_user_path_patrol_change(Some(true), false));
+        assert!(GortexService::detect_user_path_patrol_change(Some(false), true));
+    }
 }
 

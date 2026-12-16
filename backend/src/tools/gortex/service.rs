@@ -21,7 +21,9 @@ use super::reconcile::{
     warm_mcp_patrol_snapshots, warm_project_patrol_snapshots,
 };
 use super::types::*;
-use super::windows::{configure_gortex_path, query_gortex_path_status, remove_owned_gortex_path};
+use super::windows::{
+    query_gortex_user_path_status, register_gortex_user_path, remove_gortex_user_path,
+};
 use crate::common::downloader::{fetch_github_releases, parse_sha256_manifest};
 use crate::common::process::{
     classify_gortex_command_line, find_all_process_ids, invalidate_process_cache, is_pid_alive,
@@ -43,6 +45,7 @@ const GORTEX_DIAGNOSTICS_TIMEOUT: Duration = Duration::from_secs(15);
 type TrackedStatusCache = (Instant, Vec<GortexProjectInfo>, String, bool, Option<u32>);
 
 static CACHED_VERSION: Mutex<Option<(Instant, String)>> = Mutex::new(None);
+static CACHED_USER_PATH: Mutex<Option<bool>> = Mutex::new(None);
 static CACHED_TRACKED_STATUS: Mutex<Option<TrackedStatusCache>> = Mutex::new(None);
 static QUERY_DAEMON_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static ACTIVE_TASK: Mutex<Option<GortexActiveTask>> = Mutex::new(None);
@@ -2116,6 +2119,48 @@ impl GortexService {
     }
 
     pub fn get_status() -> GortexStatusResponse {
+        Self::get_status_inner(false)
+    }
+
+    pub fn get_status_fresh() -> GortexStatusResponse {
+        Self::get_status_inner(true)
+    }
+
+    pub fn managed_bin_dir() -> PathBuf {
+        Self::get_install_dir().join("bin")
+    }
+
+    pub fn get_user_path_status(force_refresh: bool) -> bool {
+        if !force_refresh {
+            let lock = CACHED_USER_PATH.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(val) = *lock {
+                return val;
+            }
+        }
+        let (present, _) = query_gortex_user_path_status(&Self::managed_bin_dir());
+        let mut lock = CACHED_USER_PATH.lock().unwrap_or_else(|e| e.into_inner());
+        *lock = Some(present);
+        present
+    }
+
+    pub fn set_cached_user_path_status(present: bool) {
+        let mut lock = CACHED_USER_PATH.lock().unwrap_or_else(|e| e.into_inner());
+        *lock = Some(present);
+    }
+
+    pub(super) fn detect_user_path_patrol_change(prev: Option<bool>, current: bool) -> bool {
+        matches!(prev, Some(old) if old != current)
+    }
+
+    pub fn patrol_user_path_once() -> bool {
+        let (current, _) = query_gortex_user_path_status(&Self::managed_bin_dir());
+        let mut lock = CACHED_USER_PATH.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = Self::detect_user_path_patrol_change(*lock, current);
+        *lock = Some(current);
+        changed
+    }
+
+    fn get_status_inner(force_user_path_refresh: bool) -> GortexStatusResponse {
         let install_root = Self::get_install_dir();
         let exe_path = Self::get_executable_path();
         let managed_path = Self::get_managed_executable_path();
@@ -2135,7 +2180,8 @@ impl GortexService {
             String::new()
         };
 
-        let (user_path, system_path, _) = query_gortex_path_status(&install_root.join("bin"));
+        let user_path = Self::get_user_path_status(force_user_path_refresh);
+        let system_path = false;
 
         // Platform Availability
         let codex_available = gortex_agent_available("codex");
@@ -2470,7 +2516,7 @@ impl GortexService {
             || legacy_global_prompt_present || !ownership.platforms.is_empty()
             || !ownership.project_mcp.is_empty() || !ownership.project_prompts.is_empty() || !ownership.artifacts.is_empty();
 
-        let integration_present = has_mcp_artifacts || mcp_enabled || patrol_active || user_path || system_path || !tracked_projects.is_empty();
+        let integration_present = has_mcp_artifacts || mcp_enabled || patrol_active || user_path || !tracked_projects.is_empty();
 
         let activation_state = if running {
             "running".to_string()
@@ -2827,10 +2873,11 @@ impl GortexService {
         }
         let _ = fs::remove_dir_all(&staging_dir);
 
-        // 5. Clean up obsolete legacy single-file prompt doc and configure PATH
+        // 5. Clean up obsolete legacy single-file prompt doc and register user PATH
         cleanup_legacy_global_prompts(&install_root);
         let _ = fs::write(install_root.join(".gortex-version"), &target_release.tag_name);
-        let _ = configure_gortex_path(&bin_dir);
+        let user_path_ok = register_gortex_user_path(&bin_dir).is_ok();
+        Self::set_cached_user_path_status(user_path_ok);
 
         // 6. Invalidate caches
         {
@@ -5091,6 +5138,53 @@ impl GortexService {
         ))
     }
 
+    pub async fn register_user_path() -> Result<GortexOperationResponse, String> {
+        if Self::get_managed_executable_path().is_none() {
+            return Err("未检测到当前项目受管 Gortex，请先安装后再注册用户级 PATH".to_string());
+        }
+        let _op_guard = gortex_lifecycle_lock().lock().await;
+        tokio::task::spawn_blocking(move || -> Result<GortexOperationResponse, String> {
+            let bin_dir = Self::managed_bin_dir();
+            let changed = register_gortex_user_path(&bin_dir)?;
+            Self::set_cached_user_path_status(true);
+            Self::broadcast_status_update_async();
+            let clean_dir = clean_path_str(&bin_dir.to_string_lossy());
+            let message = if changed {
+                format!("已注册当前项目 Gortex 用户级 PATH: {}", clean_dir)
+            } else {
+                format!("当前项目 Gortex 用户级 PATH 已存在: {}", clean_dir)
+            };
+            Ok(GortexOperationResponse {
+                message,
+                warnings: None,
+            })
+        })
+        .await
+        .map_err(|e| format!("注册用户级 PATH 任务执行失败: {}", e))?
+    }
+
+    pub async fn remove_user_path() -> Result<GortexOperationResponse, String> {
+        let _op_guard = gortex_lifecycle_lock().lock().await;
+        tokio::task::spawn_blocking(move || -> Result<GortexOperationResponse, String> {
+            let bin_dir = Self::managed_bin_dir();
+            let changed = remove_gortex_user_path(&bin_dir)?;
+            Self::set_cached_user_path_status(false);
+            Self::broadcast_status_update_async();
+            let clean_dir = clean_path_str(&bin_dir.to_string_lossy());
+            let message = if changed {
+                format!("已移除当前项目 Gortex 用户级 PATH: {}", clean_dir)
+            } else {
+                format!("用户级 PATH 中未找到当前项目 Gortex 目录: {}", clean_dir)
+            };
+            Ok(GortexOperationResponse {
+                message,
+                warnings: None,
+            })
+        })
+        .await
+        .map_err(|e| format!("移除用户级 PATH 任务执行失败: {}", e))?
+    }
+
     pub fn trust_codex() -> Result<GortexOperationResponse, String> {
         open_gortex_codex_trust_shell()?;
         Ok(GortexOperationResponse {
@@ -5187,10 +5281,12 @@ impl GortexService {
             // 4. Clear tracked projects registry
             let _ = Self::save_tracked_projects(&[]);
 
-            // 5. Remove PATH entries
+            // 5. Remove managed user PATH entry
             let bin_dir = install_root.join("bin");
-            let (user_path, system_path, _) = query_gortex_path_status(&bin_dir);
-            let _ = remove_owned_gortex_path(&bin_dir, user_path, system_path);
+            if query_gortex_user_path_status(&bin_dir).0 {
+                let _ = remove_gortex_user_path(&bin_dir);
+            }
+            Self::set_cached_user_path_status(false);
 
             // 6. Remove Gortex directory
             if install_root.is_dir() {

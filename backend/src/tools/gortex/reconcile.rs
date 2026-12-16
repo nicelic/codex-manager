@@ -30,6 +30,7 @@ use super::types::{
 use crate::common::windows::{canonicalize_clean, clean_path_str};
 
 const GORTEX_WATCH_DEBOUNCE_MS: u64 = 100;
+pub const GORTEX_USER_PATH_PATROL_INTERVAL: Duration = Duration::from_secs(300);
 
 pub const GORTEX_PROJECT_EXCLUDE_PATTERNS: &[&str] = &[
     ".gortex/",
@@ -1926,11 +1927,14 @@ pub fn start_gortex_watch_enforcer() {
         info!("暂无开启的 Gortex 平台或项目级 MCP 开关，已跳过巡检（仅保留 Codex / OMP 参数监测）。");
     }
 
+    let _ = GortexService::get_user_path_status(true);
+
     // 2. 统一低耗能后台巡检循环（启动/有进行中任务时 600ms 轻量高频探针巡检，无壁钟上限；空闲时 5s 基于 stat 零开销休眠）
     tokio::spawn(async {
         let _ = reconcile_tracks_once().await;
         let mut last_full_reconcile = Instant::now();
         let mut last_slow_housekeeping = Instant::now();
+        let mut last_user_path_patrol = Instant::now();
         let mut last_probe_sig: Option<Vec<(String, String)>> = None;
         let mut last_startup_phase: Option<String> = None;
 
@@ -2066,6 +2070,15 @@ pub fn start_gortex_watch_enforcer() {
                     let _ = reconcile_mcp_patrol_once();
                 } else {
                     clear_mcp_patrol_snapshots();
+                }
+            }
+
+            // (e) 每 5 分钟极简巡检一次当前项目 Gortex 目录是否存在于用户级 PATH（仅同步 UI 状态，不自动补写）
+            if last_user_path_patrol.elapsed() >= GORTEX_USER_PATH_PATROL_INTERVAL {
+                last_user_path_patrol = Instant::now();
+                if GortexService::patrol_user_path_once() {
+                    info!("用户级 PATH 巡检检测到当前项目 Gortex 目录状态变化，已同步状态。");
+                    GortexService::broadcast_status_update_async();
                 }
             }
         }

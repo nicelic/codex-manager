@@ -1,15 +1,13 @@
 use std::path::Path;
-use std::process::Command;
 
 #[cfg(target_os = "windows")]
-use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_EXPAND_SZ, REG_SZ};
+use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_EXPAND_SZ, REG_SZ};
 #[cfg(target_os = "windows")]
 use winreg::{RegKey, RegValue};
 
 use crate::common::windows::clean_path_str;
 
 const USER_ENV_KEY: &str = r"Environment";
-const SYSTEM_ENV_KEY: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
 
 pub fn normalize_path_entry(val: &str) -> String {
     clean_path_str(val)
@@ -17,6 +15,9 @@ pub fn normalize_path_entry(val: &str) -> String {
 
 pub fn path_contains_entry(path_value: &str, entry: &str) -> bool {
     let normalized_entry = normalize_path_entry(entry);
+    if normalized_entry.is_empty() {
+        return false;
+    }
     for part in path_value.split(';') {
         if normalize_path_entry(part).eq_ignore_ascii_case(&normalized_entry) {
             return true;
@@ -34,25 +35,30 @@ pub fn update_path_entries(current: &str, entry: &str, add: bool) -> String {
             if p.is_empty() {
                 return None;
             }
-            if !add && normalize_path_entry(p).eq_ignore_ascii_case(&normalized_entry) {
+            if !add
+                && !normalized_entry.is_empty()
+                && normalize_path_entry(p).eq_ignore_ascii_case(&normalized_entry)
+            {
                 return None;
             }
             Some(p.to_string())
         })
         .collect();
 
-    if add && !path_contains_entry(current, entry) {
+    if add && !normalized_entry.is_empty() && !path_contains_entry(current, entry) {
         parts.push(normalized_entry);
     }
 
     parts.join(";")
 }
 
-pub fn query_gortex_path_status(bin_dir: &Path) -> (bool, bool, Option<String>) {
-    let entry = bin_dir.to_string_lossy().to_string();
+pub fn query_gortex_user_path_status(bin_dir: &Path) -> (bool, Option<String>) {
+    let entry = normalize_path_entry(&bin_dir.to_string_lossy());
+    if entry.is_empty() {
+        return (false, None);
+    }
     let mut user_path = false;
-    let mut system_path = false;
-    let mut messages = Vec::new();
+    let mut err_msg = None;
 
     #[cfg(target_os = "windows")]
     {
@@ -65,48 +71,26 @@ pub fn query_gortex_path_status(bin_dir: &Path) -> (bool, bool, Option<String>) 
             }
             Err(e) => {
                 if e.kind() != std::io::ErrorKind::NotFound {
-                    messages.push(format!("无法读取用户 PATH: {}", e));
-                }
-            }
-        }
-
-        let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
-        match hklm.open_subkey_with_flags(SYSTEM_ENV_KEY, KEY_READ) {
-            Ok(key) => {
-                if let Ok(val) = key.get_value::<String, _>("Path") {
-                    system_path = path_contains_entry(&val, &entry);
-                }
-            }
-            Err(e) => {
-                if e.kind() != std::io::ErrorKind::NotFound {
-                    messages.push(format!("无法读取系统 PATH: {}", e));
+                    err_msg = Some(format!("无法读取用户 PATH: {}", e));
                 }
             }
         }
     }
 
-    let err_msg = if messages.is_empty() {
-        None
-    } else {
-        Some(messages.join("；"))
-    };
-
-    (user_path, system_path, err_msg)
+    (user_path, err_msg)
 }
 
 #[cfg(target_os = "windows")]
-fn update_registry_path_value(hkey: winreg::HKEY, subkey: &str, entry: &str, add: bool) -> Result<bool, std::io::Error> {
-    let root = RegKey::predef(hkey);
-    let key = if add && hkey == HKEY_CURRENT_USER {
-        match root.create_subkey_with_flags(subkey, KEY_READ | KEY_WRITE) {
-            Ok((k, _)) => k,
-            Err(e) => return Err(e),
-        }
+fn update_registry_user_path_value(entry: &str, add: bool) -> Result<bool, std::io::Error> {
+    let root = RegKey::predef(HKEY_CURRENT_USER);
+    let key = if add {
+        root.create_subkey_with_flags(USER_ENV_KEY, KEY_READ | KEY_WRITE)?
+            .0
     } else {
-        match root.open_subkey_with_flags(subkey, KEY_READ | KEY_WRITE) {
+        match root.open_subkey_with_flags(USER_ENV_KEY, KEY_READ | KEY_WRITE) {
             Ok(k) => k,
             Err(e) => {
-                if !add && e.kind() == std::io::ErrorKind::NotFound {
+                if e.kind() == std::io::ErrorKind::NotFound {
                     return Ok(false);
                 }
                 return Err(e);
@@ -119,7 +103,7 @@ fn update_registry_path_value(hkey: winreg::HKEY, subkey: &str, entry: &str, add
             let s = key.get_value::<String, _>("Path").unwrap_or_default();
             (s, raw.vtype)
         }
-        Err(_e) => {
+        Err(_) => {
             if !add {
                 return Ok(false);
             }
@@ -134,7 +118,11 @@ fn update_registry_path_value(hkey: winreg::HKEY, subkey: &str, entry: &str, add
 
     if val_type == REG_EXPAND_SZ {
         let val = RegValue {
-            bytes: updated.encode_utf16().chain(std::iter::once(0)).flat_map(|u| u.to_le_bytes()).collect(),
+            bytes: updated
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .flat_map(|u| u.to_le_bytes())
+                .collect(),
             vtype: REG_EXPAND_SZ,
         };
         key.set_raw_value("Path", &val)?;
@@ -168,133 +156,92 @@ pub fn broadcast_environment_change() {
     }
 }
 
-fn run_elevated_gortex_path_update(entry: &str, add: bool) -> Result<(), String> {
-    let action = if add { "add" } else { "remove" };
-    let quoted_entry = format!("'{}'", entry.replace('\'', "''"));
-    let script = format!(
-        r#"$entry={};$current=[Environment]::GetEnvironmentVariable('Path','Machine');$parts=@($current -split ';' | ForEach-Object {{ $_.Trim() }} | Where-Object {{ $_ }});if('{}' -eq 'add'){{if(-not ($parts | Where-Object {{ [String]::Equals($_,$entry,[StringComparison]::OrdinalIgnoreCase) }})){{$parts += $entry}}}}else{{$parts=@($parts | Where-Object {{ -not [String]::Equals($_,$entry,[StringComparison]::OrdinalIgnoreCase) }})}};[Environment]::SetEnvironmentVariable('Path',($parts -join ';'),'Machine')"#,
-        quoted_entry, action
-    );
-
-    let encoded = crate::common::windows::encode_powershell_base64(&script);
-    let outer = format!(
-        r#"$p=Start-Process -FilePath 'powershell.exe' -Verb RunAs -WindowStyle Hidden -ArgumentList @('-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-EncodedCommand','{}') -Wait -PassThru;exit $p.ExitCode"#,
-        encoded
-    );
-
-    let output = Command::new("powershell.exe")
-        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &outer])
-        .output()
-        .map_err(|e| format!("调用 UAC 提权 PowerShell 失败: {}", e))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        let msg = if !stderr.is_empty() {
-            stderr
-        } else if !stdout.is_empty() {
-            stdout
-        } else {
-            format!("提权命令退出码 {}", output.status.code().unwrap_or(-1))
-        };
-        return Err(msg);
-    }
-
-    Ok(())
-}
-
-pub fn configure_gortex_path(bin_dir: &Path) -> Result<(bool, bool), String> {
-    let entry = bin_dir.to_string_lossy().to_string();
-    let (user_path, system_path, msg) = query_gortex_path_status(bin_dir);
-    if let Some(err) = msg {
-        return Err(err);
+pub fn register_gortex_user_path(bin_dir: &Path) -> Result<bool, String> {
+    let entry = normalize_path_entry(&bin_dir.to_string_lossy());
+    if entry.is_empty() {
+        return Err("无效的 Gortex bin 目录路径".to_string());
     }
 
     #[cfg(target_os = "windows")]
     {
-        let mut user_added = false;
-        if !user_path {
-            match update_registry_path_value(HKEY_CURRENT_USER, USER_ENV_KEY, &entry, true) {
-                Ok(changed) => {
-                    user_added = changed;
-                }
-                Err(e) => return Err(format!("写入用户 PATH 失败: {}", e)),
-            }
+        let changed = update_registry_user_path_value(&entry, true)
+            .map_err(|e| format!("写入用户 PATH 失败: {}", e))?;
+
+        if changed {
+            broadcast_environment_change();
         }
 
-        if !system_path {
-            match update_registry_path_value(HKEY_LOCAL_MACHINE, SYSTEM_ENV_KEY, &entry, true) {
-                Ok(_) => {}
-                Err(e) => {
-                    let is_denied = e.kind() == std::io::ErrorKind::PermissionDenied;
-                    let elevated_res = if is_denied {
-                        run_elevated_gortex_path_update(&entry, true)
-                    } else {
-                        Err(e.to_string())
-                    };
-
-                    if let Err(elevated_err) = elevated_res {
-                        let mut rollback_err = None;
-                        if user_added {
-                            if let Err(r_err) = update_registry_path_value(HKEY_CURRENT_USER, USER_ENV_KEY, &entry, false) {
-                                rollback_err = Some(r_err.to_string());
-                            }
-                        }
-                        broadcast_environment_change();
-                        if let Some(r_msg) = rollback_err {
-                            return Err(format!("写入系统 PATH 需要管理员权限，UAC 操作未完成: {}；回滚用户 PATH 失败: {}", elevated_err, r_msg));
-                        }
-                        return Err(format!("写入系统 PATH 需要管理员权限，UAC 操作未完成: {}", elevated_err));
-                    }
-                }
-            }
+        let (present, err_opt) = query_gortex_user_path_status(bin_dir);
+        if let Some(err) = err_opt {
+            return Err(err);
         }
-
-        broadcast_environment_change();
-        let (u, s, _) = query_gortex_path_status(bin_dir);
-        if !u || !s {
-            return Err("用户或系统 PATH 写入后仍未检测到 Gortex 目录".to_string());
+        if !present {
+            return Err("用户 PATH 写入后仍未检测到当前项目 Gortex 目录".to_string());
         }
-        Ok((u, s))
+        Ok(changed)
     }
 
     #[cfg(not(target_os = "windows"))]
     {
         let _ = entry;
-        Ok((true, true))
+        Ok(false)
     }
 }
 
-pub fn remove_owned_gortex_path(bin_dir: &Path, user_owned: bool, system_owned: bool) -> Result<(), String> {
-    let entry = bin_dir.to_string_lossy().to_string();
-    let mut failures = Vec::new();
+pub fn remove_gortex_user_path(bin_dir: &Path) -> Result<bool, String> {
+    let entry = normalize_path_entry(&bin_dir.to_string_lossy());
+    if entry.is_empty() {
+        return Ok(false);
+    }
 
     #[cfg(target_os = "windows")]
     {
-        if user_owned {
-            if let Err(e) = update_registry_path_value(HKEY_CURRENT_USER, USER_ENV_KEY, &entry, false) {
-                failures.push(format!("用户 PATH: {}", e));
-            }
-        }
+        let changed = update_registry_user_path_value(&entry, false)
+            .map_err(|e| format!("移除用户 PATH 失败: {}", e))?;
 
-        if system_owned {
-            if let Err(e) = update_registry_path_value(HKEY_LOCAL_MACHINE, SYSTEM_ENV_KEY, &entry, false) {
-                if e.kind() == std::io::ErrorKind::PermissionDenied {
-                    if let Err(elevated_err) = run_elevated_gortex_path_update(&entry, false) {
-                        failures.push(format!("系统 PATH: {}", elevated_err));
-                    }
-                } else {
-                    failures.push(format!("系统 PATH: {}", e));
-                }
-            }
+        if changed {
+            broadcast_environment_change();
         }
-
-        broadcast_environment_change();
+        Ok(changed)
     }
 
-    if !failures.is_empty() {
-        return Err(failures.join("；"));
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = entry;
+        Ok(false)
     }
+}
 
-    Ok(())
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_path_isolation_across_multiple_gortex_dirs() {
+        let mine = r"C:\EXEXX\code-Manager-rust\Gortex\bin";
+        let other_a = r"D:\WorkA\Gortex\bin";
+        let other_b = r"E:\Backup\gortex\bin";
+
+        // Only other Gortex dirs present -> must NOT match mine
+        let others_only = format!("{};{}", other_a, other_b);
+        assert!(!path_contains_entry(&others_only, mine));
+        assert!(path_contains_entry(&others_only, other_a));
+
+        // Adding mine preserves other Gortex entries
+        let added = update_path_entries(&others_only, mine, true);
+        assert!(path_contains_entry(&added, mine));
+        assert!(path_contains_entry(&added, other_a));
+        assert!(path_contains_entry(&added, other_b));
+
+        // Adding mine again with different slash/case is a no-op
+        let added_again = update_path_entries(&added, r"c:/exexx/code-manager-rust/gortex/bin/", true);
+        assert_eq!(added_again, added);
+
+        // Removing mine ONLY removes mine and preserves other Gortex entries
+        let removed = update_path_entries(&added, mine, false);
+        assert!(!path_contains_entry(&removed, mine));
+        assert!(path_contains_entry(&removed, other_a));
+        assert!(path_contains_entry(&removed, other_b));
+        assert_eq!(removed, format!("{};{}", other_a, other_b));
+    }
 }
