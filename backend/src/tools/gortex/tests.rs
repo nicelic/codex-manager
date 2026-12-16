@@ -3652,5 +3652,146 @@ projects:
         );
         assert_eq!(stopped_details[0].status, "stopped");
     }
+
+    #[test]
+    fn test_bridge_unbound_relay_pipeline_preserves_workspace_repos_and_errors() {
+        use std::collections::{BTreeMap, BTreeSet};
+        use crate::tools::gortex::bridge::{
+            apply_unbound_relay_response_pipeline_with_docs, classify_intercept_request,
+            classify_outbound_mcp_rewrite_with_docs, HandshakeRewriteKind, InterceptKind,
+            InventoryRepo, ToolErrorTarget, TrackedInventory,
+        };
+        use crate::tools::gortex::integrations::GORTEX_DEFAULT_PROMPT_FILES;
+
+        let all_docs: BTreeSet<String> = GORTEX_DEFAULT_PROMPT_FILES
+            .iter()
+            .map(|&s| s.to_string())
+            .collect();
+        let inv = TrackedInventory {
+            repos: vec![InventoryRepo {
+                name: "edit-rust".to_string(),
+                path: r"C:\EXEXX\edit-rust".to_string(),
+                workspace: Some("default".to_string()),
+                project: Some("edit-rust".to_string()),
+                state: Some("ready".to_string()),
+            }],
+            projects: BTreeMap::new(),
+            active_project: String::new(),
+            workspaces: vec!["default".to_string()],
+        };
+
+        // 1. Both pending_rewrites and pending_intercepts match `workspace.repos` when docs are enabled
+        let repos_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "workspace",
+                "arguments": { "operation": "repos", "arguments": { "format": "json", "max_bytes": 52000 } }
+            }
+        });
+        let (_, rewrite_kind) =
+            classify_outbound_mcp_rewrite_with_docs(&repos_req, Some(&all_docs))
+                .expect("workspace call should register ToolErrorHint");
+        assert_eq!(
+            rewrite_kind,
+            HandshakeRewriteKind::ToolErrorHint(ToolErrorTarget::Workspace)
+        );
+        let (_, intercept_kind) =
+            classify_intercept_request(&repos_req).expect("workspace.repos should intercept");
+        assert_eq!(intercept_kind, InterceptKind::WorkspaceRepos);
+
+        // 2. Non-error empty `unbound` response MUST NOT be short-circuited by ToolErrorHint(Workspace)
+        let unbound_resp = serde_json::to_string(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "result": {
+                "content": [{ "type": "text", "text": r#"{"mode":"unbound","repos":[]}"# }]
+            }
+        }))
+        .unwrap();
+        let enriched = apply_unbound_relay_response_pipeline_with_docs(
+            &unbound_resp,
+            Some(rewrite_kind),
+            Some(intercept_kind),
+            Some(&all_docs),
+            None,
+            || inv.clone(),
+        )
+        .expect("empty unbound workspace.repos response should be enriched");
+        let parsed: serde_json::Value = serde_json::from_str(&enriched).unwrap();
+        let inner: serde_json::Value =
+            serde_json::from_str(parsed["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(inner["mode"], "unbound_global");
+        assert_eq!(inner["repos"], serde_json::json!(["edit-rust"]));
+
+        // 3. Same for `workspace.info`
+        let info_rewritten = apply_unbound_relay_response_pipeline_with_docs(
+            &unbound_resp,
+            Some(HandshakeRewriteKind::ToolErrorHint(ToolErrorTarget::Workspace)),
+            Some(InterceptKind::WorkspaceInfo),
+            Some(&all_docs),
+            None,
+            || inv.clone(),
+        )
+        .expect("empty unbound workspace.info response should be enriched");
+        let parsed_info: serde_json::Value = serde_json::from_str(&info_rewritten).unwrap();
+        let inner_info: serde_json::Value = serde_json::from_str(
+            parsed_info["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(inner_info["mode"], "unbound_global");
+        assert_eq!(inner_info["repos"], serde_json::json!(["edit-rust"]));
+
+        // 4. Actual tool errors & JSON-RPC errors MUST keep `[Gortex 纠偏]` hints intact
+        let tool_err = r#"{"jsonrpc":"2.0","id":8,"result":{"isError":true,"content":[{"type":"text","text":"invalid_argument"}]}}"#;
+        let hinted_tool_err = apply_unbound_relay_response_pipeline_with_docs(
+            tool_err,
+            Some(rewrite_kind),
+            Some(InterceptKind::WorkspaceRepos),
+            Some(&all_docs),
+            None,
+            || inv.clone(),
+        )
+        .expect("tool error should receive correction hint");
+        assert!(hinted_tool_err.contains("[Gortex 纠偏]"));
+        assert!(hinted_tool_err.contains("查仓库清单"));
+        assert!(!hinted_tool_err.contains("unbound_global"));
+
+        let rpc_err = r#"{"jsonrpc":"2.0","id":9,"error":{"code":-32602,"message":"bad params"}}"#;
+        let hinted_rpc_err = apply_unbound_relay_response_pipeline_with_docs(
+            rpc_err,
+            Some(rewrite_kind),
+            Some(InterceptKind::WorkspaceRepos),
+            Some(&all_docs),
+            None,
+            || inv.clone(),
+        )
+        .expect("rpc error should receive correction hint");
+        assert!(hinted_rpc_err.contains("[Gortex 纠偏]"));
+        assert!(hinted_rpc_err.contains("查仓库清单"));
+
+        // 5. Already-populated `active_project` response MUST pass through untouched
+        let active_resp = serde_json::to_string(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "result": {
+                "content": [{ "type": "text", "text": r#"{"project":"","repos":[{"path":"C:\\EXEXX\\edit-rust","prefix":"edit-rust"}]}"# }]
+            }
+        }))
+        .unwrap();
+        assert!(apply_unbound_relay_response_pipeline_with_docs(
+            &active_resp,
+            Some(rewrite_kind),
+            Some(InterceptKind::ActiveProject),
+            Some(&all_docs),
+            None,
+            || inv.clone(),
+        )
+        .is_none());
+    }
 }
 

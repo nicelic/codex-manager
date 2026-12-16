@@ -2201,6 +2201,32 @@ fn emit_rpc_error(stdout: &mut std::io::StdoutLock<'_>, id: Value, message: &str
     emit_stdout_line(stdout, &line)
 }
 
+/// Run bridge handshake/error rewrites and unbound inventory enrichment sequentially so
+/// non-error `workspace` responses (e.g. `{"mode":"unbound","repos":[]}`) are not short-circuited.
+pub fn apply_unbound_relay_response_pipeline_with_docs<F>(
+    raw_line: &str,
+    rewrite_kind: Option<HandshakeRewriteKind>,
+    intercept_kind: Option<InterceptKind>,
+    enabled_docs: Option<&BTreeSet<String>>,
+    host_cwd_hint: Option<&str>,
+    inventory_loader: F,
+) -> Option<String>
+where
+    F: FnOnce() -> TrackedInventory,
+{
+    let after_rewrite = rewrite_kind
+        .and_then(|kind| apply_mcp_response_rewrite_with_docs(raw_line, kind, enabled_docs));
+    let current = after_rewrite.as_deref().unwrap_or(raw_line);
+    if let Some(kind) = intercept_kind {
+        if let Some(enriched) =
+            rewrite_unbound_jsonrpc_response(current, kind, host_cwd_hint, inventory_loader)
+        {
+            return Some(enriched);
+        }
+    }
+    after_rewrite
+}
+
 fn run_unbound_global_relay(
     exe_path: &Path,
     agent: &str,
@@ -2304,18 +2330,16 @@ fn run_unbound_global_relay(
                             continue;
                         }
                         pending_raw_ids.remove(&id_key);
-                        if let Some(rewrite_kind) = pending_rewrites.remove(&id_key) {
-                            let enabled_docs = load_cached_bridge_prompt_docs();
-                            apply_mcp_response_rewrite_with_docs(
+                        let rewrite_kind = pending_rewrites.remove(&id_key);
+                        let intercept_kind = pending_intercepts.remove(&id_key);
+                        if rewrite_kind.is_some() || intercept_kind.is_some() {
+                            let enabled_docs =
+                                rewrite_kind.map(|_| load_cached_bridge_prompt_docs());
+                            apply_unbound_relay_response_pipeline_with_docs(
                                 &line,
                                 rewrite_kind,
-                                Some(&enabled_docs),
-                            )
-                            .unwrap_or(line)
-                        } else if let Some(kind) = pending_intercepts.remove(&id_key) {
-                            rewrite_unbound_jsonrpc_response(
-                                &line,
-                                kind,
+                                intercept_kind,
+                                enabled_docs.as_ref(),
                                 host_cwd_str.as_deref(),
                                 || {
                                     load_tracked_inventory(
