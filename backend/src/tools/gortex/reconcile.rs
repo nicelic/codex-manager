@@ -658,8 +658,10 @@ static LAST_APP_CONFIG_MOD: Mutex<Option<FileStatSig>> = Mutex::new(None);
 static LAST_STORE_DB_MOD: Mutex<Option<StoreDbStatSig>> = Mutex::new(None);
 static TRACK_RECONCILE_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 static PENDING_TRACK_MISS_COUNTS: OnceLock<Mutex<HashMap<String, u8>>> = OnceLock::new();
+static PENDING_UNLOADED_TRACK_COUNTS: OnceLock<Mutex<HashMap<String, u8>>> = OnceLock::new();
 
 const PENDING_TRACK_GHOST_MISS_THRESHOLD: u8 = 3;
+const PENDING_TRACK_UNLOADED_STALL_THRESHOLD: u8 = 5;
 
 fn track_reconcile_lock() -> &'static tokio::sync::Mutex<()> {
     TRACK_RECONCILE_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
@@ -667,6 +669,10 @@ fn track_reconcile_lock() -> &'static tokio::sync::Mutex<()> {
 
 fn pending_track_miss_counts() -> &'static Mutex<HashMap<String, u8>> {
     PENDING_TRACK_MISS_COUNTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn pending_unloaded_track_counts() -> &'static Mutex<HashMap<String, u8>> {
+    PENDING_UNLOADED_TRACK_COUNTS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn store_db_stat_sig(install_root: &Path) -> StoreDbStatSig {
@@ -1525,6 +1531,42 @@ where
     plan
 }
 
+pub fn find_stalled_unloaded_tracking_tasks(
+    pending_tasks: &[GortexPendingTask],
+    daemon_projs: &[GortexProjectInfo],
+    daemon_alive: bool,
+    daemon_starting: bool,
+    trigger_active: bool,
+    unloaded_counts: &HashMap<String, u8>,
+    stall_threshold: u8,
+) -> Vec<String> {
+    if !daemon_alive || daemon_starting || trigger_active {
+        return Vec::new();
+    }
+    let threshold = stall_threshold.max(1);
+    let mut stalled = Vec::new();
+    for task in pending_tasks {
+        if task.action != "tracking" {
+            continue;
+        }
+        let still_unloaded = daemon_projs
+            .iter()
+            .any(|dp| paths_refer_same(&dp.path, &task.path) && dp.status == "unindexed");
+        if !still_unloaded {
+            continue;
+        }
+        let count = unloaded_counts
+            .iter()
+            .find(|(k, _)| paths_refer_same(k, &task.path))
+            .map(|(_, v)| *v)
+            .unwrap_or(0);
+        if count >= threshold {
+            stalled.push(task.path.clone());
+        }
+    }
+    stalled
+}
+
 pub async fn reconcile_tracks_once() -> bool {
     if is_reconcile_paused() {
         return false;
@@ -1619,6 +1661,46 @@ pub async fn reconcile_tracks_once() -> bool {
             }
             counts.clone()
         };
+
+        let unloaded_counts = {
+            let mut counts = pending_unloaded_track_counts()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            counts.retain(|k, _| {
+                pending_tasks
+                    .iter()
+                    .any(|t| t.action == "tracking" && paths_refer_same(&t.path, k))
+            });
+            for task in &pending_tasks {
+                if task.action != "tracking" {
+                    continue;
+                }
+                let key = clean_path_str(&task.path).to_ascii_lowercase();
+                let still_unloaded = daemon_alive
+                    && !daemon_proc_starting
+                    && !trigger_active
+                    && daemon_projs
+                        .iter()
+                        .any(|p| paths_refer_same(&p.path, &task.path) && p.status == "unindexed");
+                if still_unloaded {
+                    let entry = counts.entry(key).or_insert(0);
+                    *entry = entry.saturating_add(1);
+                } else {
+                    counts.insert(key, 0);
+                }
+            }
+            counts.clone()
+        };
+
+        let stalled_unloaded = find_stalled_unloaded_tracking_tasks(
+            &pending_tasks,
+            &daemon_projs,
+            daemon_alive,
+            daemon_proc_starting,
+            trigger_active,
+            &unloaded_counts,
+            PENDING_TRACK_UNLOADED_STALL_THRESHOLD,
+        );
 
         let reconcile_input = ManagedDbReconcileInput {
             tracked_projects: &tracked,
@@ -1715,16 +1797,24 @@ pub async fn reconcile_tracks_once() -> bool {
             changed_ui = true;
         }
 
-        if !plan.completed_tracking.is_empty() || !plan.expired_tracking.is_empty() {
-            let mut counts = pending_track_miss_counts()
+        if !plan.completed_tracking.is_empty()
+            || !plan.expired_tracking.is_empty()
+            || !stalled_unloaded.is_empty()
+        {
+            let mut miss_lock = pending_track_miss_counts()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut unloaded_lock = pending_unloaded_track_counts()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             for p in plan
                 .completed_tracking
                 .iter()
                 .chain(plan.expired_tracking.iter())
+                .chain(stalled_unloaded.iter())
             {
-                counts.retain(|k, _| !paths_refer_same(k, p));
+                miss_lock.retain(|k, _| !paths_refer_same(k, p));
+                unloaded_lock.retain(|k, _| !paths_refer_same(k, p));
             }
         }
 
@@ -1741,6 +1831,14 @@ pub async fn reconcile_tracks_once() -> bool {
             GortexService::remove_pending_task(p, Some("tracking"));
             GortexService::set_task_notice(Some(format!(
                 "Gortex daemon 已就绪但连续巡检未在配置或数据库中发现该项目记录，已清理无效 track 任务: {}",
+                p
+            )));
+            changed_ui = true;
+        }
+        for p in &stalled_unloaded {
+            GortexService::remove_pending_task(p, Some("tracking"));
+            GortexService::set_task_notice(Some(format!(
+                "Gortex daemon 仍将该仓库保持为未索引（unloaded）状态（{}），可能处于多仓 WAL 竞争退避；可重置并重启 daemon 或检查 run/daemon.log 后再点击“重新建图”。",
                 p
             )));
             changed_ui = true;

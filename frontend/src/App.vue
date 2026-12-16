@@ -1906,7 +1906,7 @@ function toggleGortexProject(proj) {
   return registerGortexProject(proj.path)
 }
 
-async function trackGortexProject() {
+async function submitGortexTrack(rawPath, { clearInput = false } = {}) {
   if (gortexBusy.value || isGortexTracking.value || !gortex.managedInstalled) {
     if (isGortexTracking.value) {
       gortex.notice = activeGortexTrackingPath.value
@@ -1915,8 +1915,14 @@ async function trackGortexProject() {
     }
     return
   }
-  const pathValue = cleanPathDisplay(gortexProjectPath.value.trim())
-  gortexProjectPath.value = pathValue
+  if (gortex.starting || gortex.activationState === 'starting') {
+    gortex.notice = 'Gortex daemon 正在启动初始化，请等待就绪后再执行 track。'
+    return
+  }
+  const pathValue = cleanPathDisplay(String(rawPath || '').trim())
+  if (clearInput) {
+    gortexProjectPath.value = pathValue
+  }
   if (!pathValue) {
     gortex.notice = '请输入要 track 的项目绝对路径。'
     return
@@ -1924,6 +1930,7 @@ async function trackGortexProject() {
   gortexTrackWorking.value = true
   gortex.working = true
   gortex.notice = ''
+  let triggered = false
   try {
     const response = await fetchWithTimeout(
       '/api/gortex/track',
@@ -1936,14 +1943,28 @@ async function trackGortexProject() {
     if (!response.ok) throw new Error(data.message || responseText.trim() || 'Gortex track 失败')
     const warningText = Array.isArray(data.warnings) && data.warnings.length ? ` ${data.warnings.join(' ')}` : ''
     gortex.notice = `${data.message || '已触发 Gortex track，正在后台建图。'}${warningText}`
-    gortexProjectPath.value = ''
+    if (clearInput) {
+      gortexProjectPath.value = ''
+    }
+    triggered = true
   } catch (error) {
     gortex.notice = error.message || 'Gortex track 失败'
   } finally {
     gortexTrackWorking.value = false
     gortex.working = false
     await loadGortexStatus({ silent: true })
+    if (triggered) {
+      pollGortexUntilReady()
+    }
   }
+}
+
+function trackGortexProject() {
+  return submitGortexTrack(gortexProjectPath.value, { clearInput: true })
+}
+
+function retrackGortexProject(pathValue) {
+  return submitGortexTrack(pathValue, { clearInput: false })
 }
 
 async function untrackGortexProject(pathValue, allowRecordCleanup = false) {
@@ -3157,6 +3178,7 @@ onBeforeUnmount(() => {
                     <span v-if="isGortexProjectTracking(proj.path) && proj.status !== 'ready' && proj.status !== 'degraded' && proj.status !== 'empty' && proj.status !== 'stopped'" class="project-tag indexing">建图中{{ rotatingDots }}</span>
                     <span v-else-if="proj.status === 'ready'" class="project-tag ready">已就绪{{ proj.nodes ? (proj.nodes >= 1000 ? ` · ${(proj.nodes / 10000).toFixed(1)}万节点` : ` · ${proj.nodes}节点`) : '' }}</span>
                     <span v-else-if="proj.status === 'indexing'" class="project-tag indexing">建图中{{ rotatingDots }}</span>
+                    <span v-else-if="proj.status === 'starting'" class="project-tag starting">等待 daemon 就绪{{ rotatingDots }}</span>
                     <span v-else-if="proj.status === 'missing'" class="project-tag error">路径丢失</span>
                     <span v-else-if="proj.status === 'degraded'" class="project-tag warning">已降级</span>
                     <span v-else-if="proj.status === 'stopped'" class="project-tag stopped">Daemon 已停止</span>
@@ -3181,6 +3203,15 @@ onBeforeUnmount(() => {
               </div>
               <div class="gortex-project-actions">
                 <button
+                  v-if="proj.tracked !== false && proj.project_dir_exists !== false && proj.status === 'unindexed'"
+                  type="button"
+                  :disabled="gortexBusy || isGortexTracking || isGortexUntracking(proj.path) || isGortexProjectRowIndexing(proj) || gortex.starting || gortex.activationState === 'starting' || !gortex.managedInstalled"
+                  :title="gortex.starting || gortex.activationState === 'starting' ? '请等待 Gortex daemon 初始化就绪后再重新建图' : '保留原 .gortex 配置并重新触发该仓库建图'"
+                  @click="retrackGortexProject(proj.path)"
+                >
+                  重新建图
+                </button>
+                <button
                   v-if="proj.tracked !== false && proj.project_dir_exists !== false"
                   type="button"
                   :class="proj.project_mcp_enabled ? 'gortex-sub-remove-button' : ''"
@@ -3189,7 +3220,7 @@ onBeforeUnmount(() => {
                 >
                   {{ proj.project_mcp_enabled ? '移除' : '注册' }}
                 </button>
-                <button type="button" :disabled="gortexBusy || isGortexUntracking(proj.path) || isGortexProjectRowIndexing(proj) || (!gortex.managedInstalled && proj.tracked !== false)" @click="untrackGortexProject(proj.path, proj.tracked === false)">{{ isGortexUntracking(proj.path) ? ('untrack' + rotatingDots) : (proj.tracked === false ? '清理记录' : 'untrack') }}</button>
+                <button type="button" :disabled="gortexBusy || isGortexUntracking(proj.path) || isGortexProjectRowIndexing(proj) || ((gortex.starting || gortex.activationState === 'starting') && proj.tracked !== false) || (!gortex.managedInstalled && proj.tracked !== false)" @click="untrackGortexProject(proj.path, proj.tracked === false)">{{ isGortexUntracking(proj.path) ? ('untrack' + rotatingDots) : (proj.tracked === false ? '清理记录' : 'untrack') }}</button>
               </div>
             </div>
           </div>

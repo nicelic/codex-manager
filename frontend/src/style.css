@@ -175,6 +175,7 @@ input:disabled { border-color: #243b52; color: #60738b; background: #08111c; cur
 .project-tag.tracked { background: rgba(88, 166, 255, 0.16); color: #7cc0ff; border: 1px solid rgba(88, 166, 255, 0.35); }
 .project-tag.untracked { background: rgba(148, 163, 184, 0.14); color: #9fb2c9; border: 1px solid rgba(148, 163, 184, 0.3); }
 .project-tag.stopped { background: rgba(148, 163, 184, 0.12); color: #8da2bc; border: 1px solid rgba(148, 163, 184, 0.25); }
+.project-tag.starting { background: rgba(102, 217, 239, 0.14); color: #7cc0ff; border: 1px solid rgba(102, 217, 239, 0.32); }
 .gortex-project-item code { min-width: 0; overflow-wrap: anywhere; word-break: break-word; font-size: 12px; }
 .gortex-project-item button { padding-block: 6px; }
 .hint { margin: 26px 0 0; color: #7187a2; font-size: 13px; }

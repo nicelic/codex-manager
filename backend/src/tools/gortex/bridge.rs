@@ -16,7 +16,7 @@ use super::integrations::{
     GORTEX_REQUIRED_PROMPT_FILE,
 };
 use super::service::GortexService;
-use crate::common::process::{is_pid_alive, is_process_running};
+use crate::common::process::is_pid_alive;
 use crate::common::windows::{
     canonicalize_clean, canonicalize_or_clean, clean_path_str, get_user_profile_dir,
     strip_windows_verbatim_prefix,
@@ -2040,7 +2040,7 @@ fn bridge_daemon_is_actively_initializing(runtime: &BridgeRuntimePaths) -> bool 
 }
 
 fn cleanup_stale_bridge_daemon_runtime_files(runtime: &BridgeRuntimePaths) {
-    if is_process_running("gortex.exe") {
+    if !GortexService::find_live_gortex_daemon_pids(&runtime.install_root).is_empty() {
         return;
     }
     if !runtime.socket_path.as_os_str().is_empty() && runtime.socket_path.exists() {
@@ -2055,42 +2055,49 @@ fn cleanup_stale_bridge_daemon_runtime_files(runtime: &BridgeRuntimePaths) {
     }
 }
 
-struct BridgeStartLockGuard(PathBuf);
-
-impl Drop for BridgeStartLockGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
+enum BridgeDaemonSpawnOutcome {
+    Ready,
+    AlreadyActive,
+    Spawned,
 }
 
-fn acquire_bridge_start_lock(run_dir: &Path) -> Option<BridgeStartLockGuard> {
-    let _ = fs::create_dir_all(run_dir);
-    let lock_path = run_dir.join(".bridge-daemon-start.lock");
-    let wait_deadline = Instant::now() + Duration::from_secs(10);
-
-    loop {
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&lock_path)
+fn try_spawn_bridge_daemon_if_needed(
+    exe_path: &Path,
+    runtime: &BridgeRuntimePaths,
+) -> Result<BridgeDaemonSpawnOutcome, String> {
+    let _lock = GortexService::acquire_daemon_start_lock(&runtime.install_root);
+    if !runtime.socket_path.as_os_str().is_empty()
+        && query_daemon_probe(&runtime.socket_path).is_ok()
+    {
+        return Ok(BridgeDaemonSpawnOutcome::Ready);
+    }
+    if bridge_daemon_is_actively_initializing(runtime) {
+        return Ok(BridgeDaemonSpawnOutcome::AlreadyActive);
+    }
+    if !GortexService::find_live_gortex_daemon_pids(&runtime.install_root).is_empty() {
+        GortexService::wait_for_daemon_bootstrap_signal(
+            &runtime.install_root,
+            Duration::from_millis(1200),
+        );
+        if !runtime.socket_path.as_os_str().is_empty()
+            && query_daemon_probe(&runtime.socket_path).is_ok()
         {
-            Ok(_) => return Some(BridgeStartLockGuard(lock_path)),
-            Err(_) => {
-                if let Ok(meta) = fs::metadata(&lock_path) {
-                    if let Ok(modified) = meta.modified() {
-                        if modified.elapsed().unwrap_or_default() > Duration::from_secs(30) {
-                            let _ = fs::remove_file(&lock_path);
-                            continue;
-                        }
-                    }
-                }
-                if Instant::now() >= wait_deadline {
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(80));
-            }
+            return Ok(BridgeDaemonSpawnOutcome::Ready);
+        }
+        if bridge_daemon_is_actively_initializing(runtime)
+            || !GortexService::find_live_gortex_daemon_pids(&runtime.install_root).is_empty()
+        {
+            return Ok(BridgeDaemonSpawnOutcome::AlreadyActive);
         }
     }
+
+    cleanup_stale_bridge_daemon_runtime_files(runtime);
+    spawn_gortex_daemon_detached(exe_path, &runtime.install_root, &runtime.env_vars)?;
+    GortexService::wait_for_daemon_bootstrap_signal(
+        &runtime.install_root,
+        Duration::from_millis(1200),
+    );
+    Ok(BridgeDaemonSpawnOutcome::Spawned)
 }
 
 fn spawn_gortex_daemon_detached(
@@ -2151,33 +2158,22 @@ fn ensure_daemon_ready_for_bridge(
         let _ = fs::create_dir_all(runtime.install_root.join(sub));
     }
 
-    let run_dir = runtime
-        .socket_path
-        .parent()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| runtime.install_root.join("run"));
+    const DAEMON_SPAWN_GRACE: Duration = Duration::from_secs(10);
+    const MAX_RESPAWN_ON_CRASH: u8 = 1;
 
     let mut last_spawn_instant: Option<Instant> = None;
-    {
-        let _lock = acquire_bridge_start_lock(&run_dir);
-        if !runtime.socket_path.as_os_str().is_empty()
-            && query_daemon_probe(&runtime.socket_path).is_ok()
-        {
-            return Ok(());
+    let mut saw_active_init = false;
+    match try_spawn_bridge_daemon_if_needed(exe_path, runtime)? {
+        BridgeDaemonSpawnOutcome::Ready => return Ok(()),
+        BridgeDaemonSpawnOutcome::AlreadyActive => {
+            saw_active_init = true;
         }
-
-        if !bridge_daemon_is_actively_initializing(runtime) {
-            cleanup_stale_bridge_daemon_runtime_files(runtime);
-            spawn_gortex_daemon_detached(exe_path, &runtime.install_root, &runtime.env_vars)?;
+        BridgeDaemonSpawnOutcome::Spawned => {
             last_spawn_instant = Some(Instant::now());
         }
     }
 
-    const DAEMON_SPAWN_GRACE: Duration = Duration::from_secs(10);
-    const MAX_RESPAWN_ON_CRASH: u8 = 1;
-
     let mut non_init_deadline = Instant::now() + max_wait;
-    let mut saw_active_init = false;
     let mut respawn_attempts: u8 = 0;
     let mut last_err = String::from("daemon socket not ready");
 
@@ -2202,33 +2198,33 @@ fn ensure_daemon_ready_for_bridge(
             }
             BridgeDaemonInitState::Serving => {}
             BridgeDaemonInitState::InactiveOrDeadPid => {
+                let live_daemon_alive =
+                    !GortexService::find_live_gortex_daemon_pids(&runtime.install_root).is_empty();
                 let spawn_grace_active = last_spawn_instant
-                    .map(|t| t.elapsed() < DAEMON_SPAWN_GRACE && is_process_running("gortex.exe"))
-                    .unwrap_or(false);
+                    .map(|t| t.elapsed() < DAEMON_SPAWN_GRACE)
+                    .unwrap_or(false)
+                    && live_daemon_alive;
                 if !spawn_grace_active
                     && (saw_active_init || last_spawn_instant.is_some())
-                    && !is_process_running("gortex.exe")
+                    && !live_daemon_alive
                 {
                     if respawn_attempts < MAX_RESPAWN_ON_CRASH {
-                        let _lock = acquire_bridge_start_lock(&run_dir);
-                        if !runtime.socket_path.as_os_str().is_empty()
-                            && query_daemon_probe(&runtime.socket_path).is_ok()
-                        {
-                            return Ok(());
-                        }
-                        if !bridge_daemon_is_actively_initializing(runtime) {
-                            cleanup_stale_bridge_daemon_runtime_files(runtime);
-                            spawn_gortex_daemon_detached(
-                                exe_path,
-                                &runtime.install_root,
-                                &runtime.env_vars,
-                            )?;
-                            respawn_attempts += 1;
-                            saw_active_init = false;
-                            last_spawn_instant = Some(Instant::now());
-                            non_init_deadline = Instant::now() + max_wait;
-                            std::thread::sleep(Duration::from_millis(200));
-                            continue;
+                        match try_spawn_bridge_daemon_if_needed(exe_path, runtime)? {
+                            BridgeDaemonSpawnOutcome::Ready => return Ok(()),
+                            BridgeDaemonSpawnOutcome::AlreadyActive => {
+                                saw_active_init = true;
+                                non_init_deadline = Instant::now() + max_wait;
+                                std::thread::sleep(Duration::from_millis(200));
+                                continue;
+                            }
+                            BridgeDaemonSpawnOutcome::Spawned => {
+                                respawn_attempts += 1;
+                                saw_active_init = false;
+                                last_spawn_instant = Some(Instant::now());
+                                non_init_deadline = Instant::now() + max_wait;
+                                std::thread::sleep(Duration::from_millis(200));
+                                continue;
+                            }
                         }
                     } else {
                         return Err(format!("Gortex daemon 启动过程中意外退出: {}", last_err));
@@ -2259,7 +2255,7 @@ fn ensure_daemon_and_dial_mcp(
 
     ensure_daemon_ready_for_bridge(exe_path, runtime, Duration::from_secs(45), abort_flag)?;
 
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut deadline = Instant::now() + Duration::from_secs(10);
     let mut last_err = String::new();
     while Instant::now() < deadline {
         if abort_flag.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false) {
@@ -2268,6 +2264,12 @@ fn ensure_daemon_and_dial_mcp(
         match dial_mcp_session(&runtime.socket_path, client_name, logical_session_id) {
             Ok(conn) => return Ok(conn),
             Err(e) => last_err = e,
+        }
+        if matches!(
+            inspect_bridge_daemon_init_state(runtime),
+            BridgeDaemonInitState::Initializing(_)
+        ) {
+            deadline = Instant::now() + Duration::from_secs(10);
         }
         std::thread::sleep(Duration::from_millis(150));
     }

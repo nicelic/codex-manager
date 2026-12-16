@@ -334,8 +334,61 @@ pub fn should_kill_gateway_pid(pid: u32, current_pid: u32, command_line: Option<
     !command_line_is_gortex_bridge(cmd)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GortexProcessKind {
+    Daemon,
+    McpClient,
+    ShortCli,
+    Unknown,
+}
+
+/// 跨进程区分 gortex.exe 进程角色：常驻 daemon、MCP 客户端、短寿命 CLI 子命令或未知
+pub fn classify_gortex_command_line(command_line: &str) -> GortexProcessKind {
+    let args = split_windows_command_args(command_line);
+    if args.len() <= 1 {
+        return GortexProcessKind::Unknown;
+    }
+    let rest = &args[1..];
+    if rest.iter().any(|a| matches!(a.as_str(), "--help" | "-h" | "--version")) {
+        return GortexProcessKind::ShortCli;
+    }
+    let mut sub_iter = rest
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| !a.starts_with('-') && !a.contains('\\') && !a.contains('/'));
+    match sub_iter.next() {
+        Some((idx, first)) if first.eq_ignore_ascii_case("daemon") => {
+            match rest[idx + 1..]
+                .iter()
+                .find(|a| !a.starts_with('-'))
+                .map(|s| s.to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("start" | "run") => GortexProcessKind::Daemon,
+                Some("status" | "stop" | "reload" | "logs") => GortexProcessKind::ShortCli,
+                _ => GortexProcessKind::Unknown,
+            }
+        }
+        Some((_, first)) if first.eq_ignore_ascii_case("mcp") => GortexProcessKind::McpClient,
+        Some((_, first))
+            if matches!(
+                first.to_ascii_lowercase().as_str(),
+                "track" | "untrack" | "repos" | "version" | "doctor" | "status" | "forget" | "prune" | "help"
+            ) =>
+        {
+            GortexProcessKind::ShortCli
+        }
+        _ => GortexProcessKind::Unknown,
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn query_command_lines_for_pids(_pids: &[u32]) -> std::collections::HashMap<u32, String> {
+    std::collections::HashMap::new()
+}
+
 #[cfg(target_os = "windows")]
-fn query_command_lines_for_pids(pids: &[u32]) -> std::collections::HashMap<u32, String> {
+pub(crate) fn query_command_lines_for_pids(pids: &[u32]) -> std::collections::HashMap<u32, String> {
     let mut map = std::collections::HashMap::new();
     if pids.is_empty() {
         return map;
@@ -512,5 +565,38 @@ mod tests {
             100,
             Some(r#""C:\Tools\code-Manager-rust.exe" --background"#)
         ));
+    }
+
+    #[test]
+    fn test_classify_gortex_command_line_roles() {
+        assert_eq!(
+            classify_gortex_command_line(r#""C:\EXEXX\Gortex\bin\gortex.exe" daemon start --detach"#),
+            GortexProcessKind::Daemon
+        );
+        assert_eq!(
+            classify_gortex_command_line(r#"C:\Gortex\gortex.exe daemon run"#),
+            GortexProcessKind::Daemon
+        );
+        assert_eq!(
+            classify_gortex_command_line(r#""C:\EXEXX\Gortex\bin\gortex.exe" mcp"#),
+            GortexProcessKind::McpClient
+        );
+        assert_eq!(
+            classify_gortex_command_line(r#""C:\EXEXX\Gortex\bin\gortex.exe" track "E:\repo\foo""#),
+            GortexProcessKind::ShortCli
+        );
+        assert_eq!(
+            classify_gortex_command_line(r#""C:\EXEXX\Gortex\bin\gortex.exe" daemon status --format json"#),
+            GortexProcessKind::ShortCli
+        );
+        assert_eq!(
+            classify_gortex_command_line(r#""C:\EXEXX\Gortex\bin\gortex.exe" repos --json"#),
+            GortexProcessKind::ShortCli
+        );
+        assert_eq!(
+            classify_gortex_command_line(r#""C:\EXEXX\Gortex\bin\gortex.exe" version"#),
+            GortexProcessKind::ShortCli
+        );
+        assert_eq!(classify_gortex_command_line(""), GortexProcessKind::Unknown);
     }
 }

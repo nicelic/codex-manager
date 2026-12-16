@@ -744,7 +744,7 @@ projects:
         assert!(tracking_local.tracked);
         assert_eq!(tracking_local.status, "indexing");
 
-        // Startup phase alone without an active track task must not mark local-only untracked items as indexing.
+        // Startup phase alone must mark configured items as "starting" (not "indexing") and keep local-only untracked items as "unindexed".
         let starting_infos = build_gortex_project_infos(
             Vec::new(),
             &["C:\\repo\\managed".to_string()],
@@ -757,7 +757,7 @@ projects:
             .iter()
             .find(|i| i.path.eq_ignore_ascii_case("C:\\repo\\managed"))
             .unwrap();
-        assert!(starting_managed.tracked && starting_managed.status == "indexing");
+        assert!(starting_managed.tracked && starting_managed.status == "starting");
         let starting_stale = starting_infos
             .iter()
             .find(|i| i.path.eq_ignore_ascii_case("C:\\repo\\stale-local"))
@@ -3835,6 +3835,44 @@ projects:
             false,
         );
         assert_eq!(stopped_details[0].status, "stopped");
+
+        // starting（daemon 初始化开库中）不得阻塞新的 track，且仅匹配 pending tracking 的项才升为 indexing
+        let starting_proj = GortexProjectInfo {
+            path: r"D:\repo\booting".to_string(),
+            name: "booting".to_string(),
+            status: "starting".to_string(),
+            tracked: true,
+            ..Default::default()
+        };
+        let other_starting_proj = GortexProjectInfo {
+            path: r"D:\repo\booting-other".to_string(),
+            name: "booting-other".to_string(),
+            status: "starting".to_string(),
+            tracked: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            GortexService::find_blocking_indexing_project_in(
+                &[starting_proj.clone(), other_starting_proj.clone()],
+                &[],
+            ),
+            None
+        );
+        let mut starting_details = vec![starting_proj.clone(), other_starting_proj.clone()];
+        let pending_booting = vec![GortexPendingTask {
+            path: starting_proj.path.clone(),
+            action: "tracking".to_string(),
+            started_at_unix: 100,
+            message: None,
+        }];
+        GortexService::merge_pending_tracking_into_details(
+            &mut starting_details,
+            &pending_booting,
+            &[starting_proj.path.clone(), other_starting_proj.path.clone()],
+            true,
+        );
+        assert_eq!(starting_details[0].status, "indexing");
+        assert_eq!(starting_details[1].status, "starting");
     }
 
     #[test]
@@ -3976,6 +4014,195 @@ projects:
             || inv.clone(),
         )
         .is_none());
+    }
+
+    #[test]
+    fn test_filter_gortex_pids_by_role_excludes_short_cli_and_distinguishes_mcp() {
+        use crate::tools::gortex::service::filter_gortex_pids_by_role;
+        use std::collections::{HashMap, HashSet};
+
+        let all_pids = vec![101, 102, 103, 104, 105, 106];
+        let mut active_cli = HashSet::new();
+        active_cli.insert(106);
+        let known_daemon_pids = vec![101, 105];
+
+        let mut cmdlines = HashMap::new();
+        cmdlines.insert(
+            101,
+            r#""C:\EXEXX\Gortex\bin\gortex.exe" daemon start --detach"#.to_string(),
+        );
+        cmdlines.insert(
+            102,
+            r#""C:\EXEXX\Gortex\bin\gortex.exe" mcp"#.to_string(),
+        );
+        cmdlines.insert(
+            103,
+            r#""C:\EXEXX\Gortex\bin\gortex.exe" track "D:\repo\foo""#.to_string(),
+        );
+        cmdlines.insert(
+            104,
+            r#""C:\EXEXX\Gortex\bin\gortex.exe" daemon status --format json"#.to_string(),
+        );
+        // 105 has empty/unavailable cmdline but matches known_daemon_pids; 106 is in active_cli
+
+        // 1. Daemon liveness mode (`include_mcp_clients = false`): only real daemon PIDs remain
+        let daemon_only = filter_gortex_pids_by_role(
+            all_pids.clone(),
+            &active_cli,
+            &known_daemon_pids,
+            &cmdlines,
+            false,
+            |_| true,
+        );
+        assert_eq!(daemon_only, vec![101, 105]);
+
+        // 2. Status / MCP client accounting mode (`include_mcp_clients = true`): keeps Daemon + McpClient, drops external ShortCli
+        let with_mcp = filter_gortex_pids_by_role(
+            all_pids,
+            &active_cli,
+            &known_daemon_pids,
+            &cmdlines,
+            true,
+            |_| true,
+        );
+        assert_eq!(with_mcp, vec![101, 102, 105]);
+    }
+
+    #[test]
+    fn test_find_stalled_unloaded_tracking_tasks_handles_unindexed_retry_stall() {
+        use crate::tools::gortex::reconcile::find_stalled_unloaded_tracking_tasks;
+        use std::collections::HashMap;
+
+        let target = r"E:\repo\unloaded-one";
+        let loading_repo = r"E:\repo\loading-two";
+        let pending = vec![
+            GortexPendingTask {
+                path: target.to_string(),
+                action: "tracking".to_string(),
+                started_at_unix: 100,
+                message: None,
+            },
+            GortexPendingTask {
+                path: loading_repo.to_string(),
+                action: "tracking".to_string(),
+                started_at_unix: 100,
+                message: None,
+            },
+        ];
+        let daemon_projs = vec![
+            GortexProjectInfo {
+                path: target.to_string(),
+                name: "unloaded-one".to_string(),
+                status: "unindexed".to_string(),
+                tracked: true,
+                in_daemon: true,
+                ..Default::default()
+            },
+            GortexProjectInfo {
+                path: loading_repo.to_string(),
+                name: "loading-two".to_string(),
+                status: "indexing".to_string(),
+                tracked: true,
+                in_daemon: true,
+                ..Default::default()
+            },
+        ];
+        let mut counts = HashMap::new();
+        counts.insert(target.to_ascii_lowercase(), 5);
+        counts.insert(loading_repo.to_ascii_lowercase(), 10);
+
+        // Must stay empty while trigger is still running or daemon is starting
+        assert!(find_stalled_unloaded_tracking_tasks(
+            &pending,
+            &daemon_projs,
+            true,
+            false,
+            true,
+            &counts,
+            5,
+        )
+        .is_empty());
+        assert!(find_stalled_unloaded_tracking_tasks(
+            &pending,
+            &daemon_projs,
+            true,
+            true,
+            false,
+            &counts,
+            5,
+        )
+        .is_empty());
+
+        // Below threshold -> empty
+        let mut low_counts = HashMap::new();
+        low_counts.insert(target.to_ascii_lowercase(), 4);
+        assert!(find_stalled_unloaded_tracking_tasks(
+            &pending,
+            &daemon_projs,
+            true,
+            false,
+            false,
+            &low_counts,
+            5,
+        )
+        .is_empty());
+
+        // Reached threshold while daemon steady & unloaded -> only unindexed item is returned; active "indexing" item stays untouched
+        assert_eq!(
+            find_stalled_unloaded_tracking_tasks(
+                &pending,
+                &daemon_projs,
+                true,
+                false,
+                false,
+                &counts,
+                5,
+            ),
+            vec![target.to_string()]
+        );
+    }
+
+    #[test]
+    fn test_daemon_start_lock_serializes_and_releases() {
+        let uniq = format!(
+            "gortex_start_lock_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(uniq);
+        let lock_file = root.join("run").join(".bridge-daemon-start.lock");
+
+        {
+            let guard = GortexService::acquire_daemon_start_lock(&root)
+                .expect("should acquire shared daemon start lock");
+            assert!(lock_file.is_file());
+            drop(guard);
+        }
+        assert!(!lock_file.exists(), "lock file must be removed on Drop");
+
+        let reacquired = GortexService::acquire_daemon_start_lock(&root);
+        assert!(reacquired.is_some());
+        drop(reacquired);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_normalize_probe_repo_status_maps_all_daemon_states() {
+        use crate::tools::gortex::service::normalize_probe_repo_status;
+
+        assert_eq!(normalize_probe_repo_status(""), "indexing");
+        assert_eq!(normalize_probe_repo_status("loading"), "indexing");
+        assert_eq!(normalize_probe_repo_status("UNINITIALIZED"), "indexing");
+        assert_eq!(normalize_probe_repo_status("unloaded"), "unindexed");
+        assert_eq!(normalize_probe_repo_status("unindexed"), "unindexed");
+        assert_eq!(normalize_probe_repo_status("missing"), "missing");
+        assert_eq!(normalize_probe_repo_status("degraded"), "degraded");
+        assert_eq!(normalize_probe_repo_status("empty"), "empty");
+        assert_eq!(normalize_probe_repo_status("stopped"), "stopped");
+        assert_eq!(normalize_probe_repo_status("ready"), "ready");
     }
 }
 
