@@ -112,7 +112,28 @@ const snipInstallWorking = ref(false)
 const snipDeleteWorking = ref(false)
 const snipTrustWorking = ref(false)
 const gortex = reactive({ path: '', managedInstalled: false, managedRootExists: false, version: '', installing: false, installed: false, running: false, starting: false, startupPhase: '', anyProcessRunning: false, unmanagedProcessRunning: false, integrationPresent: false, mcpEnabled: false, patrolActive: false, enabledPlatformCount: 0, enabledProjectCount: 0, hasMcpArtifacts: false, processId: 0, activationState: 'not_installed', daemonHealth: 'stopped', takeoverState: '', mcpClientCount: 0, gortexProcessCount: 0, backgroundBusy: false, trackedDetails: [], codexAvailable: false, codexConfigured: false, codexComplete: false, codexEnabled: false, claudeAvailable: false, claudeConfigured: false, claudeComplete: false, claudeEnabled: false, cursorAvailable: false, cursorConfigured: false, cursorComplete: false, cursorEnabled: false, copilotAvailable: false, copilotConfigured: false, copilotComplete: false, copilotEnabled: false, openCodeAvailable: false, openCodeConfigured: false, openCodeComplete: false, openCodeEnabled: false, antigravityAvailable: false, antigravityConfigured: false, antigravityComplete: false, antigravityEnabled: false, geminiAvailable: false, geminiConfigured: false, geminiComplete: false, geminiEnabled: false, codexPrompt: false, codexPromptComplete: false, claudePrompt: false, claudePromptComplete: false, cursorPrompt: false, cursorPromptComplete: false, copilotPrompt: false, copilotPromptComplete: false, openCodePrompt: false, openCodePromptComplete: false, antigravityPrompt: false, antigravityPromptComplete: false, geminiPrompt: false, geminiPromptComplete: false, codexHook: false, codexHookComplete: false, claudeHook: false, claudeHookComplete: false, copilotHook: false, copilotHookComplete: false, openCodeHook: false, openCodeHookComplete: false, antigravityHook: false, antigravityHookComplete: false, geminiHook: false, geminiHookComplete: false, userPath: false, codexTrustStatus: 'not_applicable', codexTrustRequired: false, codexTrustNotice: '', codexTrustSteps: [], trackedProjects: [], projectMCPEnabled: false, projectMCPProjects: [], projectPromptReadyCount: 0, projectPromptTotalCount: 0, gortexDirReadyCount: 0, promptDocSwitches: [], legacyGlobalPromptPresent: false, defaultProject: '', activeTask: null, pendingTasks: [], taskNotice: '', statusKnown: false, loading: true, working: false, installWorking: false, notice: '' })
-const gortexDiagnostics = reactive({ loading: false, doctorOk: false, doctorOutput: '', doctorError: '', statusOk: false, statusOutput: '', statusError: '' })
+const gortexDiagnostics = reactive({ loading: false, doctorOk: false, doctorOutput: '', doctorError: '', statusOk: false, statusOutput: '', statusError: '', copiedKind: '' })
+let gortexDiagnosticsCopyTimer = 0
+const gortexDoctorDisplayText = computed(() =>
+  gortexDiagnostics.doctorOutput
+    ? `doctor ${gortexDiagnostics.doctorOk ? '通过' : '返回诊断'}\n${gortexDiagnostics.doctorOutput}`
+    : ''
+)
+const gortexStatusDisplayText = computed(() =>
+  gortexDiagnostics.statusOutput
+    ? `status ${gortexDiagnostics.statusOk ? '通过' : '不可用'}\n${gortexDiagnostics.statusOutput}`
+    : ''
+)
+const gortexDiagnosticBlocks = computed(() => {
+  const blocks = []
+  if (gortexDoctorDisplayText.value) {
+    blocks.push({ kind: 'doctor', label: 'doctor', text: gortexDoctorDisplayText.value })
+  }
+  if (gortexStatusDisplayText.value) {
+    blocks.push({ kind: 'status', label: 'status', text: gortexStatusDisplayText.value })
+  }
+  return blocks
+})
 const gortexUserPathWorking = ref(false)
 const gortexProjectPath = ref('')
 const gortexUntrackingPath = ref('')
@@ -528,6 +549,19 @@ const activeGortexTrackingPath = computed(() => {
   if (gortex.activeTask && gortex.activeTask.action === 'track' && gortex.activeTask.path) {
     return cleanPathDisplay(gortex.activeTask.path)
   }
+  const trackingTasks = Array.isArray(gortex.pendingTasks)
+    ? gortex.pendingTasks.filter((t) => t && t.action === 'tracking' && t.path)
+    : []
+  for (const task of trackingTasks) {
+    const taskPath = cleanPathDisplay(task.path)
+    if (!taskPath) continue
+    const matchedProj = gortexDisplayProjects.value.find(
+      (proj) => cleanPathDisplay(proj.path).toLowerCase() === taskPath.toLowerCase()
+    )
+    if (!matchedProj || isGortexProjectRowIndexing(matchedProj)) {
+      return taskPath
+    }
+  }
   const indexingProj = gortexDisplayProjects.value.find((proj) => isGortexProjectRowIndexing(proj))
   if (indexingProj && indexingProj.path) {
     return cleanPathDisplay(indexingProj.path)
@@ -537,6 +571,25 @@ const activeGortexTrackingPath = computed(() => {
   }
   return ''
 })
+
+function gortexDegradedLabel(proj) {
+  const failed = Number(proj?.failed_files || 0)
+  return failed > 0 ? `已降级 · ${failed}个文件失败` : '已降级'
+}
+
+function gortexDegradedTitle(proj) {
+  const parts = []
+  const failed = Number(proj?.failed_files || 0)
+  if (failed > 0) {
+    parts.push(`${failed} 个文件解析失败`)
+  }
+  const err = String(proj?.index_health_error || '').trim()
+  if (err) {
+    parts.push(err)
+  }
+  parts.push('点击上方“验证 doctor/status”可查看详细原因；重复 track 不会重索引，如需重建请先 untrack 后再 track')
+  return parts.join(' · ')
+}
 
 const isGortexTracking = computed(() => {
   if (gortexTrackWorking.value) return true
@@ -1745,9 +1798,59 @@ async function trustGortexCodex() {
   }
 }
 
+async function copyTextToClipboard(text) {
+  if (!text) return false
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    try {
+      await navigator.clipboard.writeText(text)
+      return true
+    } catch {
+      // Fallback for non-HTTPS / embedded WebView contexts
+    }
+  }
+  const textarea = document.createElement('textarea')
+  textarea.value = text
+  textarea.setAttribute('readonly', '')
+  textarea.style.position = 'fixed'
+  textarea.style.top = '-9999px'
+  textarea.style.left = '-9999px'
+  textarea.style.opacity = '0'
+  document.body.appendChild(textarea)
+  textarea.focus()
+  textarea.select()
+  let copied = false
+  try {
+    copied = document.execCommand('copy')
+  } catch {
+    copied = false
+  } finally {
+    document.body.removeChild(textarea)
+  }
+  return copied
+}
+
+async function copyGortexDiagnosticOutput(kind) {
+  const text = kind === 'doctor' ? gortexDoctorDisplayText.value : gortexStatusDisplayText.value
+  if (!text) return
+  const ok = await copyTextToClipboard(text)
+  if (!ok) {
+    gortex.notice = '复制失败，请手动选中内容复制。'
+    return
+  }
+  gortexDiagnostics.copiedKind = kind
+  window.clearTimeout(gortexDiagnosticsCopyTimer)
+  gortexDiagnosticsCopyTimer = window.setTimeout(() => {
+    if (gortexDiagnostics.copiedKind === kind) {
+      gortexDiagnostics.copiedKind = ''
+    }
+  }, 1800)
+}
+
 async function runGortexDiagnostics() {
   if (gortexDiagnostics.loading || gortexBusy.value || !gortex.managedInstalled) return
   gortexDiagnostics.loading = true
+  gortexDiagnostics.copiedKind = ''
+  window.clearTimeout(gortexDiagnosticsCopyTimer)
   try {
     const response = await fetch('/api/gortex/diagnostics', { method: 'POST' })
     const responseText = await response.text()
@@ -2810,6 +2913,7 @@ onBeforeUnmount(() => {
   window.clearTimeout(statusPollTimer)
   window.clearTimeout(commandStatusPollTimer)
   window.clearTimeout(applicationUpdatePollTimer)
+  window.clearTimeout(gortexDiagnosticsCopyTimer)
   document.removeEventListener('visibilitychange', handleVisibilityChange)
 })
 </script>
@@ -3244,7 +3348,7 @@ onBeforeUnmount(() => {
                     <span v-else-if="proj.status === 'failed'" class="project-tag error">建图失败</span>
                     <span v-else-if="proj.status === 'collision'" class="project-tag error">前缀冲突</span>
                     <span v-else-if="proj.status === 'missing'" class="project-tag error">路径丢失</span>
-                    <span v-else-if="proj.status === 'degraded'" class="project-tag warning">已降级</span>
+                    <span v-else-if="proj.status === 'degraded'" class="project-tag warning" :title="gortexDegradedTitle(proj)">{{ gortexDegradedLabel(proj) }}</span>
                     <span v-else-if="proj.status === 'unknown'" class="project-tag warning">状态未知</span>
                     <span v-else-if="proj.status === 'stopped'" class="project-tag stopped">Daemon 已停止</span>
                     <span v-else-if="proj.status === 'empty'" class="project-tag warning">空图谱</span>
@@ -3293,8 +3397,25 @@ onBeforeUnmount(() => {
         </div>
         <div v-if="gortexDiagnostics.doctorOutput || gortexDiagnostics.statusOutput" class="llmtrim-control gortex-diagnostics">
           <label><strong>Gortex 验证结果</strong><span>doctor 负责检查 MCP、Hook 与运行证据；status 展示 daemon 的全部 tracked repositories。</span></label>
-          <pre v-if="gortexDiagnostics.doctorOutput">{{ `doctor ${gortexDiagnostics.doctorOk ? '通过' : '返回诊断'}\n${gortexDiagnostics.doctorOutput}` }}</pre>
-          <pre v-if="gortexDiagnostics.statusOutput">{{ `status ${gortexDiagnostics.statusOk ? '通过' : '不可用'}\n${gortexDiagnostics.statusOutput}` }}</pre>
+          <div v-for="block in gortexDiagnosticBlocks" :key="block.kind" class="gortex-diagnostics-box">
+            <button
+              type="button"
+              class="gortex-copy-button"
+              :class="{ copied: gortexDiagnostics.copiedKind === block.kind }"
+              :title="gortexDiagnostics.copiedKind === block.kind ? '已复制' : `复制 ${block.label} 结果`"
+              :aria-label="gortexDiagnostics.copiedKind === block.kind ? '已复制' : `复制 ${block.label} 结果`"
+              @click="copyGortexDiagnosticOutput(block.kind)"
+            >
+              <svg v-if="gortexDiagnostics.copiedKind === block.kind" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="3.5 8.5 6.5 11.5 12.5 4.5" />
+              </svg>
+              <svg v-else viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="5.5" y="5.5" width="8" height="8" rx="1.5" />
+                <path d="M10.5 5.5V3.5a1 1 0 0 0-1-1h-6a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2" />
+              </svg>
+            </button>
+            <pre>{{ block.text }}</pre>
+          </div>
           <p v-if="gortexDiagnostics.doctorError" class="notice">doctor：{{ gortexDiagnostics.doctorError }}</p>
           <p v-if="gortexDiagnostics.statusError" class="notice">status：{{ gortexDiagnostics.statusError }}</p>
         </div>

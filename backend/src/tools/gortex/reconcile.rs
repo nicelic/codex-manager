@@ -1414,6 +1414,7 @@ pub fn reconcile_omp_global_limits() -> Result<bool, String> {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ManagedDbReconcilePlan {
     pub completed_tracking: Vec<String>,
+    pub degraded_tracking: Vec<String>,
     pub expired_tracking: Vec<String>,
     pub failed_tracking: Vec<(String, String)>,
     pub newly_discovered_projects: Vec<String>,
@@ -1435,22 +1436,25 @@ pub struct ManagedDbReconcileInput<'a> {
     pub miss_threshold: u8,
 }
 
+fn is_checkout_settling_or_busy(candidate: &str, families: &[GortexRepoFamily]) -> bool {
+    families
+        .iter()
+        .flat_map(|f| f.checkouts.iter())
+        .find(|c| paths_refer_same(&c.root_path, candidate))
+        .map(|c| {
+            c.coordinator_live
+                || c.removal.running
+                || (!c.state.is_empty() && c.state != "checkout_ready")
+        })
+        .unwrap_or(false)
+}
+
 fn is_repo_confirmed_indexed_and_ready(
     candidate: &str,
     input: &ManagedDbReconcileInput<'_>,
 ) -> bool {
-    let checkout = input
-        .families
-        .iter()
-        .flat_map(|f| f.checkouts.iter())
-        .find(|c| paths_refer_same(&c.root_path, candidate));
-    if let Some(c) = checkout {
-        if c.coordinator_live || c.removal.running {
-            return false;
-        }
-        if !c.state.is_empty() && c.state != "checkout_ready" {
-            return false;
-        }
+    if is_checkout_settling_or_busy(candidate, input.families) {
+        return false;
     }
 
     let daemon_entry = input
@@ -1508,6 +1512,13 @@ where
                 if matches!(dp.status.as_str(), "failed" | "collision") {
                     plan.failed_tracking
                         .push((task.path.clone(), dp.status.clone()));
+                    continue;
+                }
+                if dp.status == "degraded"
+                    && !dp.rebuilding
+                    && !is_checkout_settling_or_busy(&task.path, input.families)
+                {
+                    plan.degraded_tracking.push(task.path.clone());
                     continue;
                 }
             }
@@ -1901,6 +1912,7 @@ pub async fn reconcile_tracks_once() -> bool {
         for p in plan
             .completed_tracking
             .iter()
+            .chain(plan.degraded_tracking.iter())
             .chain(plan.newly_discovered_projects.iter())
         {
             let clean = if Path::new(p).is_dir() {
@@ -1969,6 +1981,7 @@ pub async fn reconcile_tracks_once() -> bool {
         }
 
         if !plan.completed_tracking.is_empty()
+            || !plan.degraded_tracking.is_empty()
             || !plan.expired_tracking.is_empty()
             || !plan.failed_tracking.is_empty()
             || !stalled_unloaded.is_empty()
@@ -1982,6 +1995,7 @@ pub async fn reconcile_tracks_once() -> bool {
             for p in plan
                 .completed_tracking
                 .iter()
+                .chain(plan.degraded_tracking.iter())
                 .chain(plan.expired_tracking.iter())
                 .chain(plan.failed_tracking.iter().map(|(p, _)| p))
                 .chain(stalled_unloaded.iter())
@@ -1997,13 +2011,15 @@ pub async fn reconcile_tracks_once() -> bool {
                 changed_ui = true;
                 info!("[Gortex Track] 巡检确认 track 建图入库完成: {}", p);
             }
-            if let Some(notice) = GortexService::format_track_completed_notice(
-                &plan.completed_tracking,
-                &plan.failed_tracking,
-                &plan.expired_tracking,
-                &stalled_unloaded,
-            ) {
-                GortexService::set_task_notice(Some(notice));
+            if plan.degraded_tracking.is_empty() {
+                if let Some(notice) = GortexService::format_track_completed_notice(
+                    &plan.completed_tracking,
+                    &plan.failed_tracking,
+                    &plan.expired_tracking,
+                    &stalled_unloaded,
+                ) {
+                    GortexService::set_task_notice(Some(notice));
+                }
             }
         }
         for p in &plan.newly_discovered_projects {
@@ -2037,6 +2053,28 @@ pub async fn reconcile_tracks_once() -> bool {
                 p
             )));
             changed_ui = true;
+        }
+        for p in &plan.degraded_tracking {
+            GortexService::cancel_tracking_trigger_if_matching(p);
+            GortexService::remove_pending_task(p, Some("tracking"));
+            let detail = daemon_projs
+                .iter()
+                .find(|dp| paths_refer_same(&dp.path, p))
+                .map(|dp| {
+                    GortexService::format_degraded_reason_detail(
+                        dp.failed_files,
+                        &dp.index_health_error,
+                    )
+                })
+                .unwrap_or_default();
+            let notice = if detail.is_empty() {
+                format!("Gortex 建图已完成（状态：已降级，可点击“验证 doctor/status”查看详情）: {}", p)
+            } else {
+                format!("Gortex 建图已完成（状态：已降级，{}）: {}", detail, p)
+            };
+            GortexService::set_task_notice(Some(notice));
+            changed_ui = true;
+            info!("[Gortex Track] 巡检确认 track 收口为已降级: {}", p);
         }
 
         let has_untracking_work = pending_tasks.iter().any(|t| t.action == "untracking")

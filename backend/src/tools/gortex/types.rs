@@ -181,6 +181,10 @@ pub struct GortexProjectInfo {
     pub rebuilding: bool,
     #[serde(default)]
     pub background_busy: bool,
+    #[serde(default)]
+    pub failed_files: usize,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub index_health_error: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]

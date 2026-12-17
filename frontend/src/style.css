@@ -160,7 +160,11 @@ input:disabled { border-color: #243b52; color: #60738b; background: #08111c; cur
 .llmtrim-control .gortex-prompt-doc-item code { min-width: 0; font-size: 12.5px; color: #dcecff; overflow-wrap: anywhere; }
 .llmtrim-control .gortex-prompt-doc-item.wide { grid-column: 1 / -1; }
 .gortex-platform-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 18px; }
-.gortex-diagnostics pre { max-height: 260px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; margin: 10px 0 0; padding: 10px 12px; color: #c9e5ff; background: #0b1727; border: 1px solid #27415e; border-radius: 8px; scrollbar-width: thin; font: 12px/1.45 ui-monospace, SFMono-Regular, Consolas, monospace; }
+.gortex-diagnostics-box { position: relative; margin: 10px 0 0; }
+.gortex-diagnostics pre { max-height: 260px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; padding: 10px 48px 10px 12px; color: #c9e5ff; background: #0b1727; border: 1px solid #27415e; border-radius: 8px; scrollbar-width: thin; font: 12px/1.45 ui-monospace, SFMono-Regular, Consolas, monospace; user-select: text; }
+.gortex-copy-button { position: absolute; top: 8px; right: 18px; z-index: 2; display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; padding: 0; border: 1px solid #2c4a6b; border-radius: 6px; color: #9ec5ea; background: rgba(16, 30, 49, .88); transition: border-color .15s ease, color .15s ease, background .15s ease; }
+.gortex-copy-button:hover:not(:disabled) { border-color: #66d9ef; color: #eaf6ff; background: #1a3757; }
+.gortex-copy-button.copied { border-color: #48c78e; color: #7ef0ba; background: rgba(25, 74, 57, .92); }
 .gortex-path { display: block; min-width: 0; margin: 0 0 12px; padding: 10px 12px; overflow-wrap: anywhere; word-break: break-word; border: 1px solid #27415e; border-radius: 8px; color: #b9dcff; background: #0b1727; font-size: 12px; line-height: 1.45; }
 .gortex-project-list { display: grid; gap: 8px; margin-top: 12px; }
 .gortex-project-item { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 10px; padding: 9px 10px; border: 1px solid #27415e; border-radius: 8px; background: #0b1727; }

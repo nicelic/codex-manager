@@ -1819,6 +1819,8 @@ impl GortexService {
                                 in_daemon: true,
                                 rebuilding,
                                 background_busy,
+                                failed_files: r.failed_files,
+                                index_health_error: r.index_health_error.trim().to_string(),
                                 ..Default::default()
                             });
                         }
@@ -5249,6 +5251,59 @@ impl GortexService {
         }
     }
 
+    pub(super) fn format_degraded_reason_detail(
+        failed_files: usize,
+        index_health_error: &str,
+    ) -> String {
+        let mut parts = Vec::new();
+        if failed_files > 0 {
+            parts.push(format!("{} 个文件解析失败", failed_files));
+        }
+        let err = index_health_error.trim();
+        if !err.is_empty() {
+            parts.push(err.to_string());
+        }
+        parts.join("；")
+    }
+
+    pub(super) fn check_already_tracked_in(
+        target_path: &str,
+        tracked_details: &[GortexProjectInfo],
+    ) -> Option<String> {
+        let proj = tracked_details.iter().find(|p| {
+            paths_refer_same(&p.path, target_path)
+                && !p.is_external
+                && p.in_daemon
+                && !p.rebuilding
+                && matches!(p.status.as_str(), "ready" | "empty" | "degraded")
+        })?;
+        Some(match proj.status.as_str() {
+            "degraded" => {
+                let reason = Self::format_degraded_reason_detail(
+                    proj.failed_files,
+                    &proj.index_health_error,
+                );
+                let detail = if reason.is_empty() {
+                    String::new()
+                } else {
+                    format!("（{}）", reason)
+                };
+                format!(
+                    "该项目已在 Gortex 中跟踪并处于已降级状态{}，重复 track 不会重索引；请先点击“验证 doctor/status”排查或排除失败文件，如需重建请先 untrack 后再 track: {}",
+                    detail, proj.path
+                )
+            }
+            "empty" => format!(
+                "该项目已在 Gortex 中跟踪（当前为空图谱），无需重复 track；如需重建请先 untrack 后再 track: {}",
+                proj.path
+            ),
+            _ => format!(
+                "该项目已在 Gortex 中跟踪并处于已就绪状态，无需重复 track: {}",
+                proj.path
+            ),
+        })
+    }
+
     pub async fn track_project(path_str: &str) -> Result<GortexOperationResponse, String> {
         let clean_input = clean_path_str(path_str);
         let p = Path::new(&clean_input);
@@ -5284,6 +5339,9 @@ impl GortexService {
                 "已有项目正在建图中（{}），请等待建图完成后再 track 下一个项目。",
                 active_path
             ));
+        }
+        if let Some(msg) = Self::check_already_tracked_in(&clean_path, &tracked_details) {
+            return Err(msg);
         }
 
         Self::clear_untrack_suppress(&clean_path);

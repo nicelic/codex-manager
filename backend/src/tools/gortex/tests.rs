@@ -5405,5 +5405,135 @@ projects:
         };
         assert!(GortexService::probe_has_active_repo(Some(&probe_ok), &keys));
     }
+
+    #[test]
+    fn test_duplicate_track_guard_and_degraded_reconcile_settlement() {
+        use crate::tools::gortex::reconcile::{
+            evaluate_managed_db_reconciliation, ManagedDbReconcileInput,
+        };
+        use crate::tools::gortex::service::GortexService;
+        use crate::tools::gortex::types::{
+            GortexCheckoutRemoval, GortexPendingTask, GortexProjectInfo, GortexRepoCheckout,
+            GortexRepoFamily,
+        };
+
+        let ready_proj = GortexProjectInfo {
+            path: r"E:\repo\ready".to_string(),
+            status: "ready".to_string(),
+            in_daemon: true,
+            tracked: true,
+            ..Default::default()
+        };
+        let empty_proj = GortexProjectInfo {
+            path: r"E:\repo\empty".to_string(),
+            status: "empty".to_string(),
+            in_daemon: true,
+            tracked: true,
+            ..Default::default()
+        };
+        let degraded_proj = GortexProjectInfo {
+            path: r"E:\repo\degraded".to_string(),
+            status: "degraded".to_string(),
+            in_daemon: true,
+            tracked: true,
+            failed_files: 3,
+            index_health_error: "parse error".to_string(),
+            ..Default::default()
+        };
+        let unindexed_proj = GortexProjectInfo {
+            path: r"E:\repo\unindexed".to_string(),
+            status: "unindexed".to_string(),
+            in_daemon: true,
+            tracked: true,
+            ..Default::default()
+        };
+        let failed_proj = GortexProjectInfo {
+            path: r"E:\repo\failed".to_string(),
+            status: "failed".to_string(),
+            in_daemon: true,
+            tracked: true,
+            ..Default::default()
+        };
+        let external_degraded = GortexProjectInfo {
+            path: r"E:\repo\ext-degraded".to_string(),
+            status: "degraded".to_string(),
+            in_daemon: true,
+            is_external: true,
+            tracked: true,
+            ..Default::default()
+        };
+        let rebuilding_degraded = GortexProjectInfo {
+            path: r"E:\repo\rebuilding-degraded".to_string(),
+            status: "degraded".to_string(),
+            in_daemon: true,
+            rebuilding: true,
+            tracked: true,
+            ..Default::default()
+        };
+
+        let details = vec![
+            ready_proj.clone(),
+            empty_proj,
+            degraded_proj.clone(),
+            unindexed_proj,
+            failed_proj,
+            external_degraded.clone(),
+            rebuilding_degraded.clone(),
+        ];
+
+        assert!(GortexService::check_already_tracked_in(&ready_proj.path, &details).is_some());
+        assert!(GortexService::check_already_tracked_in(r"E:\repo\empty", &details).is_some());
+        let deg_msg = GortexService::check_already_tracked_in(&degraded_proj.path, &details)
+            .expect("degraded repo should block duplicate track");
+        assert!(deg_msg.contains("3 个文件解析失败"));
+        assert!(deg_msg.contains("parse error"));
+        assert!(GortexService::check_already_tracked_in(r"E:\repo\unindexed", &details).is_none());
+        assert!(GortexService::check_already_tracked_in(r"E:\repo\failed", &details).is_none());
+        assert!(GortexService::check_already_tracked_in(&external_degraded.path, &details).is_none());
+        assert!(GortexService::check_already_tracked_in(&rebuilding_degraded.path, &details).is_none());
+
+        let pending = vec![
+            GortexPendingTask {
+                path: degraded_proj.path.clone(),
+                action: "tracking".to_string(),
+                started_at_unix: 100,
+                message: None,
+            },
+            GortexPendingTask {
+                path: rebuilding_degraded.path.clone(),
+                action: "tracking".to_string(),
+                started_at_unix: 100,
+                message: None,
+            },
+        ];
+        let families = vec![GortexRepoFamily {
+            checkouts: vec![GortexRepoCheckout {
+                root_path: "E:/repo/degraded".to_string(),
+                state: "checkout_ready".to_string(),
+                coordinator_live: false,
+                removal: GortexCheckoutRemoval { running: false },
+            }],
+            graphs: vec![],
+        }];
+        let input = ManagedDbReconcileInput {
+            tracked_projects: &[],
+            store_repos: &[],
+            store_available: false,
+            daemon_projs: &[degraded_proj.clone(), external_degraded, rebuilding_degraded],
+            families: &families,
+            config_paths: &[],
+            pending_tasks: &pending,
+            suppressed_paths: &[],
+            daemon_alive: true,
+            daemon_starting: false,
+            trigger_active: false,
+            miss_counts: &std::collections::HashMap::new(),
+            miss_threshold: 3,
+        };
+        let plan = evaluate_managed_db_reconciliation(&input, |_| true);
+        assert_eq!(plan.degraded_tracking, vec![degraded_proj.path]);
+        assert!(plan.completed_tracking.is_empty());
+        assert!(plan.newly_discovered_projects.is_empty());
+    }
 }
 
