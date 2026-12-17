@@ -246,6 +246,7 @@ sandbox = "elevated"
         assert!(body.contains("无需重复读取"));
         assert!(body.contains("不禁用宿主原生工具"));
         assert!(body.contains("UTF-8"));
+        assert!(body.contains("全程（含所有工具调用、文件读写与终端命令）必须使用 UTF-8 编码，使用其他编码或格式须事先经用户明确确认"));
         assert!(body.contains("严禁在终端运行任何 `gortex` CLI 命令"));
         assert!(body.contains("严禁跳过分文档"));
         assert!(body.contains("目录已经具备各个检索、精读、分析、改码的完整命令需求"));
@@ -1263,6 +1264,7 @@ projects:
         assert!(inst.contains("避免与宿主原生读写/搜索/编辑工具混用"));
         assert!(inst.contains("编译/测试/运行调试"));
         assert!(inst.contains("直接读取 Gortex 输出截断/落盘文件"));
+        assert!(inst.contains("全程（含所有工具调用、文件读写与终端命令）必须使用 UTF-8 编码，使用其他编码或格式须事先经用户明确确认"));
         assert_eq!(inst, GORTEX_MCP_INITIALIZE_INSTRUCTIONS);
 
         // Replaces conflicting upstream English instructions while preserving live state tail
@@ -1303,6 +1305,7 @@ projects:
         assert!(search_desc.contains(".gortex/search.md"));
         assert!(search_desc.contains("避免与原生工具混用"));
         assert!(search_desc.contains("编译测试调试用原生工具"));
+        assert!(search_desc.contains("全程（含所有工具调用、文件读写与终端命令）必须使用 UTF-8 编码，使用其他编码或格式须事先经用户明确确认"));
         assert!(search_desc.contains("gortex --help"));
         assert!(search_tool["inputSchema"]["properties"].get("view").is_none());
         let analyze_tool = tools_arr.iter().find(|t| t["name"] == "analyze").unwrap();
@@ -3175,11 +3178,13 @@ projects:
         // Initialize instructions & tools/list drop disabled .md references
         let inst_8 = build_mcp_initialize_instructions(Some(&enabled_8));
         assert!(inst_8.contains(".gortex/使用gortex-mcp前必读内容.md"));
+        assert!(inst_8.contains("全程（含所有工具调用、文件读写与终端命令）必须使用 UTF-8 编码，使用其他编码或格式须事先经用户明确确认"));
         assert!(!inst_8.contains("`refactor`"));
         assert!(inst_8.contains("`relations`"));
 
         let empty_set: BTreeSet<String> = BTreeSet::new();
         let inst_0 = build_mcp_initialize_instructions(Some(&empty_set));
+        assert!(inst_0.contains("全程（含所有工具调用、文件读写与终端命令）必须使用 UTF-8 编码，使用其他编码或格式须事先经用户明确确认"));
         assert!(!inst_0.contains(".gortex/"));
 
         let resp_tools = r#"{
@@ -3207,6 +3212,7 @@ projects:
             .unwrap();
         assert!(!refactor_desc.contains(".gortex/refactor.md"));
         assert!(!refactor_desc.contains(".gortex/"));
+        assert!(refactor_desc.contains("全程（含所有工具调用、文件读写与终端命令）必须使用 UTF-8 编码，使用其他编码或格式须事先经用户明确确认"));
         let session_desc = tools_arr
             .iter()
             .find(|t| t["name"] == "session")
@@ -3222,6 +3228,7 @@ projects:
             .as_str()
             .unwrap();
         assert!(relations_desc.contains(".gortex/relations.md"));
+        assert!(relations_desc.contains("全程（含所有工具调用、文件读写与终端命令）必须使用 UTF-8 编码，使用其他编码或格式须事先经用户明确确认"));
 
         // Verify enabled relations call still classifies when 8/10 active
         let rel_call = serde_json::json!({
@@ -3281,10 +3288,12 @@ projects:
         assert!(!body_no_req.contains(".gortex/使用gortex-mcp前必读内容.md"));
         assert!(body_no_req.contains(".gortex/search.md"));
         assert!(body_no_req.contains(".gortex/read.md"));
+        assert!(body_no_req.contains("全程（含所有工具调用、文件读写与终端命令）必须使用 UTF-8 编码，使用其他编码或格式须事先经用户明确确认"));
 
         let empty_set: BTreeSet<String> = BTreeSet::new();
         let body_empty = gortex_builtin_prompt_body_for_docs(Some(&empty_set));
         assert!(!body_empty.contains(".gortex/"));
+        assert!(body_empty.contains("全程（含所有工具调用、文件读写与终端命令）必须使用 UTF-8 编码，使用其他编码或格式须事先经用户明确确认"));
 
         // Head/tail 10-char boundary check does not fail on interior body drift
         let expected_block = gortex_prompt_block(gortex_builtin_prompt_body());

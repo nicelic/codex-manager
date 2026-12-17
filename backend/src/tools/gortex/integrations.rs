@@ -797,7 +797,7 @@ pub fn upsert_gortex_prompt(path: &Path, body: &str) -> Result<(bool, String), S
 pub fn gortex_builtin_prompt_body() -> &'static str {
     r#"## Gortex MCP 协作入口规范
 
-在已纳管项目中进行代码探测、检索、精读、分析与编辑时，**必须全程使用 Gortex MCP 闭环完成，严禁与宿主原生读写/搜索/编辑工具混用**；不禁用宿主原生工具，但原生工具**仅限用于：读取 `.gortex/*.md` 规范、直接读取 Gortex 输出截断/落盘文件、Git 及编译/测试/运行调试、以及未纳管或被排除目录**（调试中涉及搜、读、改已纳管源码时仍须回到 Gortex MCP）。自本会话**第一次调用任何工具**起必须**全程使用 UTF-8 编码**。
+在已纳管项目中进行代码探测、检索、精读、分析与编辑时，**必须全程使用 Gortex MCP 闭环完成，严禁与宿主原生读写/搜索/编辑工具混用**；不禁用宿主原生工具，但原生工具**仅限用于：读取 `.gortex/*.md` 规范、直接读取 Gortex 输出截断/落盘文件、Git 及编译/测试/运行调试、以及未纳管或被排除目录**（调试中涉及搜、读、改已纳管源码时仍须回到 Gortex MCP）。**全程（含所有工具调用、文件读写与终端命令）必须使用 UTF-8 编码，使用其他编码或格式须事先经用户明确确认**。
 
 1. **前置必读与未纳管兜底**：使用 Gortex MCP 之前，必须先使用宿主原生只读工具完整读取目标项目下的 `.gortex/使用gortex-mcp前必读内容.md`；**`.gortex/` 目录已经具备各个检索、精读、分析、改码的完整命令需求**，首次调用任一业务门面前，必须先按该索引完整读取对应分文档，**严禁跳过分文档凭 Schema 猜参调用**。若当前目录无此文件，先一跳 `workspace.repos` 核对目标路径是否命中 `members[].path`：命中则改读目标项目下的 `.gortex/使用gortex-mcp前必读内容.md`；未命中说明未纳管，直接使用宿主原生工具。
 2. **严禁 CLI `--help` 与 `help` 干扰**：**严禁在终端运行任何 `gortex` CLI 命令**，绝对不能使用 `gortex --help`、`gortex -help`、`gortex <子命令> --help`、`gortex call` 等（MCP 不可用时直接报错停步）。**严禁调用 `explore`、`view`、`analyze(kind:"help")`、`search(ast, detector:"help")`，严禁开局空转 `capabilities`**（仅严格对照分文档仍报参数错误时，才允许对单个报错操作调一次 `capabilities(detail:"schema")`）。
@@ -870,7 +870,7 @@ pub fn gortex_builtin_prompt_body_for_docs(
     };
 
     format!(
-        "## Gortex MCP 协作入口规范\n\n在已纳管项目中进行代码探测、检索、精读、分析与编辑时，**必须全程使用 Gortex MCP 闭环完成，严禁与宿主原生读写/搜索/编辑工具混用**；不禁用宿主原生工具，但原生工具**仅限用于：{}**（调试中涉及搜、读、改已纳管源码时仍须回到 Gortex MCP）。自本会话**第一次调用任何工具**起必须**全程使用 UTF-8 编码**。\n\n{}\n2. **严禁 CLI `--help` 与 `help` 干扰**：**严禁在终端运行任何 `gortex` CLI 命令**，绝对不能使用 `gortex --help`、`gortex -help`、`gortex <子命令> --help`、`gortex call` 等（MCP 不可用时直接报错停步）。**严禁调用 `explore`、`view`、`analyze(kind:\"help\")`、`search(ast, detector:\"help\")`，严禁开局空转 `capabilities`**（{}）。\n3. **跨仓隔离与同会话免重复读取**：多仓或 `unbound_global` 时按工作区匹配 `members[].path` 锁定 `repo` 前缀，非跨仓任务显式限定 `options.repo` 或 `<repo>/` 前缀，不扫描无关项目，亦不随意调用 `set_active_project`。{}",
+        "## Gortex MCP 协作入口规范\n\n在已纳管项目中进行代码探测、检索、精读、分析与编辑时，**必须全程使用 Gortex MCP 闭环完成，严禁与宿主原生读写/搜索/编辑工具混用**；不禁用宿主原生工具，但原生工具**仅限用于：{}**（调试中涉及搜、读、改已纳管源码时仍须回到 Gortex MCP）。**全程（含所有工具调用、文件读写与终端命令）必须使用 UTF-8 编码，使用其他编码或格式须事先经用户明确确认**。\n\n{}\n2. **严禁 CLI `--help` 与 `help` 干扰**：**严禁在终端运行任何 `gortex` CLI 命令**，绝对不能使用 `gortex --help`、`gortex -help`、`gortex <子命令> --help`、`gortex call` 等（MCP 不可用时直接报错停步）。**严禁调用 `explore`、`view`、`analyze(kind:\"help\")`、`search(ast, detector:\"help\")`，严禁开局空转 `capabilities`**（{}）。\n3. **跨仓隔离与同会话免重复读取**：多仓或 `unbound_global` 时按工作区匹配 `members[].path` 锁定 `repo` 前缀，非跨仓任务显式限定 `options.repo` 或 `<repo>/` 前缀，不扫描无关项目，亦不随意调用 `set_active_project`。{}",
         allow_docs_note, step_one, cap_note, step_three_tail
     )
 }

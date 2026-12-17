@@ -564,7 +564,7 @@ pub fn json_rpc_id_key(id: &Value) -> Option<String> {
     serde_json::to_string(id).ok()
 }
 
-pub const GORTEX_MCP_INITIALIZE_INSTRUCTIONS: &str = "Gortex MCP 强制使用引导：1. 使用 Gortex MCP 之前，必须先使用宿主原生只读工具完整读取目标项目下的 `.gortex/使用gortex-mcp前必读内容.md`；`.gortex/` 目录已经具备各个检索、精读、分析、改码的完整命令需求，首次调用各业务门面（`search`/`read`/`edit`/`refactor`/`change`/`relations`/`trace`/`analyze`）前必须先读对应 `.gortex/<门面名>.md` 分文档，严禁跳过分文档猜参；2. 严禁在终端运行任何 `gortex` CLI 命令，绝对不能使用 `gortex --help` / `gortex -help` / `gortex <子命令> --help` / `gortex call`；3. 代码探测、精读、分析与编辑必须全程使用 Gortex MCP 闭环，避免与宿主原生读写/搜索/编辑工具混用；原生工具仅用于读取 `.gortex/` 规范、直接读取 Gortex 输出截断/落盘文件、以及编译/测试/运行调试与 Git 操作（调试中读改源码仍须回到 MCP）；4. 禁用 `explore`、`view`、`analyze(kind:\"help\")`、`search(ast, detector:\"help\")` 及空转 `capabilities`（仅严格对照分文档仍报错时，对单个报错操作调一次 `capabilities(detail:\"schema\")`）；5. 多仓/`unbound_global` 先调 `workspace.repos` 锁 `repo` 前缀，同会话切换已 `track` 项目无需重复读取 `.gortex/`。";
+pub const GORTEX_MCP_INITIALIZE_INSTRUCTIONS: &str = "Gortex MCP 强制使用引导：全程（含所有工具调用、文件读写与终端命令）必须使用 UTF-8 编码，使用其他编码或格式须事先经用户明确确认；1. 使用 Gortex MCP 之前，必须先使用宿主原生只读工具完整读取目标项目下的 `.gortex/使用gortex-mcp前必读内容.md`；`.gortex/` 目录已经具备各个检索、精读、分析、改码的完整命令需求，首次调用各业务门面（`search`/`read`/`edit`/`refactor`/`change`/`relations`/`trace`/`analyze`）前必须先读对应 `.gortex/<门面名>.md` 分文档，严禁跳过分文档猜参；2. 严禁在终端运行任何 `gortex` CLI 命令，绝对不能使用 `gortex --help` / `gortex -help` / `gortex <子命令> --help` / `gortex call`；3. 代码探测、精读、分析与编辑必须全程使用 Gortex MCP 闭环，避免与宿主原生读写/搜索/编辑工具混用；原生工具仅用于读取 `.gortex/` 规范、直接读取 Gortex 输出截断/落盘文件、以及编译/测试/运行调试与 Git 操作（调试中读改源码仍须回到 MCP）；4. 禁用 `explore`、`view`、`analyze(kind:\"help\")`、`search(ast, detector:\"help\")` 及空转 `capabilities`（仅严格对照分文档仍报错时，对单个报错操作调一次 `capabilities(detail:\"schema\")`）；5. 多仓/`unbound_global` 先调 `workspace.repos` 锁 `repo` 前缀，同会话切换已 `track` 项目无需重复读取 `.gortex/`。";
 
 /// 受桥接层报错拦截与模板自愈保护的 11 个业务门面（对应 10 份母本 `.md`，刻意排除纯自省工具 `capabilities`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -921,7 +921,7 @@ pub fn build_mcp_initialize_instructions(enabled_docs: Option<&BTreeSet<String>>
     };
 
     format!(
-        "Gortex MCP 强制使用引导：{}2. 严禁在终端运行任何 `gortex` CLI 命令，绝对不能使用 `gortex --help` / `gortex -help` / `gortex <子命令> --help` / `gortex call`；3. 代码探测、精读、分析与编辑必须全程使用 Gortex MCP 闭环，避免与宿主原生读写/搜索/编辑工具混用；原生工具仅用于{}；{}{}",
+        "Gortex MCP 强制使用引导：全程（含所有工具调用、文件读写与终端命令）必须使用 UTF-8 编码，使用其他编码或格式须事先经用户明确确认；{}2. 严禁在终端运行任何 `gortex` CLI 命令，绝对不能使用 `gortex --help` / `gortex -help` / `gortex <子命令> --help` / `gortex call`；3. 代码探测、精读、分析与编辑必须全程使用 Gortex MCP 闭环，避免与宿主原生读写/搜索/编辑工具混用；原生工具仅用于{}；{}{}",
         step_one, allow_docs, step_four, step_five
     )
 }
@@ -962,7 +962,7 @@ macro_rules! gortex_desc {
     ($prefix:expr) => {
         concat!(
             $prefix,
-            ".gortex/ 目录已具备完整命令需求，严禁跳过文档猜参。分析与编辑全程使用 MCP 避免与原生工具混用，截断/落盘直接用原生只读工具读取，编译测试调试用原生工具；严禁使用 gortex --help / gortex -help / gortex <子命令> --help。"
+            ".gortex/ 目录已具备完整命令需求，严禁跳过文档猜参。分析与编辑全程使用 MCP 避免与原生工具混用，截断/落盘直接用原生只读工具读取，编译测试调试用原生工具；全程（含所有工具调用、文件读写与终端命令）必须使用 UTF-8 编码，使用其他编码或格式须事先经用户明确确认；严禁使用 gortex --help / gortex -help / gortex <子命令> --help。"
         )
     };
 }
@@ -971,7 +971,7 @@ macro_rules! gortex_neutral_desc {
     ($prefix:expr) => {
         concat!(
             $prefix,
-            "分析与编辑全程使用 MCP 避免与原生工具混用，截断/落盘直接用原生只读工具读取，编译测试调试用原生工具；严禁使用 gortex --help / gortex -help / gortex <子命令> --help。"
+            "分析与编辑全程使用 MCP 避免与原生工具混用，截断/落盘直接用原生只读工具读取，编译测试调试用原生工具；全程（含所有工具调用、文件读写与终端命令）必须使用 UTF-8 编码，使用其他编码或格式须事先经用户明确确认；严禁使用 gortex --help / gortex -help / gortex <子命令> --help。"
         )
     };
 }
