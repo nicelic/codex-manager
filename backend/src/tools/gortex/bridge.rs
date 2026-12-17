@@ -91,24 +91,31 @@ struct DaemonControlResponse {
 
 #[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
 pub struct DaemonProbeRepo {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::types::deserialize_null_default")]
     pub path: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::types::deserialize_null_default")]
     pub prefix: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::types::deserialize_null_default")]
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::types::deserialize_null_default")]
     pub workspace: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::types::deserialize_null_default")]
     pub project: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::types::deserialize_null_default")]
     pub state: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
 pub struct DaemonProbeResult {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::types::deserialize_null_default")]
     pub tracked_repos: Vec<DaemonProbeRepo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DaemonProbeOutcome {
+    Ready(DaemonProbeResult),
+    TransientNotReady(String),
+    ProtocolError(String),
 }
 
 #[derive(Debug)]
@@ -1911,36 +1918,71 @@ fn read_json_line<R: BufRead>(reader: &mut R) -> Result<String, String> {
     Ok(line.trim_end_matches(['\r', '\n']).to_string())
 }
 
-pub fn query_daemon_probe(socket_path: &Path) -> Result<DaemonProbeResult, String> {
+pub fn query_daemon_probe_outcome(socket_path: &Path) -> DaemonProbeOutcome {
     if socket_path.as_os_str().is_empty() {
-        return Err("daemon socket path empty".to_string());
+        return DaemonProbeOutcome::TransientNotReady("daemon socket path empty".to_string());
     }
-    let sock = Arc::new(DaemonSocket::connect(socket_path, Some(Duration::from_secs(3)))?);
+    let sock = match DaemonSocket::connect(socket_path, Some(Duration::from_secs(3))) {
+        Ok(s) => Arc::new(s),
+        Err(e) => return DaemonProbeOutcome::TransientNotReady(e),
+    };
     let handshake = json!({
         "version": 1,
         "mode": "control",
         "client": "cli",
         "pid": std::process::id(),
     });
-    write_json_line(&sock, &handshake)?;
+    if let Err(e) = write_json_line(&sock, &handshake) {
+        return DaemonProbeOutcome::TransientNotReady(e);
+    }
 
     let mut reader = BufReader::new(SocketReader::new(Arc::clone(&sock)));
-    let ack_line = read_json_line(&mut reader)?;
-    let ack: DaemonHandshakeAck =
-        serde_json::from_str(&ack_line).map_err(|e| format!("解析 probe ack 失败: {}", e))?;
+    let ack_line = match read_json_line(&mut reader) {
+        Ok(line) => line,
+        Err(e) => return DaemonProbeOutcome::TransientNotReady(e),
+    };
+    let ack: DaemonHandshakeAck = match serde_json::from_str(&ack_line) {
+        Ok(a) => a,
+        Err(e) => return DaemonProbeOutcome::ProtocolError(format!("解析 probe ack 失败: {}", e)),
+    };
     if !ack.ok {
-        return Err(format!("daemon probe handshake rejected: {} {}", ack.error_code, ack.error_msg));
+        return DaemonProbeOutcome::ProtocolError(format!(
+            "daemon probe handshake rejected: {} {}",
+            ack.error_code, ack.error_msg
+        ));
     }
 
-    write_json_line(&sock, &json!({ "kind": "probe" }))?;
-    let resp_line = read_json_line(&mut reader)?;
-    let resp: DaemonControlResponse =
-        serde_json::from_str(&resp_line).map_err(|e| format!("解析 probe response 失败: {}", e))?;
+    if let Err(e) = write_json_line(&sock, &json!({ "kind": "probe" })) {
+        return DaemonProbeOutcome::TransientNotReady(e);
+    }
+    let resp_line = match read_json_line(&mut reader) {
+        Ok(line) => line,
+        Err(e) => return DaemonProbeOutcome::TransientNotReady(e),
+    };
+    let resp: DaemonControlResponse = match serde_json::from_str(&resp_line) {
+        Ok(r) => r,
+        Err(e) => {
+            return DaemonProbeOutcome::ProtocolError(format!("解析 probe response 失败: {}", e))
+        }
+    };
     if !resp.ok {
-        return Err(format!("daemon probe error: {} {}", resp.error_code, resp.error_msg));
+        return DaemonProbeOutcome::ProtocolError(format!(
+            "daemon probe error: {} {}",
+            resp.error_code, resp.error_msg
+        ));
     }
     let result_val = resp.result.unwrap_or_else(|| json!({}));
-    serde_json::from_value(result_val).map_err(|e| format!("解析 ProbeResponse 失败: {}", e))
+    match serde_json::from_value::<DaemonProbeResult>(result_val) {
+        Ok(parsed) => DaemonProbeOutcome::Ready(parsed),
+        Err(e) => DaemonProbeOutcome::ProtocolError(format!("解析 ProbeResponse 失败: {}", e)),
+    }
+}
+
+pub fn query_daemon_probe(socket_path: &Path) -> Result<DaemonProbeResult, String> {
+    match query_daemon_probe_outcome(socket_path) {
+        DaemonProbeOutcome::Ready(res) => Ok(res),
+        DaemonProbeOutcome::TransientNotReady(e) | DaemonProbeOutcome::ProtocolError(e) => Err(e),
+    }
 }
 
 fn dial_mcp_session(
@@ -2175,6 +2217,7 @@ fn ensure_daemon_ready_for_bridge(
 
     let mut non_init_deadline = Instant::now() + max_wait;
     let mut respawn_attempts: u8 = 0;
+    let mut consecutive_protocol_errors: u8 = 0;
     let mut last_err = String::from("daemon socket not ready");
 
     loop {
@@ -2182,9 +2225,19 @@ fn ensure_daemon_ready_for_bridge(
             return Err("MCP 客户端已断开连接，终止等待 daemon 就绪".to_string());
         }
         if !runtime.socket_path.as_os_str().is_empty() {
-            match query_daemon_probe(&runtime.socket_path) {
-                Ok(_) => return Ok(()),
-                Err(e) => last_err = e,
+            match query_daemon_probe_outcome(&runtime.socket_path) {
+                DaemonProbeOutcome::Ready(_) => return Ok(()),
+                DaemonProbeOutcome::TransientNotReady(e) => {
+                    consecutive_protocol_errors = 0;
+                    last_err = e;
+                }
+                DaemonProbeOutcome::ProtocolError(e) => {
+                    consecutive_protocol_errors = consecutive_protocol_errors.saturating_add(1);
+                    last_err = e.clone();
+                    if consecutive_protocol_errors >= 3 {
+                        return Err(format!("Gortex daemon 探针协议异常: {}", e));
+                    }
+                }
             }
         }
         match inspect_bridge_daemon_init_state(runtime) {

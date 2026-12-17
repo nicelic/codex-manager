@@ -4301,5 +4301,325 @@ projects:
         let pids = crate::common::process::find_all_gortex_bridge_pids();
         assert!(!pids.contains(&std::process::id()));
     }
+
+    #[test]
+    fn test_gortex_json_structs_accept_null_arrays() {
+        use crate::tools::gortex::bridge::DaemonProbeResult;
+
+        let probe_null: DaemonProbeResult =
+            serde_json::from_str(r#"{"tracked_repos":null}"#).expect("null tracked_repos must parse");
+        assert!(probe_null.tracked_repos.is_empty());
+
+        let probe_missing: DaemonProbeResult =
+            serde_json::from_str(r#"{}"#).expect("missing tracked_repos must parse");
+        assert!(probe_missing.tracked_repos.is_empty());
+
+        let probe_null_fields: DaemonProbeResult = serde_json::from_str(
+            r#"{"tracked_repos":[{"path":"C:\\repo\\a","prefix":null,"name":null,"workspace":null,"project":null,"state":null}]}"#,
+        )
+        .expect("null strings in DaemonProbeRepo must parse");
+        assert_eq!(probe_null_fields.tracked_repos.len(), 1);
+        assert_eq!(probe_null_fields.tracked_repos[0].path, r"C:\repo\a");
+
+        let status_null: GortexDaemonStatusJsonResponse = serde_json::from_str(
+            r#"{"version":"v0.64.14","pid":17924,"ready":true,"tracked_repos":null}"#,
+        )
+        .expect("daemon status with null tracked_repos must parse");
+        assert_eq!(status_null.pid, Some(17924));
+        assert_eq!(status_null.ready, Some(true));
+        assert!(status_null.tracked_repos.is_empty());
+
+        let families_null: GortexFamiliesResponse =
+            serde_json::from_str(r#"{"families":null}"#).expect("null families must parse");
+        assert!(families_null.families.is_empty());
+
+        let family_nested_null: GortexFamiliesResponse = serde_json::from_str(
+            r#"{"families":[{"checkouts":null,"graphs":null}]}"#,
+        )
+        .expect("null nested checkouts/graphs must parse");
+        assert_eq!(family_nested_null.families.len(), 1);
+        assert!(family_nested_null.families[0].checkouts.is_empty());
+        assert!(family_nested_null.families[0].graphs.is_empty());
+
+        let store_null: Vec<GortexStoreRepoEntry> =
+            serde_json::from_str::<Option<Vec<GortexStoreRepoEntry>>>("null")
+                .expect("null store list must parse")
+                .unwrap_or_default();
+        assert!(store_null.is_empty());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_bridge_win_af_unix_probe_null_tracked_repos_and_protocol_error() {
+        use crate::tools::gortex::bridge::{query_daemon_probe_outcome, DaemonProbeOutcome};
+        use windows_sys::Win32::Networking::WinSock::{
+            accept, bind, closesocket, listen, recv, send, socket, WSAStartup, AF_UNIX,
+            INVALID_SOCKET, SOCKADDR_UN, SOCKET_ERROR, SOCK_STREAM, WSADATA,
+        };
+
+        let run_mock = |suffix: &str, payload: &'static [u8]| -> DaemonProbeOutcome {
+            let sock_path = std::env::temp_dir().join(format!(
+                "gortex_bridge_probe_{}_{}.sock",
+                suffix,
+                std::process::id()
+            ));
+            let _ = std::fs::remove_file(&sock_path);
+            let path_str = sock_path.to_string_lossy().to_string();
+            let path_bytes = path_str.as_bytes();
+            assert!(path_bytes.len() < 108);
+
+            let outcome = unsafe {
+                let mut wsa: WSADATA = std::mem::zeroed();
+                assert_eq!(WSAStartup(0x0202, &mut wsa), 0);
+                let listener = socket(AF_UNIX as i32, SOCK_STREAM, 0);
+                assert_ne!(listener, INVALID_SOCKET);
+                let mut addr: SOCKADDR_UN = std::mem::zeroed();
+                addr.sun_family = AF_UNIX;
+                for (i, &b) in path_bytes.iter().enumerate() {
+                    addr.sun_path[i] = b as _;
+                }
+                assert_ne!(
+                    bind(
+                        listener,
+                        (&addr as *const SOCKADDR_UN).cast(),
+                        std::mem::size_of::<SOCKADDR_UN>() as i32,
+                    ),
+                    SOCKET_ERROR
+                );
+                assert_ne!(listen(listener, 1), SOCKET_ERROR);
+
+                let server_handle = std::thread::spawn(move || {
+                    let client = accept(listener, std::ptr::null_mut(), std::ptr::null_mut());
+                    assert_ne!(client, INVALID_SOCKET);
+                    let mut buf = [0u8; 4096];
+                    for round in 0..2 {
+                        let mut acc = Vec::new();
+                        loop {
+                            let n = recv(client, buf.as_mut_ptr(), buf.len() as i32, 0);
+                            assert!(n > 0);
+                            acc.extend_from_slice(&buf[..n as usize]);
+                            if acc.contains(&b'\n') {
+                                break;
+                            }
+                        }
+                        let reply = if round == 0 {
+                            b"{\"ok\":true,\"session_id\":\"s-test\"}\n"
+                        } else {
+                            payload
+                        };
+                        assert!(send(client, reply.as_ptr(), reply.len() as i32, 0) > 0);
+                    }
+                    let _ = closesocket(client);
+                    let _ = closesocket(listener);
+                });
+
+                let res = query_daemon_probe_outcome(&sock_path);
+                server_handle.join().unwrap();
+                res
+            };
+            let _ = std::fs::remove_file(&sock_path);
+            outcome
+        };
+
+        let null_res = run_mock(
+            "null_repos",
+            b"{\"ok\":true,\"result\":{\"version\":\"v0.64.14+9c9e5c2\",\"pid\":17924,\"ready\":true,\"tracked_repos\":null}}\n",
+        );
+        assert!(matches!(null_res, DaemonProbeOutcome::Ready(r) if r.tracked_repos.is_empty()));
+
+        let proto_err_res = run_mock(
+            "proto_err",
+            b"{\"ok\":true,\"result\":{\"tracked_repos\":\"not-an-array\"}}\n",
+        );
+        assert!(matches!(proto_err_res, DaemonProbeOutcome::ProtocolError(_)));
+    }
+
+    #[test]
+    fn test_advance_daemon_readiness_tick_fallbacks_and_cancel() {
+        use crate::tools::gortex::bridge::DaemonProbeOutcome;
+        use crate::tools::gortex::service::{DaemonReadinessPollState, DaemonReadyTick};
+        use std::time::Duration;
+
+        // 1. Cancellation breaks immediately
+        let mut st = DaemonReadinessPollState::default();
+        let tick = GortexService::advance_daemon_readiness_tick(
+            &mut st,
+            &mut || DaemonProbeOutcome::TransientNotReady("no sock".to_string()),
+            &mut || (None, None),
+            &mut || false,
+            &mut |_| Some(true),
+            &mut || true,
+            Duration::from_secs(3),
+        );
+        assert_eq!(tick, DaemonReadyTick::Cancelled);
+
+        // 2. Repeated ProtocolError falls back to CLI alive check -> Ready
+        let mut st_cli = DaemonReadinessPollState::default();
+        for i in 0..3 {
+            let tick = GortexService::advance_daemon_readiness_tick(
+                &mut st_cli,
+                &mut || DaemonProbeOutcome::ProtocolError("schema mismatch".to_string()),
+                &mut || (Some("serving".to_string()), None),
+                &mut || true,
+                &mut |_| Some(true),
+                &mut || false,
+                Duration::from_secs(3),
+            );
+            assert_eq!(
+                tick,
+                if i < 2 {
+                    DaemonReadyTick::Pending
+                } else {
+                    DaemonReadyTick::Ready
+                }
+            );
+        }
+
+        // 3. Repeated ProtocolError + serving + CLI dead -> Failed instead of infinite spin
+        let mut st_fail = DaemonReadinessPollState::default();
+        for i in 0..3 {
+            let tick = GortexService::advance_daemon_readiness_tick(
+                &mut st_fail,
+                &mut || DaemonProbeOutcome::ProtocolError("bad json".to_string()),
+                &mut || (Some("serving".to_string()), None),
+                &mut || false,
+                &mut |_| Some(true),
+                &mut || false,
+                Duration::from_secs(3),
+            );
+            if i < 2 {
+                assert_eq!(tick, DaemonReadyTick::Pending);
+            } else {
+                assert!(matches!(tick, DaemonReadyTick::Failed(m) if m.contains("探针协议异常")));
+            }
+        }
+
+        // 4. Persistent serving phase + TransientNotReady probe recovers via CLI fallback on 10th tick
+        let mut st_srv = DaemonReadinessPollState::default();
+        for i in 0..10 {
+            let tick = GortexService::advance_daemon_readiness_tick(
+                &mut st_srv,
+                &mut || DaemonProbeOutcome::TransientNotReady("refused".to_string()),
+                &mut || (Some("serving".to_string()), None),
+                &mut || true,
+                &mut |_| Some(true),
+                &mut || false,
+                Duration::from_secs(3),
+            );
+            assert_eq!(
+                tick,
+                if i < 9 {
+                    DaemonReadyTick::Pending
+                } else {
+                    DaemonReadyTick::Ready
+                }
+            );
+        }
+
+        // 5. Dead process after grace window yields ProcessExited after 2 confirmed false checks
+        let mut st_exit = DaemonReadinessPollState::default();
+        let tick1 = GortexService::advance_daemon_readiness_tick(
+            &mut st_exit,
+            &mut || DaemonProbeOutcome::TransientNotReady("no sock".to_string()),
+            &mut || (None, None),
+            &mut || false,
+            &mut |_| Some(false),
+            &mut || false,
+            Duration::ZERO,
+        );
+        assert_eq!(tick1, DaemonReadyTick::Pending);
+        let tick2 = GortexService::advance_daemon_readiness_tick(
+            &mut st_exit,
+            &mut || DaemonProbeOutcome::TransientNotReady("no sock".to_string()),
+            &mut || (None, None),
+            &mut || false,
+            &mut |_| Some(false),
+            &mut || false,
+            Duration::ZERO,
+        );
+        assert_eq!(tick2, DaemonReadyTick::ProcessExited);
+    }
+
+    #[test]
+    fn test_should_trigger_shield_patrol_and_pre_admission_detection() {
+        use crate::tools::gortex::service::TrackTriggerStage;
+        use std::time::Duration;
+
+        // While daemon is migrating/starting, PreparingDaemon shields patrol indefinitely
+        assert!(GortexService::should_trigger_shield_patrol(
+            TrackTriggerStage::PreparingDaemon,
+            Duration::from_secs(3600),
+            false,
+            true,
+            false,
+            false,
+        ));
+
+        // Once daemon is serving and unseen, PreparingDaemon only shields during grace window (< 15s)
+        assert!(GortexService::should_trigger_shield_patrol(
+            TrackTriggerStage::PreparingDaemon,
+            Duration::from_secs(5),
+            true,
+            false,
+            false,
+            false,
+        ));
+        assert!(!GortexService::should_trigger_shield_patrol(
+            TrackTriggerStage::PreparingDaemon,
+            Duration::from_secs(16),
+            true,
+            false,
+            false,
+            false,
+        ));
+
+        // InvokingCli shields while CLI child is genuinely running
+        assert!(GortexService::should_trigger_shield_patrol(
+            TrackTriggerStage::InvokingCli,
+            Duration::from_secs(600),
+            true,
+            false,
+            true,
+            false,
+        ));
+
+        // Pre-admission detection distinguishes pending-only from config/daemon accepted
+        let target = r"E:\aex\Documents\FlClash-0.9.0\FlClash-0.9.0";
+        let pending = vec![GortexPendingTask {
+            path: target.to_string(),
+            action: "tracking".to_string(),
+            started_at_unix: 100,
+            message: None,
+        }];
+        let pre_detail = vec![GortexProjectInfo {
+            path: target.to_string(),
+            name: "FlClash-0.9.0".to_string(),
+            status: "indexing".to_string(),
+            tracked: true,
+            in_config: false,
+            in_daemon: false,
+            ..Default::default()
+        }];
+        assert!(GortexService::is_pre_admission_pending_only(
+            target,
+            &pre_detail,
+            &pending
+        ));
+
+        let admitted_detail = vec![GortexProjectInfo {
+            path: target.to_string(),
+            name: "FlClash-0.9.0".to_string(),
+            status: "indexing".to_string(),
+            tracked: true,
+            in_config: true,
+            in_daemon: false,
+            ..Default::default()
+        }];
+        assert!(!GortexService::is_pre_admission_pending_only(
+            target,
+            &admitted_detail,
+            &pending
+        ));
+    }
 }
 

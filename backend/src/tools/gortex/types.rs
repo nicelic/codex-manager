@@ -182,7 +182,7 @@ pub struct GortexDaemonStatusJsonResponse {
     pub version: Option<String>,
     pub pid: Option<u32>,
     pub ready: Option<bool>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub tracked_repos: Vec<GortexDaemonTrackedRepo>,
 }
 
@@ -272,15 +272,15 @@ pub struct GortexRepoGraph {
 
 #[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
 pub struct GortexRepoFamily {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub checkouts: Vec<GortexRepoCheckout>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub graphs: Vec<GortexRepoGraph>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct GortexFamiliesResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub families: Vec<GortexRepoFamily>,
 }
 
@@ -302,6 +302,15 @@ pub struct GortexRuntimeState {
     pub migration_name: Option<String>,
     #[serde(default)]
     pub startup_error: Option<String>,
+}
+
+/// Deserializes a field that may be absent or explicit JSON `null` into `T::default()`.
+pub(super) fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 fn deserialize_lenient_platform<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>

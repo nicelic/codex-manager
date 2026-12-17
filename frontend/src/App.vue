@@ -511,6 +511,15 @@ function isGortexProjectRowIndexing(proj) {
   )
 }
 
+function isGortexProjectPreAdmissionOnly(proj) {
+  return Boolean(
+    proj &&
+      isGortexProjectRowIndexing(proj) &&
+      proj.in_config === false &&
+      proj.in_daemon === false
+  )
+}
+
 const activeGortexTrackingPath = computed(() => {
   if (gortex.activeTask && gortex.activeTask.action === 'track' && gortex.activeTask.path) {
     return cleanPathDisplay(gortex.activeTask.path)
@@ -1998,7 +2007,7 @@ function retrackGortexProject(pathValue) {
   return submitGortexTrack(pathValue, { clearInput: false })
 }
 
-async function untrackGortexProject(pathValue, allowRecordCleanup = false) {
+async function untrackGortexProject(pathValue, allowRecordCleanup = false, allowPreAdmissionCancel = false) {
   const clean = cleanPathDisplay(pathValue)
   const cleanLower = clean.toLowerCase()
   const rowIndexing =
@@ -2010,7 +2019,7 @@ async function untrackGortexProject(pathValue, allowRecordCleanup = false) {
     )
   if (
     gortexBusy.value ||
-    rowIndexing ||
+    (rowIndexing && !allowPreAdmissionCancel) ||
     isGortexUntracking(clean) ||
     (!gortex.managedInstalled && !allowRecordCleanup) ||
     !clean
@@ -3202,7 +3211,7 @@ onBeforeUnmount(() => {
                   <span class="project-tag indexing">建图中{{ rotatingDots }}</span>
                 </div>
               </div>
-              <button type="button" disabled>建图中{{ rotatingDots }}</button>
+              <button type="button" :disabled="gortexBusy || isGortexUntracking(task.path)" @click="untrackGortexProject(task.path, true, true)">取消</button>
             </div>
             <div v-for="proj in gortexDisplayProjects" :key="proj.path" class="gortex-project-item">
               <div class="gortex-project-info">
@@ -3259,7 +3268,7 @@ onBeforeUnmount(() => {
                 >
                   {{ proj.project_mcp_enabled ? '移除' : '注册' }}
                 </button>
-                <button type="button" :disabled="gortexBusy || isGortexUntracking(proj.path) || isGortexProjectRowIndexing(proj) || ((gortex.starting || gortex.activationState === 'starting') && proj.tracked !== false) || (!gortex.managedInstalled && proj.tracked !== false)" @click="untrackGortexProject(proj.path, proj.tracked === false)">{{ isGortexUntracking(proj.path) ? ('untrack' + rotatingDots) : (proj.tracked === false ? '清理记录' : 'untrack') }}</button>
+                <button type="button" :disabled="gortexBusy || isGortexUntracking(proj.path) || (isGortexProjectRowIndexing(proj) && !isGortexProjectPreAdmissionOnly(proj)) || ((gortex.starting || gortex.activationState === 'starting') && proj.tracked !== false) || (!gortex.managedInstalled && proj.tracked !== false)" @click="untrackGortexProject(proj.path, proj.tracked === false, isGortexProjectPreAdmissionOnly(proj))">{{ isGortexUntracking(proj.path) ? ('untrack' + rotatingDots) : (isGortexProjectPreAdmissionOnly(proj) ? '取消' : (proj.tracked === false ? '清理记录' : 'untrack')) }}</button>
               </div>
             </div>
           </div>

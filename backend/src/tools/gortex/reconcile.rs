@@ -1630,7 +1630,13 @@ pub async fn reconcile_tracks_once() -> bool {
         let config_paths = read_gortex_config_repo_paths(&config_clone);
         let tracked = GortexService::get_tracked_projects();
         let suppressed = GortexService::active_untrack_suppress_keys();
-        let trigger_active = GortexService::is_track_trigger_running();
+        let trigger_active = GortexService::is_effective_track_trigger_active(
+            daemon_alive,
+            daemon_proc_starting,
+            &config_paths,
+            &daemon_projs,
+            &store_repos,
+        );
 
         let miss_counts = {
             let mut counts = pending_track_miss_counts()
@@ -1829,6 +1835,7 @@ pub async fn reconcile_tracks_once() -> bool {
             info!("[Gortex DB Adopt] 发现受管数据库新 track 项目并纳入管理: {}", p);
         }
         for p in &plan.expired_tracking {
+            GortexService::cancel_tracking_trigger_if_matching(p);
             GortexService::remove_pending_task(p, Some("tracking"));
             GortexService::set_task_notice(Some(format!(
                 "Gortex daemon 已就绪但连续巡检未在配置或数据库中发现该项目记录，已清理无效 track 任务: {}",
