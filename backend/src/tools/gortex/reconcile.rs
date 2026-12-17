@@ -23,7 +23,10 @@ use super::project_mcp::{
 };
 use std::sync::OnceLock;
 
-use super::service::{path_list_contains, paths_refer_same, GortexService};
+use super::service::{
+    path_list_contains, paths_refer_same, GortexService, StoreQueryError, UntrackPatrolDispatch,
+    UntrackPatrolSnapshot,
+};
 use super::types::{
     GortexPendingTask, GortexProjectInfo, GortexRepoFamily, GortexStoreRepoEntry,
 };
@@ -660,9 +663,36 @@ static LAST_STORE_DB_MOD: Mutex<Option<StoreDbStatSig>> = Mutex::new(None);
 static TRACK_RECONCILE_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 static PENDING_TRACK_MISS_COUNTS: OnceLock<Mutex<HashMap<String, u8>>> = OnceLock::new();
 static PENDING_UNLOADED_TRACK_COUNTS: OnceLock<Mutex<HashMap<String, u8>>> = OnceLock::new();
+static FOLLOWUP_STEADY_TRACKER: OnceLock<Mutex<FollowupSteadyTracker>> = OnceLock::new();
 
 const PENDING_TRACK_GHOST_MISS_THRESHOLD: u8 = 3;
 const PENDING_TRACK_UNLOADED_STALL_THRESHOLD: u8 = 5;
+const FOLLOWUP_STEADY_DIFF_MAX_TICKS: u8 = 3;
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(super) struct FollowupSteadyTracker {
+    pub last_diff_keys: Vec<String>,
+    pub steady_ticks: u8,
+    pub settled_paths: Vec<String>,
+}
+
+fn followup_steady_tracker() -> &'static Mutex<FollowupSteadyTracker> {
+    FOLLOWUP_STEADY_TRACKER.get_or_init(|| Mutex::new(FollowupSteadyTracker::default()))
+}
+
+pub(super) fn clear_settled_steady_diffs() {
+    let mut lock = followup_steady_tracker()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *lock = FollowupSteadyTracker::default();
+}
+
+pub(super) fn is_settled_steady_path(path: &str) -> bool {
+    let lock = followup_steady_tracker()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    path_list_contains(&lock.settled_paths, path)
+}
 
 fn track_reconcile_lock() -> &'static tokio::sync::Mutex<()> {
     TRACK_RECONCILE_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
@@ -1385,6 +1415,7 @@ pub fn reconcile_omp_global_limits() -> Result<bool, String> {
 pub struct ManagedDbReconcilePlan {
     pub completed_tracking: Vec<String>,
     pub expired_tracking: Vec<String>,
+    pub failed_tracking: Vec<(String, String)>,
     pub newly_discovered_projects: Vec<String>,
 }
 
@@ -1433,7 +1464,7 @@ fn is_repo_confirmed_indexed_and_ready(
 
     if input.daemon_alive {
         if let Some(dp) = daemon_entry {
-            if matches!(dp.status.as_str(), "indexing" | "unindexed" | "missing") {
+            if !matches!(dp.status.as_str(), "ready" | "empty") {
                 return false;
             }
             if dp.status == "empty" {
@@ -1467,6 +1498,19 @@ where
         if is_repo_confirmed_indexed_and_ready(&task.path, input) {
             plan.completed_tracking.push(task.path.clone());
             continue;
+        }
+        if input.daemon_alive && !input.daemon_starting && !input.trigger_active {
+            if let Some(dp) = input
+                .daemon_projs
+                .iter()
+                .find(|p| paths_refer_same(&p.path, &task.path))
+            {
+                if matches!(dp.status.as_str(), "failed" | "collision") {
+                    plan.failed_tracking
+                        .push((task.path.clone(), dp.status.clone()));
+                    continue;
+                }
+            }
         }
         let seen_anywhere = path_list_contains(input.config_paths, &task.path)
             || input
@@ -1568,11 +1612,127 @@ pub fn find_stalled_unloaded_tracking_tasks(
     stalled
 }
 
+pub(super) struct ReconcileFollowupInput<'a> {
+    pub daemon_alive: bool,
+    pub daemon_starting: bool,
+    pub trigger_active: bool,
+    pub store_err_is_protocol: bool,
+    pub daemon_projs: &'a [GortexProjectInfo],
+    pub config_paths: &'a [String],
+    pub families: &'a [GortexRepoFamily],
+    pub updated_tracked: &'a [String],
+    pub pending_tasks: &'a [GortexPendingTask],
+    pub suppressed_paths: &'a [String],
+    pub changed_or_reloaded: bool,
+}
+
+pub(super) fn evaluate_reconcile_followup_with_tracker<F>(
+    tracker: &mut FollowupSteadyTracker,
+    input: &ReconcileFollowupInput<'_>,
+    dir_exists: F,
+) -> bool
+where
+    F: Fn(&str) -> bool,
+{
+    let daemon_alive = input.daemon_alive;
+    let daemon_starting = input.daemon_starting;
+    let trigger_active = input.trigger_active;
+    let store_err_is_protocol = input.store_err_is_protocol;
+    let daemon_projs = input.daemon_projs;
+    let config_paths = input.config_paths;
+    let families = input.families;
+    let updated_tracked = input.updated_tracked;
+    let pending_tasks = input.pending_tasks;
+    let suppressed_paths = input.suppressed_paths;
+    let changed_or_reloaded = input.changed_or_reloaded;
+    if !daemon_alive {
+        tracker.last_diff_keys.clear();
+        tracker.steady_ticks = 0;
+        tracker.settled_paths.clear();
+        return daemon_starting && (!pending_tasks.is_empty() || trigger_active);
+    }
+
+    let mut hard_active = daemon_starting
+        || trigger_active
+        || !pending_tasks.is_empty()
+        || changed_or_reloaded
+        || daemon_projs.iter().any(|p| p.status == "indexing")
+        || families.iter().any(|f| {
+            f.checkouts
+                .iter()
+                .any(|c| c.coordinator_live && !path_list_contains(suppressed_paths, &c.root_path))
+        });
+
+    let mut diff_keys: Vec<String> = Vec::new();
+    for cp in config_paths {
+        let clean = clean_path_str(cp);
+        if !clean.is_empty()
+            && !path_list_contains(suppressed_paths, &clean)
+            && !daemon_projs
+                .iter()
+                .any(|dp| paths_refer_same(&dp.path, &clean))
+            && !path_list_contains(&diff_keys, &clean)
+        {
+            diff_keys.push(clean);
+        }
+    }
+    for dp in daemon_projs {
+        let clean = clean_path_str(&dp.path);
+        if !clean.is_empty()
+            && !path_list_contains(suppressed_paths, &clean)
+            && dir_exists(&clean)
+            && matches!(dp.status.as_str(), "ready" | "empty")
+            && !path_list_contains(updated_tracked, &clean)
+            && !path_list_contains(&diff_keys, &clean)
+        {
+            diff_keys.push(clean);
+        }
+    }
+    diff_keys.sort_by_key(|k| k.to_ascii_lowercase());
+
+    if diff_keys.is_empty() {
+        tracker.last_diff_keys.clear();
+        tracker.steady_ticks = 0;
+        tracker.settled_paths.clear();
+        return hard_active;
+    }
+
+    if store_err_is_protocol && !hard_active {
+        tracker.last_diff_keys = diff_keys.clone();
+        tracker.steady_ticks = FOLLOWUP_STEADY_DIFF_MAX_TICKS;
+        tracker.settled_paths = diff_keys;
+        return false;
+    }
+
+    if tracker.last_diff_keys.len() == diff_keys.len()
+        && tracker
+            .last_diff_keys
+            .iter()
+            .zip(diff_keys.iter())
+            .all(|(a, b)| paths_refer_same(a, b))
+    {
+        tracker.steady_ticks = tracker.steady_ticks.saturating_add(1);
+    } else {
+        tracker.last_diff_keys = diff_keys.clone();
+        tracker.steady_ticks = 1;
+        tracker.settled_paths.clear();
+    }
+
+    if tracker.steady_ticks >= FOLLOWUP_STEADY_DIFF_MAX_TICKS {
+        tracker.settled_paths = diff_keys;
+    } else {
+        tracker.settled_paths.clear();
+        hard_active = true;
+    }
+
+    hard_active
+}
+
 pub async fn reconcile_tracks_once() -> bool {
     if is_reconcile_paused() {
         return false;
     }
-    let _guard = track_reconcile_lock().lock().await;
+    let guard = track_reconcile_lock().lock().await;
     if is_reconcile_paused() {
         return false;
     }
@@ -1588,6 +1748,7 @@ pub async fn reconcile_tracks_once() -> bool {
 
     if pending_tasks.is_empty() && !store_sqlite.is_file() && !daemon_proc_running && !daemon_proc_starting {
         GortexService::set_reconcile_followup_needed(false);
+        clear_settled_steady_diffs();
         if let Ok(mut lock) = LAST_STORE_DB_MOD.lock() {
             *lock = Some(store_db_stat_sig(&install_root));
         }
@@ -1603,7 +1764,7 @@ pub async fn reconcile_tracks_once() -> bool {
         // daemon 正处于 opening_store / migrating / starting 且 socket 尚未监听时，严禁触发 CLI 与 store.sqlite 直连，避免加剧锁竞争
         if daemon_proc_starting && GortexService::query_daemon_probe_fast(&install_clone).is_none() {
             GortexService::set_reconcile_followup_needed(true);
-            return (false, false, false);
+            return (false, false, false, Vec::new());
         }
 
         let exe_str = exe_clone.to_string_lossy().to_string();
@@ -1614,14 +1775,16 @@ pub async fn reconcile_tracks_once() -> bool {
         } else {
             None
         };
-        let (store_repos, store_available) = if store_clone.is_file() || daemon_alive {
-            match GortexService::query_gortex_store_repos(&exe_clone, backend_arg) {
-                Ok(rows) => (rows, true),
-                Err(_) => (Vec::new(), false),
-            }
-        } else {
-            (Vec::new(), false)
-        };
+        let (store_repos, store_available, store_err_is_protocol, store_err_msg) =
+            if store_clone.is_file() || daemon_alive {
+                match GortexService::query_gortex_store_repos_classified(&exe_clone, backend_arg) {
+                    Ok(rows) => (rows, true, false, None),
+                    Err(StoreQueryError::Protocol(msg)) => (Vec::new(), false, true, Some(msg)),
+                    Err(StoreQueryError::Transient(msg)) => (Vec::new(), false, false, Some(msg)),
+                }
+            } else {
+                (Vec::new(), false, false, None)
+            };
         let families = if daemon_alive {
             GortexService::query_gortex_repo_families(&exe_clone).unwrap_or_default()
         } else {
@@ -1806,6 +1969,7 @@ pub async fn reconcile_tracks_once() -> bool {
 
         if !plan.completed_tracking.is_empty()
             || !plan.expired_tracking.is_empty()
+            || !plan.failed_tracking.is_empty()
             || !stalled_unloaded.is_empty()
         {
             let mut miss_lock = pending_track_miss_counts()
@@ -1818,6 +1982,7 @@ pub async fn reconcile_tracks_once() -> bool {
                 .completed_tracking
                 .iter()
                 .chain(plan.expired_tracking.iter())
+                .chain(plan.failed_tracking.iter().map(|(p, _)| p))
                 .chain(stalled_unloaded.iter())
             {
                 miss_lock.retain(|k, _| !paths_refer_same(k, p));
@@ -1843,6 +2008,17 @@ pub async fn reconcile_tracks_once() -> bool {
             )));
             changed_ui = true;
         }
+        for (p, status) in &plan.failed_tracking {
+            GortexService::cancel_tracking_trigger_if_matching(p);
+            GortexService::remove_pending_task(p, Some("tracking"));
+            let notice = if status == "collision" {
+                format!("Gortex 仓库前缀冲突，无法完成 track: {}", p)
+            } else {
+                format!("Gortex daemon 建图失败，已终止等待: {}", p)
+            };
+            GortexService::set_task_notice(Some(notice));
+            changed_ui = true;
+        }
         for p in &stalled_unloaded {
             GortexService::remove_pending_task(p, Some("tracking"));
             GortexService::set_task_notice(Some(format!(
@@ -1852,25 +2028,56 @@ pub async fn reconcile_tracks_once() -> bool {
             changed_ui = true;
         }
 
-        let still_needs_followup = daemon_alive
-            && (daemon_projs.iter().any(|p| p.status == "indexing")
-                || config_paths.iter().any(|cp| {
-                    !GortexService::is_untrack_suppressed(cp)
-                        && !daemon_projs
-                            .iter()
-                            .any(|dp| paths_refer_same(&dp.path, cp))
-                })
-                || families.iter().any(|f| {
-                    f.checkouts.iter().any(|c| {
-                        c.coordinator_live && !GortexService::is_untrack_suppressed(&c.root_path)
-                    })
-                })
-                || daemon_projs.iter().any(|dp| {
-                    !GortexService::is_untrack_suppressed(&dp.path)
-                        && Path::new(&dp.path).is_dir()
-                        && matches!(dp.status.as_str(), "ready" | "empty")
-                        && !path_list_contains(&updated_tracked, &dp.path)
-                }));
+        let has_untracking_work = pending_tasks.iter().any(|t| t.action == "untracking")
+            || GortexService::has_active_untrack_workflows();
+        let untrack_dispatches = if has_untracking_work {
+            let any_alive = if daemon_alive || daemon_proc_starting {
+                true
+            } else {
+                GortexService::is_any_daemon_process_alive()
+            };
+            let snapshot = UntrackPatrolSnapshot {
+                daemon_projs: &daemon_projs,
+                config_paths: &config_paths,
+                store_repos: &store_repos,
+                store_available,
+                store_err_is_protocol,
+                store_err_msg: store_err_msg.as_deref(),
+                daemon_alive,
+                daemon_starting: daemon_proc_starting,
+                any_process_alive: any_alive,
+            };
+            GortexService::advance_untrack_workflows_in_patrol(&pending_tasks, &snapshot)
+        } else {
+            Vec::new()
+        };
+
+        let changed_or_reloaded = !plan.completed_tracking.is_empty()
+            || !plan.newly_discovered_projects.is_empty()
+            || need_reload;
+        let still_needs_followup = {
+            let mut tracker = followup_steady_tracker()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let followup_input = ReconcileFollowupInput {
+                daemon_alive,
+                daemon_starting: daemon_proc_starting,
+                trigger_active,
+                store_err_is_protocol,
+                daemon_projs: &daemon_projs,
+                config_paths: &config_paths,
+                families: &families,
+                updated_tracked: &updated_tracked,
+                pending_tasks: &pending_tasks,
+                suppressed_paths: &suppressed,
+                changed_or_reloaded,
+            };
+            evaluate_reconcile_followup_with_tracker(
+                &mut tracker,
+                &followup_input,
+                |p| Path::new(p).is_dir(),
+            )
+        };
         GortexService::set_reconcile_followup_needed(still_needs_followup);
 
         refresh_watch_enforcer_snapshots(&config_clone, &GortexService::get_project_registry_path());
@@ -1878,11 +2085,65 @@ pub async fn reconcile_tracks_once() -> bool {
             *lock = Some(store_db_stat_sig(&install_clone));
         }
 
-        (changed_ui, need_save, need_reload)
+        (changed_ui, need_save, need_reload, untrack_dispatches)
     })
     .await;
 
-    if let Ok((changed_ui, need_save, need_reload)) = probe_res {
+    drop(guard);
+
+    if let Ok((mut changed_ui, need_save, need_reload, untrack_dispatches)) = probe_res {
+        for dispatch in untrack_dispatches {
+            match dispatch {
+                UntrackPatrolDispatch::StartPurge {
+                    clean_path,
+                    started_for_cleanup,
+                } => {
+                    tokio::spawn(async move {
+                        GortexService::execute_untrack_purge_command(
+                            &clean_path,
+                            started_for_cleanup,
+                        )
+                        .await;
+                    });
+                }
+                UntrackPatrolDispatch::RetryStoreForget {
+                    clean_path,
+                    forget_target,
+                } => {
+                    tokio::spawn(async move {
+                        GortexService::retry_untrack_store_forget(&clean_path, &forget_target)
+                            .await;
+                    });
+                }
+                UntrackPatrolDispatch::FinalizeSuccess {
+                    clean_path,
+                    target_keys,
+                    started_for_cleanup,
+                } => {
+                    GortexService::finalize_untrack_project_success(
+                        &clean_path,
+                        &target_keys,
+                        started_for_cleanup,
+                    )
+                    .await;
+                    changed_ui = true;
+                }
+                UntrackPatrolDispatch::Fail {
+                    clean_path,
+                    error,
+                    started_for_cleanup,
+                } => {
+                    GortexService::finish_untrack_project_failed(
+                        &clean_path,
+                        &error,
+                        started_for_cleanup,
+                    )
+                    .await;
+                    changed_ui = true;
+                }
+            }
+        }
+
         if need_save {
             GortexService::sync_app_config_handle_from_disk().await;
         }
@@ -2064,6 +2325,9 @@ pub fn start_gortex_watch_enforcer() {
                 let lock = LAST_STORE_DB_MOD.lock().unwrap_or_else(|e| e.into_inner());
                 *lock != Some(cur_db_sig)
             };
+            if probe_changed || db_changed || config_changed_externally {
+                clear_settled_steady_diffs();
+            }
             let due_periodic_reconcile =
                 active_work && last_full_reconcile.elapsed() >= Duration::from_secs(2);
             if probe_changed || due_periodic_reconcile || db_changed || config_changed_externally {

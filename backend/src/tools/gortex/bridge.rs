@@ -1918,13 +1918,36 @@ fn read_json_line<R: BufRead>(reader: &mut R) -> Result<String, String> {
     Ok(line.trim_end_matches(['\r', '\n']).to_string())
 }
 
+fn is_fatal_socket_path_error(msg: &str) -> bool {
+    msg.contains("无效的 AF_UNIX socket 路径长度") || msg.contains("daemon socket path empty")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum DialMcpError {
+    Transient(String),
+    Fatal(String),
+}
+
+impl DialMcpError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Transient(m) | Self::Fatal(m) => m,
+        }
+    }
+}
+
 pub fn query_daemon_probe_outcome(socket_path: &Path) -> DaemonProbeOutcome {
     if socket_path.as_os_str().is_empty() {
         return DaemonProbeOutcome::TransientNotReady("daemon socket path empty".to_string());
     }
     let sock = match DaemonSocket::connect(socket_path, Some(Duration::from_secs(3))) {
         Ok(s) => Arc::new(s),
-        Err(e) => return DaemonProbeOutcome::TransientNotReady(e),
+        Err(e) => {
+            if is_fatal_socket_path_error(&e) {
+                return DaemonProbeOutcome::ProtocolError(e);
+            }
+            return DaemonProbeOutcome::TransientNotReady(e);
+        }
     };
     let handshake = json!({
         "version": 1,
@@ -1985,12 +2008,35 @@ pub fn query_daemon_probe(socket_path: &Path) -> Result<DaemonProbeResult, Strin
     }
 }
 
-fn dial_mcp_session(
+pub(super) fn classify_dial_mcp_handshake_ack(ack_line: &str) -> Result<String, DialMcpError> {
+    let ack: DaemonHandshakeAck = serde_json::from_str(ack_line)
+        .map_err(|e| DialMcpError::Fatal(format!("解析 mcp ack 失败: {}", e)))?;
+    if !ack.ok {
+        return Err(DialMcpError::Fatal(format!(
+            "daemon mcp handshake rejected ({}): {}",
+            ack.error_code, ack.error_msg
+        )));
+    }
+    Ok(ack.session_id)
+}
+
+fn dial_mcp_session_classified(
     socket_path: &Path,
     client_name: &str,
     logical_session_id: &str,
-) -> Result<(Arc<DaemonSocket>, BufReader<SocketReader>), String> {
-    let sock = Arc::new(DaemonSocket::connect(socket_path, Some(Duration::from_secs(5)))?);
+) -> Result<(Arc<DaemonSocket>, BufReader<SocketReader>), DialMcpError> {
+    if socket_path.as_os_str().is_empty() {
+        return Err(DialMcpError::Fatal("daemon socket 路径为空".to_string()));
+    }
+    let sock = match DaemonSocket::connect(socket_path, Some(Duration::from_secs(5))) {
+        Ok(s) => Arc::new(s),
+        Err(e) => {
+            if is_fatal_socket_path_error(&e) {
+                return Err(DialMcpError::Fatal(e));
+            }
+            return Err(DialMcpError::Transient(e));
+        }
+    };
     let handshake = json!({
         "version": 1,
         "mode": "mcp",
@@ -1999,23 +2045,25 @@ fn dial_mcp_session(
         "pid": std::process::id(),
         "logical_session_id": logical_session_id,
     });
-    write_json_line(&sock, &handshake)?;
+    write_json_line(&sock, &handshake).map_err(DialMcpError::Transient)?;
 
     let mut reader = BufReader::new(SocketReader::new(Arc::clone(&sock)));
-    let ack_line = read_json_line(&mut reader)?;
-    let ack: DaemonHandshakeAck =
-        serde_json::from_str(&ack_line).map_err(|e| format!("解析 mcp ack 失败: {}", e))?;
-    if !ack.ok {
-        return Err(format!(
-            "daemon mcp handshake rejected ({}): {}",
-            ack.error_code, ack.error_msg
-        ));
-    }
+    let ack_line = read_json_line(&mut reader).map_err(DialMcpError::Transient)?;
+    let _session_id = classify_dial_mcp_handshake_ack(&ack_line)?;
 
     // Clear initial handshake timeouts so idle streaming sessions never time out on blocking reads.
     sock.clear_timeouts();
-    let _ = &ack.session_id;
     Ok((sock, reader))
+}
+
+#[allow(dead_code)]
+fn dial_mcp_session(
+    socket_path: &Path,
+    client_name: &str,
+    logical_session_id: &str,
+) -> Result<(Arc<DaemonSocket>, BufReader<SocketReader>), String> {
+    dial_mcp_session_classified(socket_path, client_name, logical_session_id)
+        .map_err(DialMcpError::into_message)
 }
 
 fn bridge_env_path(runtime: &BridgeRuntimePaths, key: &str) -> Option<PathBuf> {
@@ -2108,10 +2156,14 @@ fn try_spawn_bridge_daemon_if_needed(
     runtime: &BridgeRuntimePaths,
 ) -> Result<BridgeDaemonSpawnOutcome, String> {
     let _lock = GortexService::acquire_daemon_start_lock(&runtime.install_root);
-    if !runtime.socket_path.as_os_str().is_empty()
-        && query_daemon_probe(&runtime.socket_path).is_ok()
-    {
-        return Ok(BridgeDaemonSpawnOutcome::Ready);
+    if !runtime.socket_path.as_os_str().is_empty() {
+        match query_daemon_probe_outcome(&runtime.socket_path) {
+            DaemonProbeOutcome::Ready(_) => return Ok(BridgeDaemonSpawnOutcome::Ready),
+            DaemonProbeOutcome::ProtocolError(e) => {
+                return Err(format!("Gortex daemon 探针异常: {}", e));
+            }
+            DaemonProbeOutcome::TransientNotReady(_) => {}
+        }
     }
     if bridge_daemon_is_actively_initializing(runtime) {
         return Ok(BridgeDaemonSpawnOutcome::AlreadyActive);
@@ -2121,10 +2173,14 @@ fn try_spawn_bridge_daemon_if_needed(
             &runtime.install_root,
             Duration::from_millis(1200),
         );
-        if !runtime.socket_path.as_os_str().is_empty()
-            && query_daemon_probe(&runtime.socket_path).is_ok()
-        {
-            return Ok(BridgeDaemonSpawnOutcome::Ready);
+        if !runtime.socket_path.as_os_str().is_empty() {
+            match query_daemon_probe_outcome(&runtime.socket_path) {
+                DaemonProbeOutcome::Ready(_) => return Ok(BridgeDaemonSpawnOutcome::Ready),
+                DaemonProbeOutcome::ProtocolError(e) => {
+                    return Err(format!("Gortex daemon 探针异常: {}", e));
+                }
+                DaemonProbeOutcome::TransientNotReady(_) => {}
+            }
         }
         if bridge_daemon_is_actively_initializing(runtime)
             || !GortexService::find_live_gortex_daemon_pids(&runtime.install_root).is_empty()
@@ -2190,10 +2246,14 @@ fn ensure_daemon_ready_for_bridge(
     if abort_flag.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false) {
         return Err("MCP 客户端已断开连接，终止等待 daemon 启动".to_string());
     }
-    if !runtime.socket_path.as_os_str().is_empty()
-        && query_daemon_probe(&runtime.socket_path).is_ok()
-    {
-        return Ok(());
+    if !runtime.socket_path.as_os_str().is_empty() {
+        match query_daemon_probe_outcome(&runtime.socket_path) {
+            DaemonProbeOutcome::Ready(_) => return Ok(()),
+            DaemonProbeOutcome::ProtocolError(e) => {
+                return Err(format!("Gortex daemon 探针异常: {}", e));
+            }
+            DaemonProbeOutcome::TransientNotReady(_) => {}
+        }
     }
 
     for sub in ["config", "data", "cache", "run"] {
@@ -2232,6 +2292,9 @@ fn ensure_daemon_ready_for_bridge(
                     last_err = e;
                 }
                 DaemonProbeOutcome::ProtocolError(e) => {
+                    if is_fatal_socket_path_error(&e) {
+                        return Err(format!("Gortex daemon 探针路径无效: {}", e));
+                    }
                     consecutive_protocol_errors = consecutive_protocol_errors.saturating_add(1);
                     last_err = e.clone();
                     if consecutive_protocol_errors >= 3 {
@@ -2249,7 +2312,17 @@ fn ensure_daemon_ready_for_bridge(
             BridgeDaemonInitState::Failed(err) => {
                 return Err(format!("Gortex daemon 启动失败: {}", err));
             }
-            BridgeDaemonInitState::Serving => {}
+            BridgeDaemonInitState::Serving => {
+                if runtime.socket_path.as_os_str().is_empty() {
+                    return Ok(());
+                }
+                if Instant::now() >= non_init_deadline {
+                    return Err(format!(
+                        "Gortex daemon 状态为 serving 但控制探针不可达: {}",
+                        last_err
+                    ));
+                }
+            }
             BridgeDaemonInitState::InactiveOrDeadPid => {
                 let live_daemon_alive =
                     !GortexService::find_live_gortex_daemon_pids(&runtime.install_root).is_empty();
@@ -2302,8 +2375,10 @@ fn ensure_daemon_and_dial_mcp(
     if abort_flag.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false) {
         return Err("MCP 客户端已断开连接".to_string());
     }
-    if let Ok(conn) = dial_mcp_session(&runtime.socket_path, client_name, logical_session_id) {
-        return Ok(conn);
+    match dial_mcp_session_classified(&runtime.socket_path, client_name, logical_session_id) {
+        Ok(conn) => return Ok(conn),
+        Err(DialMcpError::Fatal(e)) => return Err(e),
+        Err(DialMcpError::Transient(_)) => {}
     }
 
     ensure_daemon_ready_for_bridge(exe_path, runtime, Duration::from_secs(45), abort_flag)?;
@@ -2314,9 +2389,10 @@ fn ensure_daemon_and_dial_mcp(
         if abort_flag.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false) {
             return Err("MCP 客户端已断开连接".to_string());
         }
-        match dial_mcp_session(&runtime.socket_path, client_name, logical_session_id) {
+        match dial_mcp_session_classified(&runtime.socket_path, client_name, logical_session_id) {
             Ok(conn) => return Ok(conn),
-            Err(e) => last_err = e,
+            Err(DialMcpError::Fatal(e)) => return Err(e),
+            Err(DialMcpError::Transient(e)) => last_err = e,
         }
         if matches!(
             inspect_bridge_daemon_init_state(runtime),

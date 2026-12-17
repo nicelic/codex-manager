@@ -105,6 +105,14 @@ pub fn move_staging_dir_into(staging_dir: &Path, target_dir: &Path) -> Result<()
     }
 }
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GithubReleaseAsset {
     pub name: String,
@@ -122,7 +130,7 @@ pub struct GithubRelease {
     pub prerelease: Option<bool>,
     #[serde(default)]
     pub body: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub assets: Vec<GithubReleaseAsset>,
 }
 
@@ -411,5 +419,15 @@ mod checksum_tests {
         assert!(!temp_root.exists(), "temp root must be removed after g2 finishes");
 
         let _ = std::fs::remove_dir_all(&host_dir);
+    }
+
+    #[test]
+    fn github_release_accepts_null_assets() {
+        let rel: super::GithubRelease = serde_json::from_str(
+            r#"{"tag_name":"v1.0.0","name":null,"published_at":null,"prerelease":null,"body":null,"assets":null}"#,
+        )
+        .expect("null assets field in GithubRelease must deserialize as empty Vec");
+        assert_eq!(rel.tag_name, "v1.0.0");
+        assert!(rel.assets.is_empty());
     }
 }

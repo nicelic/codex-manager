@@ -507,7 +507,11 @@ function isGortexProjectRowIndexing(proj) {
     proj.status !== 'ready' &&
     proj.status !== 'degraded' &&
     proj.status !== 'empty' &&
-    proj.status !== 'stopped'
+    proj.status !== 'stopped' &&
+    proj.status !== 'failed' &&
+    proj.status !== 'collision' &&
+    proj.status !== 'missing' &&
+    proj.status !== 'unknown'
   )
 }
 
@@ -3223,16 +3227,20 @@ onBeforeUnmount(() => {
                     <span v-else class="project-tag untracked">未 track</span>
                     <span v-if="proj.in_daemon && proj.in_config === false" class="project-tag warning">仅数据库残留</span>
                     <span v-if="proj.is_external" class="project-tag external">外部接入</span>
-                    <span v-if="isGortexProjectTracking(proj.path) && proj.status !== 'ready' && proj.status !== 'degraded' && proj.status !== 'empty' && proj.status !== 'stopped'" class="project-tag indexing">建图中{{ rotatingDots }}</span>
+                    <span v-if="isGortexProjectTracking(proj.path) && proj.status !== 'ready' && proj.status !== 'degraded' && proj.status !== 'empty' && proj.status !== 'stopped' && proj.status !== 'failed' && proj.status !== 'collision' && proj.status !== 'missing' && proj.status !== 'unknown'" class="project-tag indexing">建图中{{ rotatingDots }}</span>
                     <span v-else-if="proj.status === 'ready'" class="project-tag ready">已就绪{{ proj.nodes ? (proj.nodes >= 1000 ? ` · ${(proj.nodes / 10000).toFixed(1)}万节点` : ` · ${proj.nodes}节点`) : '' }}</span>
                     <span v-else-if="proj.status === 'indexing'" class="project-tag indexing">建图中{{ rotatingDots }}</span>
+                    <span v-else-if="proj.status === 'identity_pending'" class="project-tag starting">识别仓库中{{ rotatingDots }}</span>
                     <span v-else-if="proj.status === 'starting'" class="project-tag starting">等待 daemon 就绪{{ rotatingDots }}</span>
+                    <span v-else-if="proj.status === 'failed'" class="project-tag error">建图失败</span>
+                    <span v-else-if="proj.status === 'collision'" class="project-tag error">前缀冲突</span>
                     <span v-else-if="proj.status === 'missing'" class="project-tag error">路径丢失</span>
                     <span v-else-if="proj.status === 'degraded'" class="project-tag warning">已降级</span>
+                    <span v-else-if="proj.status === 'unknown'" class="project-tag warning">状态未知</span>
                     <span v-else-if="proj.status === 'stopped'" class="project-tag stopped">Daemon 已停止</span>
                     <span v-else-if="proj.status === 'empty'" class="project-tag warning">空图谱</span>
                     <span v-else-if="proj.status === 'unindexed'" class="project-tag warning">未索引</span>
-                    <span v-else class="project-tag ready">已就绪</span>
+                    <span v-else class="project-tag warning">{{ proj.status || '未知状态' }}</span>
                     <span v-if="proj.project_mcp_complete" class="project-tag ready">项目 MCP ({{ (proj.project_mcp_agents || []).length }})</span>
                     <span v-else-if="proj.project_mcp_configured" class="project-tag warning">项目 MCP 残缺 ({{ (proj.project_mcp_agents || []).length }})</span>
                     <span v-else-if="proj.tracked !== false && proj.project_mcp_enabled" class="project-tag untracked">项目 MCP 待补齐</span>

@@ -41,7 +41,6 @@ const GORTEX_REPO: &str = "zzet/gortex";
 const GORTEX_EXECUTABLE_NAME: &str = "gortex.exe";
 const GORTEX_WINDOWS_ASSET_NAME: &str = "gortex_windows_amd64.zip";
 const GORTEX_PROCESS_STOP_TIMEOUT: Duration = Duration::from_secs(15);
-const GORTEX_UNTRACK_TIMEOUT: Duration = Duration::from_secs(600);
 const GORTEX_QUERY_TIMEOUT: Duration = Duration::from_secs(4);
 const GORTEX_DIAGNOSTICS_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -69,7 +68,307 @@ static ACTIVE_TRACK_CLI_COUNT: AtomicUsize = AtomicUsize::new(0);
 static ACTIVE_MANAGED_CLI_PIDS: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
 static DAEMON_MONITOR_GENERATION: AtomicU64 = AtomicU64::new(0);
 static TRACK_CANCEL_GENERATION: AtomicU64 = AtomicU64::new(0);
+static DAEMON_STOP_GENERATION: AtomicU64 = AtomicU64::new(0);
 static DAEMON_STARTUP_GRACE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static UNTRACK_WORKFLOW_STATES: OnceLock<Mutex<HashMap<String, UntrackWorkflowState>>> =
+    OnceLock::new();
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum UntrackWorkflowStage {
+    WaitingDaemonReady {
+        started_for_cleanup: bool,
+    },
+    WaitingNotIndexing {
+        started_for_cleanup: bool,
+    },
+    PurgingInFlight,
+    VerifyingPurge {
+        primary_target: String,
+        target_keys: Vec<String>,
+        started_for_cleanup: bool,
+        offline_config_only: bool,
+        config_locked_ticks: u8,
+        store_protocol_err_ticks: u8,
+        store_residual_ticks: u8,
+        reforget_attempted: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct UntrackWorkflowState {
+    pub clean_path: String,
+    pub stage: UntrackWorkflowStage,
+    pub pre_keys: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum UntrackPatrolAction {
+    None,
+    StartPurge {
+        started_for_cleanup: bool,
+    },
+    RetryStoreForget {
+        forget_target: String,
+    },
+    FinalizeSuccess {
+        target_keys: Vec<String>,
+        started_for_cleanup: bool,
+    },
+    Fail {
+        error: String,
+        started_for_cleanup: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum UntrackPatrolDispatch {
+    StartPurge {
+        clean_path: String,
+        started_for_cleanup: bool,
+    },
+    RetryStoreForget {
+        clean_path: String,
+        forget_target: String,
+    },
+    FinalizeSuccess {
+        clean_path: String,
+        target_keys: Vec<String>,
+        started_for_cleanup: bool,
+    },
+    Fail {
+        clean_path: String,
+        error: String,
+        started_for_cleanup: bool,
+    },
+}
+
+pub(super) struct UntrackPatrolSnapshot<'a> {
+    pub daemon_projs: &'a [GortexProjectInfo],
+    pub config_paths: &'a [String],
+    pub store_repos: &'a [GortexStoreRepoEntry],
+    pub store_available: bool,
+    pub store_err_is_protocol: bool,
+    pub store_err_msg: Option<&'a str>,
+    pub daemon_alive: bool,
+    pub daemon_starting: bool,
+    pub any_process_alive: bool,
+}
+
+fn untrack_workflow_states() -> &'static Mutex<HashMap<String, UntrackWorkflowState>> {
+    UNTRACK_WORKFLOW_STATES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(super) fn evaluate_untrack_patrol_step(
+    state: &mut UntrackWorkflowState,
+    snapshot: &UntrackPatrolSnapshot<'_>,
+) -> UntrackPatrolAction {
+    let daemon_projs = snapshot.daemon_projs;
+    let config_paths = snapshot.config_paths;
+    let store_repos = snapshot.store_repos;
+    let store_available = snapshot.store_available;
+    let store_err_is_protocol = snapshot.store_err_is_protocol;
+    let store_err_msg = snapshot.store_err_msg;
+    let daemon_alive = snapshot.daemon_alive;
+    let daemon_starting = snapshot.daemon_starting;
+    let any_process_alive = snapshot.any_process_alive;
+    let target_is_indexing = |keys: &[String]| {
+        daemon_projs.iter().any(|p| {
+            path_matches_any_key(&p.path, keys)
+                && matches!(p.status.as_str(), "indexing" | "identity_pending")
+        })
+    };
+
+    match &mut state.stage {
+        UntrackWorkflowStage::WaitingDaemonReady {
+            started_for_cleanup,
+        } => {
+            let started = *started_for_cleanup;
+            if daemon_alive {
+                if target_is_indexing(&state.pre_keys) {
+                    state.stage = UntrackWorkflowStage::WaitingNotIndexing {
+                        started_for_cleanup: started,
+                    };
+                    UntrackPatrolAction::None
+                } else {
+                    state.stage = UntrackWorkflowStage::PurgingInFlight;
+                    UntrackPatrolAction::StartPurge {
+                        started_for_cleanup: started,
+                    }
+                }
+            } else if daemon_starting {
+                UntrackPatrolAction::None
+            } else if any_process_alive {
+                UntrackPatrolAction::Fail {
+                    error: "检测到 Gortex 进程异常未响应，无法彻底清理数据库图谱；请先点击“重置接管”恢复服务后再执行 untrack。".to_string(),
+                    started_for_cleanup: started,
+                }
+            } else {
+                UntrackPatrolAction::Fail {
+                    error: "Gortex daemon 在启动初始化期间断开，请重试或执行“重置接管”。".to_string(),
+                    started_for_cleanup: started,
+                }
+            }
+        }
+        UntrackWorkflowStage::WaitingNotIndexing {
+            started_for_cleanup,
+        } => {
+            let started = *started_for_cleanup;
+            if !daemon_alive {
+                if daemon_starting {
+                    state.stage = UntrackWorkflowStage::WaitingDaemonReady {
+                        started_for_cleanup: started,
+                    };
+                    UntrackPatrolAction::None
+                } else {
+                    UntrackPatrolAction::Fail {
+                        error: "Gortex daemon 在清理前断开连接，请重试或执行“重置接管”。".to_string(),
+                        started_for_cleanup: started,
+                    }
+                }
+            } else if target_is_indexing(&state.pre_keys) {
+                UntrackPatrolAction::None
+            } else {
+                state.stage = UntrackWorkflowStage::PurgingInFlight;
+                UntrackPatrolAction::StartPurge {
+                    started_for_cleanup: started,
+                }
+            }
+        }
+        UntrackWorkflowStage::PurgingInFlight => UntrackPatrolAction::None,
+        UntrackWorkflowStage::VerifyingPurge {
+            primary_target: _,
+            target_keys,
+            started_for_cleanup,
+            offline_config_only,
+            config_locked_ticks,
+            store_protocol_err_ticks,
+            store_residual_ticks,
+            reforget_attempted,
+        } => {
+            let started = *started_for_cleanup;
+            if *offline_config_only {
+                let still_in_config = config_paths
+                    .iter()
+                    .any(|p| path_matches_any_key(p, target_keys));
+                if still_in_config {
+                    *config_locked_ticks = config_locked_ticks.saturating_add(1);
+                    if *config_locked_ticks >= 5 {
+                        return UntrackPatrolAction::Fail {
+                            error: "彻底 untrack 未完成：Gortex config.yaml 仍保留该项目记录（可能受 projects 配置锁定），本地记录未移除。".to_string(),
+                            started_for_cleanup: started,
+                        };
+                    }
+                    return UntrackPatrolAction::None;
+                }
+                if !store_available && store_err_is_protocol {
+                    *store_protocol_err_ticks = store_protocol_err_ticks.saturating_add(1);
+                    if *store_protocol_err_ticks >= 3 {
+                        return UntrackPatrolAction::Fail {
+                            error: format!(
+                                "无法解析 Gortex store 数据库响应，无法确认清理结果: {}",
+                                store_err_msg.unwrap_or("unknown")
+                            ),
+                            started_for_cleanup: started,
+                        };
+                    }
+                    return UntrackPatrolAction::None;
+                }
+                if store_available
+                    && store_repos
+                        .iter()
+                        .any(|r| path_matches_any_key(&r.path, target_keys))
+                {
+                    return UntrackPatrolAction::Fail {
+                        error: "受管 store 数据库仍存在该项目残留，请先启动或重置 Gortex daemon 后重试 untrack。".to_string(),
+                        started_for_cleanup: started,
+                    };
+                }
+                return UntrackPatrolAction::FinalizeSuccess {
+                    target_keys: target_keys.clone(),
+                    started_for_cleanup: started,
+                };
+            }
+
+            if !daemon_alive {
+                if daemon_starting {
+                    return UntrackPatrolAction::None;
+                }
+                return UntrackPatrolAction::Fail {
+                    error: "Gortex daemon 在清理验证期间断开，无法确认数据库图谱已清理。".to_string(),
+                    started_for_cleanup: started,
+                };
+            }
+
+            let still_in_daemon = daemon_projs
+                .iter()
+                .any(|p| path_matches_any_key(&p.path, target_keys));
+            let still_in_config = config_paths
+                .iter()
+                .any(|p| path_matches_any_key(p, target_keys));
+
+            if still_in_config && !still_in_daemon {
+                *config_locked_ticks = config_locked_ticks.saturating_add(1);
+                if *config_locked_ticks >= 5 {
+                    return UntrackPatrolAction::Fail {
+                        error: "彻底 untrack 未完成：Gortex config.yaml 仍保留该项目记录（可能受 projects 配置锁定），本地记录未移除。".to_string(),
+                        started_for_cleanup: started,
+                    };
+                }
+            } else {
+                *config_locked_ticks = 0;
+            }
+
+            if still_in_daemon || still_in_config {
+                return UntrackPatrolAction::None;
+            }
+
+            if store_available {
+                if let Some(residual) = store_repos
+                    .iter()
+                    .find(|r| path_matches_any_key(&r.path, target_keys))
+                {
+                    *store_residual_ticks = store_residual_ticks.saturating_add(1);
+                    if *store_residual_ticks >= 5 && !*reforget_attempted {
+                        *reforget_attempted = true;
+                        let target = clean_path_str(&residual.path);
+                        return UntrackPatrolAction::RetryStoreForget {
+                            forget_target: if target.is_empty() {
+                                residual.path.clone()
+                            } else {
+                                target
+                            },
+                        };
+                    }
+                    if *reforget_attempted && *store_residual_ticks >= 10 {
+                        return UntrackPatrolAction::Fail {
+                            error: "彻底 untrack 未完成：Gortex daemon 与配置已移除，但 store 数据库仍保留该项目记录，请重试或执行“重置接管”。".to_string(),
+                            started_for_cleanup: started,
+                        };
+                    }
+                    return UntrackPatrolAction::None;
+                }
+                return UntrackPatrolAction::FinalizeSuccess {
+                    target_keys: target_keys.clone(),
+                    started_for_cleanup: started,
+                };
+            }
+
+            if store_err_is_protocol {
+                *store_protocol_err_ticks = store_protocol_err_ticks.saturating_add(1);
+                if *store_protocol_err_ticks >= 3 {
+                    return UntrackPatrolAction::Fail {
+                        error: format!(
+                            "无法解析 Gortex store 数据库响应，终止 untrack 验证: {}",
+                            store_err_msg.unwrap_or("unknown")
+                        ),
+                        started_for_cleanup: started,
+                    };
+                }
+            }
+            UntrackPatrolAction::None
+        }
+    }
+}
 
 const TRACK_PREPARING_DAEMON_SHIELD_GRACE: Duration = Duration::from_secs(15);
 const TRACK_FINALIZING_SHIELD_GRACE: Duration = Duration::from_secs(15);
@@ -198,13 +497,84 @@ where
 
 pub(super) fn normalize_probe_repo_status(state: &str) -> &'static str {
     match state.trim().to_ascii_lowercase().as_str() {
-        "" | "indexing" | "loading" | "uninitialized" => "indexing",
-        "unloaded" | "unindexed" => "unindexed",
+        "indexing" | "loading" | "uninitialized" => "indexing",
+        "identity_pending" => "identity_pending",
+        "" | "unloaded" | "unindexed" => "unindexed",
+        "ready" => "ready",
+        "failed" => "failed",
+        "prefix_collision" | "collision" => "collision",
         "missing" => "missing",
         "degraded" => "degraded",
         "empty" => "empty",
         "stopped" => "stopped",
-        _ => "ready",
+        _ => "unknown",
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoreQueryError {
+    Transient(String),
+    Protocol(String),
+}
+
+impl StoreQueryError {
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Transient(m) | Self::Protocol(m) => m.as_str(),
+        }
+    }
+
+    pub fn into_message(self) -> String {
+        match self {
+            Self::Transient(m) | Self::Protocol(m) => m,
+        }
+    }
+}
+
+pub(super) fn classify_store_repos_cli_output(
+    ok: bool,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> Result<Vec<GortexStoreRepoEntry>, StoreQueryError> {
+    if !ok {
+        let err = String::from_utf8_lossy(stderr).trim().to_string();
+        let out = String::from_utf8_lossy(stdout).trim().to_string();
+        let msg = if err.is_empty() { out } else { err };
+        let lower = msg.to_ascii_lowercase();
+        if lower.contains("unknown command")
+            || lower.contains("unknown flag")
+            || lower.contains("unknown shorthand flag")
+            || lower.contains("corrupt")
+            || lower.contains("malformed")
+        {
+            return Err(StoreQueryError::Protocol(msg));
+        }
+        return Err(StoreQueryError::Transient(msg));
+    }
+    serde_json::from_slice::<Option<Vec<GortexStoreRepoEntry>>>(stdout)
+        .map(|opt| opt.unwrap_or_default())
+        .map_err(|e| StoreQueryError::Protocol(format!("解析 gortex repos JSON 失败: {}", e)))
+}
+
+pub(super) fn resolve_daemon_status_json_parse_failure(
+    probe_outcome: DaemonProbeOutcome,
+) -> (Vec<GortexProjectInfo>, String, bool) {
+    match probe_outcome {
+        DaemonProbeOutcome::Ready(probe) => {
+            let projects = GortexService::project_infos_from_probe(probe);
+            let health = if projects
+                .iter()
+                .any(|p| matches!(p.status.as_str(), "indexing" | "identity_pending"))
+            {
+                "indexing".to_string()
+            } else {
+                "serving".to_string()
+            };
+            (projects, health, true)
+        }
+        DaemonProbeOutcome::TransientNotReady(_) | DaemonProbeOutcome::ProtocolError(_) => {
+            (Vec::new(), "degraded".to_string(), false)
+        }
     }
 }
 
@@ -1179,10 +1549,10 @@ impl GortexService {
         projects
     }
 
-    pub fn query_gortex_store_repos(
+    pub(super) fn query_gortex_store_repos_classified(
         executable: &Path,
         backend_path: Option<&Path>,
-    ) -> Result<Vec<GortexStoreRepoEntry>, String> {
+    ) -> Result<Vec<GortexStoreRepoEntry>, StoreQueryError> {
         let env_vars = Self::get_managed_env_vars(executable);
         let backend_str = backend_path.map(|p| p.to_string_lossy().to_string());
         let out = if let Some(ref bp) = backend_str {
@@ -1191,23 +1561,26 @@ impl GortexService {
                 &["repos", "--json", "--backend-path", bp.as_str()],
                 &env_vars,
                 GORTEX_QUERY_TIMEOUT,
-            )?
+            )
+            .map_err(StoreQueryError::Transient)?
         } else {
             run_command_capture_timeout(
                 executable,
                 &["repos", "--json"],
                 &env_vars,
                 GORTEX_QUERY_TIMEOUT,
-            )?
+            )
+            .map_err(StoreQueryError::Transient)?
         };
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            return Err(if err.is_empty() { stdout } else { err });
-        }
-        serde_json::from_slice::<Option<Vec<GortexStoreRepoEntry>>>(&out.stdout)
-            .map(|opt| opt.unwrap_or_default())
-            .map_err(|e| format!("解析 gortex repos JSON 失败: {}", e))
+        classify_store_repos_cli_output(out.status.success(), &out.stdout, &out.stderr)
+    }
+
+    pub fn query_gortex_store_repos(
+        executable: &Path,
+        backend_path: Option<&Path>,
+    ) -> Result<Vec<GortexStoreRepoEntry>, String> {
+        Self::query_gortex_store_repos_classified(executable, backend_path)
+            .map_err(StoreQueryError::into_message)
     }
 
     pub fn query_gortex_repo_families(executable: &Path) -> Result<Vec<GortexRepoFamily>, String> {
@@ -1329,8 +1702,13 @@ impl GortexService {
                         }
                     }
                 } else {
-                    daemon_active = true;
-                    daemon_health = "serving".to_string();
+                    let (fallback_projs, fallback_health, fallback_active) =
+                        resolve_daemon_status_json_parse_failure(Self::query_daemon_probe_status(
+                            &Self::get_install_dir(),
+                        ));
+                    projects = fallback_projs;
+                    daemon_health = fallback_health;
+                    daemon_active = fallback_active;
                 }
             }
             Ok(out) => {
@@ -1378,23 +1756,36 @@ impl GortexService {
                 }
             }
             Err(_) => {
-                // 超时回退：若进程仍活着或 socket probe 可达，保留上一次有效列表防止 UI 闪烁或空白
+                // 超时回退：若进程仍活着或 socket probe 可达，保留上一次有效列表或 probe 结果，禁止双方均失败时假报 serving/indexing
                 let install_root = Self::get_install_dir();
-                let (proc_running, proc_starting, pid_opt, _) = Self::get_daemon_detailed_status();
+                let (proc_running, proc_starting, pid_opt, phase_opt) =
+                    Self::get_daemon_detailed_status();
                 if proc_running || proc_starting {
                     resolved_pid = pid_opt;
+                    let mut used_prev = false;
                     if let Some((prev_list, _, _, _)) = prev_snapshot {
                         if !prev_list.is_empty() {
                             projects = prev_list;
+                            used_prev = true;
                         }
                     }
-                    if projects.is_empty() {
+                    let mut probe_ready = false;
+                    if !used_prev {
                         if let Some(probe) = Self::query_daemon_probe_fast(&install_root) {
                             projects = Self::project_infos_from_probe(probe);
+                            probe_ready = true;
                         }
                     }
-                    daemon_active = proc_running;
-                    daemon_health = "indexing".to_string();
+                    if proc_starting {
+                        daemon_active = false;
+                        daemon_health = phase_opt.unwrap_or_else(|| "starting".to_string());
+                    } else if used_prev || probe_ready {
+                        daemon_active = true;
+                        daemon_health = "indexing".to_string();
+                    } else {
+                        daemon_active = false;
+                        daemon_health = "degraded".to_string();
+                    }
                 } else {
                     daemon_health = "stopped".to_string();
                     daemon_active = false;
@@ -2158,7 +2549,15 @@ impl GortexService {
         is_pending_tracking
             && !matches!(
                 proj.status.as_str(),
-                "ready" | "degraded" | "empty" | "stopped" | "starting"
+                "ready"
+                    | "degraded"
+                    | "empty"
+                    | "stopped"
+                    | "starting"
+                    | "failed"
+                    | "collision"
+                    | "missing"
+                    | "unknown"
             )
     }
 
@@ -2703,13 +3102,16 @@ impl GortexService {
         }
 
         if tracked_details.iter().any(|proj| {
-            proj.status == "indexing"
+            (proj.in_daemon && proj.status == "indexing")
+                || (proj.status == "indexing"
+                    && !super::reconcile::is_settled_steady_path(&proj.path))
                 || (running
                     && proj.is_external
                     && proj.tracked
                     && proj.project_dir_exists
                     && !Self::is_untrack_suppressed(&proj.path)
-                    && matches!(proj.status.as_str(), "ready" | "empty"))
+                    && matches!(proj.status.as_str(), "ready" | "empty")
+                    && !super::reconcile::is_settled_steady_path(&proj.path))
         }) {
             Self::set_reconcile_followup_needed(true);
         }
@@ -3318,7 +3720,7 @@ impl GortexService {
         Ok(())
     }
 
-    fn is_any_daemon_process_alive() -> bool {
+    pub(super) fn is_any_daemon_process_alive() -> bool {
         let install_root = Self::get_install_dir();
         let mut unused_scan = None;
         Self::is_any_daemon_process_alive_throttled(&install_root, &mut unused_scan).unwrap_or(false)
@@ -3708,6 +4110,7 @@ impl GortexService {
 
         info!("正在执行 Gortex daemon 强力接管与重置自愈...");
         TRACK_CANCEL_GENERATION.fetch_add(1, Ordering::SeqCst);
+        DAEMON_STOP_GENERATION.fetch_add(1, Ordering::SeqCst);
         {
             let _start_lock = Self::acquire_daemon_start_lock(&install_root);
             Self::cancel_daemon_ready_monitor();
@@ -3769,6 +4172,7 @@ impl GortexService {
 
     pub fn stop_daemon() -> Result<(), String> {
         TRACK_CANCEL_GENERATION.fetch_add(1, Ordering::SeqCst);
+        DAEMON_STOP_GENERATION.fetch_add(1, Ordering::SeqCst);
         Self::cancel_daemon_ready_monitor();
         let exe = Self::get_executable_path();
         if exe.is_file() {
@@ -4963,7 +5367,10 @@ impl GortexService {
             .map(|probe| {
                 probe.tracked_repos.iter().any(|r| {
                     path_matches_any_key(&r.path, &track_keys)
-                        && normalize_probe_repo_status(&r.state) != "unindexed"
+                        && matches!(
+                            normalize_probe_repo_status(&r.state),
+                            "indexing" | "identity_pending" | "ready" | "empty"
+                        )
                 })
             })
             .unwrap_or(false);
@@ -5043,81 +5450,178 @@ impl GortexService {
         (primary, keys)
     }
 
-    async fn wait_until_target_not_indexing(
-        install_root: &Path,
-        exe_str: Option<&str>,
-        target_keys: &[String],
-    ) -> Result<(), String> {
-        loop {
-            if let Some(probe) = Self::query_daemon_probe_fast(install_root) {
-                let still_indexing = probe.tracked_repos.iter().any(|r| {
-                    path_matches_any_key(&r.path, target_keys)
-                        && matches!(
-                            r.state.to_ascii_lowercase().as_str(),
-                            "indexing" | "loading" | "uninitialized"
-                        )
-                });
-                if !still_indexing {
-                    return Ok(());
+    fn expand_untrack_pre_keys(clean_path: &str) -> Vec<String> {
+        let mut pre_keys = vec![clean_path.to_string()];
+        let p = Path::new(clean_path);
+        if p.exists() {
+            if let Ok(canon) = canonicalize_clean(p) {
+                let c = clean_path_str(&canon.to_string_lossy());
+                if !c.is_empty() && !path_list_contains(&pre_keys, &c) {
+                    pre_keys.push(c);
                 }
-            } else if let Some(exe) = exe_str {
-                let (_, proc_starting, _, _) = Self::get_daemon_detailed_status();
-                if proc_starting {
-                    if !Self::is_any_daemon_process_alive() {
-                        return Err(
-                            "Gortex daemon 在启动初始化期间断开，请重试或执行“重置接管”。"
-                                .to_string(),
-                        );
-                    }
-                } else {
-                    Self::clear_tracked_status_cache();
-                    let (projs, _, alive_now, _) = Self::query_daemon_tracked_details(exe);
-                    if !alive_now {
-                        return Err(
-                            "Gortex daemon 在清理前断开连接，请重试或执行“重置接管”。"
-                                .to_string(),
-                        );
-                    }
-                    let is_loading = projs.iter().any(|p| {
-                        path_matches_any_key(&p.path, target_keys) && p.status == "indexing"
-                    });
-                    if !is_loading {
-                        return Ok(());
-                    }
-                }
-            } else {
-                return Ok(());
             }
-            tokio::time::sleep(Duration::from_millis(300)).await;
         }
+        pre_keys
     }
 
-    async fn execute_gortex_untrack_purge(
+    fn set_untrack_workflow_state(clean_path: &str, stage: UntrackWorkflowStage, pre_keys: Vec<String>) {
+        let key = clean_path_str(clean_path).to_ascii_lowercase();
+        if key.is_empty() {
+            return;
+        }
+        let mut lock = untrack_workflow_states()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        lock.insert(
+            key,
+            UntrackWorkflowState {
+                clean_path: clean_path_str(clean_path),
+                stage,
+                pre_keys,
+            },
+        );
+    }
+
+    fn clear_untrack_workflow_state(clean_path: &str) {
+        let mut lock = untrack_workflow_states()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        lock.retain(|_, st| !paths_refer_same(&st.clean_path, clean_path));
+    }
+
+    pub(super) fn has_active_untrack_workflows() -> bool {
+        let lock = untrack_workflow_states()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        !lock.is_empty()
+    }
+
+    pub(super) fn advance_untrack_workflows_in_patrol(
+        pending_tasks: &[GortexPendingTask],
+        snapshot: &UntrackPatrolSnapshot<'_>,
+    ) -> Vec<UntrackPatrolDispatch> {
+        let mut dispatches = Vec::new();
+        let mut to_remove = Vec::new();
+        let mut waiting_msg_updates: Vec<(String, &'static str)> = Vec::new();
+
+        {
+            let mut lock = untrack_workflow_states()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            lock.retain(|_, st| {
+                pending_tasks
+                    .iter()
+                    .any(|t| t.action == "untracking" && paths_refer_same(&t.path, &st.clean_path))
+            });
+
+            for (key, st) in lock.iter_mut() {
+                let prev_waiting_daemon =
+                    matches!(st.stage, UntrackWorkflowStage::WaitingDaemonReady { .. });
+                match evaluate_untrack_patrol_step(st, snapshot) {
+                    UntrackPatrolAction::None => {
+                        if prev_waiting_daemon
+                            && matches!(st.stage, UntrackWorkflowStage::WaitingNotIndexing { .. })
+                        {
+                            waiting_msg_updates.push((
+                                st.clean_path.clone(),
+                                "等待当前建图阶段结束后执行彻底 untrack...",
+                            ));
+                        }
+                    }
+                    UntrackPatrolAction::StartPurge {
+                        started_for_cleanup,
+                    } => {
+                        waiting_msg_updates.push((
+                            st.clean_path.clone(),
+                            "正在执行 Gortex 数据库与配置清理命令...",
+                        ));
+                        dispatches.push(UntrackPatrolDispatch::StartPurge {
+                            clean_path: st.clean_path.clone(),
+                            started_for_cleanup,
+                        });
+                    }
+                    UntrackPatrolAction::RetryStoreForget { forget_target } => {
+                        dispatches.push(UntrackPatrolDispatch::RetryStoreForget {
+                            clean_path: st.clean_path.clone(),
+                            forget_target,
+                        });
+                    }
+                    UntrackPatrolAction::FinalizeSuccess {
+                        target_keys,
+                        started_for_cleanup,
+                    } => {
+                        to_remove.push(key.clone());
+                        dispatches.push(UntrackPatrolDispatch::FinalizeSuccess {
+                            clean_path: st.clean_path.clone(),
+                            target_keys,
+                            started_for_cleanup,
+                        });
+                    }
+                    UntrackPatrolAction::Fail {
+                        error,
+                        started_for_cleanup,
+                    } => {
+                        to_remove.push(key.clone());
+                        dispatches.push(UntrackPatrolDispatch::Fail {
+                            clean_path: st.clean_path.clone(),
+                            error,
+                            started_for_cleanup,
+                        });
+                    }
+                }
+            }
+
+            for k in to_remove {
+                lock.remove(&k);
+            }
+        }
+
+        for (path, msg) in waiting_msg_updates {
+            if Self::is_path_pending_action(&path, "untracking") {
+                Self::upsert_pending_task(&path, "untracking", Some(msg.to_string()));
+            }
+        }
+
+        dispatches
+    }
+
+    async fn run_untrack_cli_forget_chain(
+        clean_path: &str,
         exe: &Path,
-        exe_str: &str,
-        config_path: &Path,
+        daemon_projs: &[GortexProjectInfo],
         primary_target: &str,
         target_keys: &[String],
+        in_config_now: bool,
         daemon_alive: bool,
     ) -> Result<(), String> {
-        if !daemon_alive {
-            let in_config_now = read_gortex_config_repo_paths(config_path)
+        let in_daemon_now = daemon_alive
+            && daemon_projs
                 .iter()
-                .any(|p| path_matches_any_key(p, target_keys));
+                .any(|p| path_matches_any_key(&p.path, target_keys));
+        let stop_gen = DAEMON_STOP_GENERATION.load(Ordering::SeqCst);
+        let cancel_path = clean_path.to_string();
+        let make_cancel = move || {
+            let p = cancel_path.clone();
+            move || {
+                !GortexService::is_path_pending_action(&p, "untracking")
+                    || DAEMON_STOP_GENERATION.load(Ordering::SeqCst) != stop_gen
+            }
+        };
 
+        if !daemon_alive {
             if in_config_now {
-                let (ok, stdout, stderr) = Self::run_gortex_cli_capture(
-                    GORTEX_UNTRACK_TIMEOUT,
+                let (ok, stdout, stderr) = Self::run_gortex_cli_cancellable_capture(
                     exe,
                     &["untrack", primary_target, "--confirm"],
+                    make_cancel(),
                 )
                 .await?;
                 let outcome = match classify_gortex_untrack_cli_output(ok, &stdout, &stderr) {
                     UntrackCliOutcome::UnsupportedFlagOrCmd(_) => {
-                        let (ok2, out2, err2) = Self::run_gortex_cli_capture(
-                            GORTEX_UNTRACK_TIMEOUT,
+                        let (ok2, out2, err2) = Self::run_gortex_cli_cancellable_capture(
                             exe,
                             &["untrack", primary_target],
+                            make_cancel(),
                         )
                         .await?;
                         classify_gortex_untrack_cli_output(ok2, &out2, &err2)
@@ -5136,41 +5640,11 @@ impl GortexService {
                     _ => {}
                 }
             }
-
-            for key in target_keys {
-                let _ = remove_project_from_gortex_config(config_path, key)?;
-            }
-
-            let remaining_config = read_gortex_config_repo_paths(config_path);
-            if remaining_config
-                .iter()
-                .any(|p| path_matches_any_key(p, target_keys))
-            {
-                return Err(
-                    "彻底 untrack 未完成：Gortex config.yaml 中仍保留该项目（可能配置在 projects 节中，需手动移除）"
-                        .to_string(),
-                );
-            }
             return Ok(());
         }
 
-        let install_root = Self::get_install_dir();
-        Self::wait_until_target_not_indexing(&install_root, Some(exe_str), target_keys).await?;
-        Self::clear_tracked_status_cache();
-        let (daemon_projs, _, alive_now, _) = Self::query_daemon_tracked_details(exe_str);
-        if !alive_now {
-            return Err("Gortex daemon 在清理前断开连接，请重试或执行“重置接管”。".to_string());
-        }
-
-        let in_daemon_now = daemon_projs
-            .iter()
-            .any(|p| path_matches_any_key(&p.path, target_keys));
-        let in_config_now = read_gortex_config_repo_paths(config_path)
-            .iter()
-            .any(|p| path_matches_any_key(p, target_keys));
-
         let mut relay_candidates: Vec<String> = Vec::new();
-        for dp in &daemon_projs {
+        for dp in daemon_projs {
             if path_matches_any_key(&dp.path, target_keys) && Path::new(&dp.path).is_dir() {
                 let c = clean_path_str(&dp.path);
                 if !relay_candidates.iter().any(|x| x.eq_ignore_ascii_case(&c)) {
@@ -5178,7 +5652,7 @@ impl GortexService {
                 }
             }
         }
-        for dp in &daemon_projs {
+        for dp in daemon_projs {
             if !path_matches_any_key(&dp.path, target_keys) && Path::new(&dp.path).is_dir() {
                 let c = clean_path_str(&dp.path);
                 if !relay_candidates.iter().any(|x| x.eq_ignore_ascii_case(&c)) {
@@ -5186,7 +5660,7 @@ impl GortexService {
                 }
             }
         }
-        for dp in &daemon_projs {
+        for dp in daemon_projs {
             if path_matches_any_key(&dp.path, target_keys) {
                 let c = clean_path_str(&dp.path);
                 if !relay_candidates.iter().any(|x| x.eq_ignore_ascii_case(&c)) {
@@ -5202,8 +5676,7 @@ impl GortexService {
             let mut last_forget_err: Option<String> = None;
             if (in_daemon_now || need_catalog_probe) && !relay_candidates.is_empty() {
                 for relay in &relay_candidates {
-                    let (ok, stdout, stderr) = Self::run_gortex_cli_capture(
-                        GORTEX_UNTRACK_TIMEOUT,
+                    let (ok, stdout, stderr) = Self::run_gortex_cli_cancellable_capture(
                         exe,
                         &[
                             "repos",
@@ -5215,6 +5688,7 @@ impl GortexService {
                             "--format",
                             "json",
                         ],
+                        make_cancel(),
                     )
                     .await?;
                     match classify_gortex_untrack_cli_output(ok, &stdout, &stderr) {
@@ -5248,28 +5722,28 @@ impl GortexService {
 
             if (in_daemon_now || in_config_now) && !handled_by_forget {
                 let mut outcome = {
-                    let (ok, stdout, stderr) = Self::run_gortex_cli_capture(
-                        GORTEX_UNTRACK_TIMEOUT,
+                    let (ok, stdout, stderr) = Self::run_gortex_cli_cancellable_capture(
                         exe,
                         &["untrack", primary_target, "--confirm", "--format", "json"],
+                        make_cancel(),
                     )
                     .await?;
                     classify_gortex_untrack_cli_output(ok, &stdout, &stderr)
                 };
                 if matches!(outcome, UntrackCliOutcome::UnsupportedFlagOrCmd(_)) {
-                    let (ok, stdout, stderr) = Self::run_gortex_cli_capture(
-                        GORTEX_UNTRACK_TIMEOUT,
+                    let (ok, stdout, stderr) = Self::run_gortex_cli_cancellable_capture(
                         exe,
                         &["untrack", primary_target, "--confirm"],
+                        make_cancel(),
                     )
                     .await?;
                     outcome = classify_gortex_untrack_cli_output(ok, &stdout, &stderr);
                 }
                 if matches!(outcome, UntrackCliOutcome::UnsupportedFlagOrCmd(_)) {
-                    let (ok, stdout, stderr) = Self::run_gortex_cli_capture(
-                        GORTEX_UNTRACK_TIMEOUT,
+                    let (ok, stdout, stderr) = Self::run_gortex_cli_cancellable_capture(
                         exe,
                         &["untrack", primary_target],
+                        make_cancel(),
                     )
                     .await?;
                     outcome = classify_gortex_untrack_cli_output(ok, &stdout, &stderr);
@@ -5307,82 +5781,392 @@ impl GortexService {
                 }
             }
         }
+        Ok(())
+    }
 
-        // Remove any lingering top-level `repos:` entries (e.g. verbatim/case aliases or unindexed entries)
-        let mut config_cleaned = false;
-        for key in target_keys {
-            if remove_project_from_gortex_config(config_path, key)? {
-                config_cleaned = true;
+    pub(super) fn execute_untrack_purge_command(
+        clean_path: &str,
+        mut started_for_cleanup: bool,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+        let clean_path_owned = clean_path.to_string();
+        Box::pin(async move {
+            let clean_path = clean_path_owned.as_str();
+            let pre_keys = Self::expand_untrack_pre_keys(clean_path);
+        let install_root = Self::get_install_dir();
+        let config_path = install_root.join("config").join("gortex").join("config.yaml");
+
+        let Some(exe) = Self::get_managed_executable_path() else {
+            Self::finish_untrack_project_failed(
+                clean_path,
+                "未检测到受管 Gortex，无法继续执行彻底 untrack。",
+                started_for_cleanup,
+            )
+            .await;
+            return;
+        };
+        let exe_str = exe.to_string_lossy().to_string();
+
+        enum PurgeMutateResult {
+            Cancelled,
+            DeferToPatrol(UntrackWorkflowStage),
+            Verify {
+                primary_target: String,
+                target_keys: Vec<String>,
+                daemon_alive: bool,
+                config_cleaned: bool,
+            },
+        }
+
+        let mutate_res: Result<PurgeMutateResult, String> = async {
+            let _op_guard = gortex_lifecycle_lock().lock().await;
+            if !Self::is_path_pending_action(clean_path, "untracking") {
+                Self::clear_untrack_workflow_state(clean_path);
+                return Ok(PurgeMutateResult::Cancelled);
+            }
+            let _pause_guard = pause_reconcile();
+
+            let (proc_running, proc_starting, _, _) = Self::get_daemon_detailed_status();
+            let any_process_running =
+                !Self::find_non_cli_gortex_pids().is_empty() || proc_running || proc_starting;
+            Self::clear_tracked_status_cache();
+            let (mut daemon_projs, _, mut daemon_alive, _) =
+                if proc_starting && Self::query_daemon_probe_fast(&install_root).is_none() {
+                    (Vec::new(), "starting".to_string(), false, None)
+                } else if proc_running || proc_starting || any_process_running {
+                    Self::query_daemon_tracked_details(&exe_str)
+                } else {
+                    (Vec::new(), "stopped".to_string(), false, None)
+                };
+
+            if !daemon_alive {
+                if proc_starting {
+                    return Ok(PurgeMutateResult::DeferToPatrol(
+                        UntrackWorkflowStage::WaitingDaemonReady {
+                            started_for_cleanup,
+                        },
+                    ));
+                } else if any_process_running || proc_running {
+                    return Err(
+                        "检测到 Gortex 进程异常未响应，无法彻底清理数据库图谱；请先点击“重置接管”恢复服务后再执行 untrack。"
+                            .to_string(),
+                    );
+                } else if has_gortex_database_files(&install_root) {
+                    let exe_clone = exe.clone();
+                    let root_clone = install_root.clone();
+                    let (already_ready, _, _, _) = tokio::task::spawn_blocking(move || {
+                        Self::prepare_or_spawn_daemon_locked(&exe_clone, &root_clone, false)
+                    })
+                    .await
+                    .map_err(|e| format!("启动 Gortex daemon 进行清理失败: {}", e))??;
+                    started_for_cleanup = true;
+                    if already_ready || Self::query_daemon_probe_fast(&install_root).is_some() {
+                        Self::clear_tracked_status_cache();
+                        let (fresh_projs, _, fresh_alive, _) =
+                            Self::query_daemon_tracked_details(&exe_str);
+                        daemon_projs = fresh_projs;
+                        daemon_alive = fresh_alive;
+                    }
+                    if !daemon_alive {
+                        return Ok(PurgeMutateResult::DeferToPatrol(
+                            UntrackWorkflowStage::WaitingDaemonReady {
+                                started_for_cleanup: true,
+                            },
+                        ));
+                    }
+                }
+            }
+
+            if daemon_alive
+                && daemon_projs.iter().any(|p| {
+                    path_matches_any_key(&p.path, &pre_keys)
+                        && matches!(p.status.as_str(), "indexing" | "identity_pending")
+                })
+            {
+                return Ok(PurgeMutateResult::DeferToPatrol(
+                    UntrackWorkflowStage::WaitingNotIndexing {
+                        started_for_cleanup,
+                    },
+                ));
+            }
+
+            let config_paths = read_gortex_config_repo_paths(&config_path);
+            let local_tracked = Self::get_tracked_projects();
+            let (primary_target, target_keys) = Self::collect_untrack_targets(
+                clean_path,
+                &daemon_projs,
+                &config_paths,
+                &local_tracked,
+            );
+            Self::mark_untrack_suppressed(&target_keys, Duration::from_secs(600));
+
+            let in_config_now = config_paths
+                .iter()
+                .any(|p| path_matches_any_key(p, &target_keys));
+            Self::run_untrack_cli_forget_chain(
+                clean_path,
+                &exe,
+                &daemon_projs,
+                &primary_target,
+                &target_keys,
+                in_config_now,
+                daemon_alive,
+            )
+            .await?;
+
+            let mut config_cleaned = false;
+            for key in &target_keys {
+                if remove_project_from_gortex_config(&config_path, key)? {
+                    config_cleaned = true;
+                }
+            }
+            Ok(PurgeMutateResult::Verify {
+                primary_target,
+                target_keys,
+                daemon_alive,
+                config_cleaned,
+            })
+        }
+        .await;
+
+        match mutate_res {
+            Ok(PurgeMutateResult::Cancelled) => {}
+            Ok(PurgeMutateResult::DeferToPatrol(stage)) => {
+                let msg = match stage {
+                    UntrackWorkflowStage::WaitingDaemonReady { .. } => {
+                        "等待 Gortex daemon 启动就绪后执行彻底 untrack..."
+                    }
+                    UntrackWorkflowStage::WaitingNotIndexing { .. } => {
+                        "等待当前建图阶段结束后执行彻底 untrack..."
+                    }
+                    _ => "正在彻底清理 Gortex 数据库与项目接入配置...",
+                };
+                if Self::is_path_pending_action(clean_path, "untracking") {
+                    Self::upsert_pending_task(clean_path, "untracking", Some(msg.to_string()));
+                    Self::set_untrack_workflow_state(clean_path, stage, pre_keys);
+                    Self::set_reconcile_followup_needed(true);
+                    Self::clear_tracked_status_cache();
+                    Self::broadcast_status_update_async();
+                }
+            }
+            Ok(PurgeMutateResult::Verify {
+                primary_target,
+                target_keys,
+                daemon_alive,
+                config_cleaned,
+            }) => {
+                if config_cleaned && daemon_alive {
+                    let _ = Self::run_gortex_cli_capture(
+                        Duration::from_secs(15),
+                        &exe,
+                        &["daemon", "reload"],
+                    )
+                    .await;
+                }
+                if !daemon_alive {
+                    let remaining_config = read_gortex_config_repo_paths(&config_path);
+                    if remaining_config
+                        .iter()
+                        .any(|p| path_matches_any_key(p, &target_keys))
+                    {
+                        Self::finish_untrack_project_failed(
+                            clean_path,
+                            "彻底 untrack 未完成：Gortex config.yaml 中仍保留该项目（可能配置在 projects 节中，需手动移除）",
+                            started_for_cleanup,
+                        )
+                        .await;
+                        return;
+                    }
+                    Self::finalize_untrack_project_success(
+                        clean_path,
+                        &target_keys,
+                        started_for_cleanup,
+                    )
+                    .await;
+                    return;
+                }
+
+                if Self::is_path_pending_action(clean_path, "untracking") {
+                    Self::upsert_pending_task(
+                        clean_path,
+                        "untracking",
+                        Some("正在通过巡检确认 Gortex 数据库与配置彻底清理...".to_string()),
+                    );
+                    Self::set_untrack_workflow_state(
+                        clean_path,
+                        UntrackWorkflowStage::VerifyingPurge {
+                            primary_target,
+                            target_keys,
+                            started_for_cleanup,
+                            offline_config_only: false,
+                            config_locked_ticks: 0,
+                            store_protocol_err_ticks: 0,
+                            store_residual_ticks: 0,
+                            reforget_attempted: false,
+                        },
+                        pre_keys,
+                    );
+                    Self::set_reconcile_followup_needed(true);
+                    let _ = super::reconcile::reconcile_tracks_once().await;
+                    Self::clear_tracked_status_cache();
+                    Self::broadcast_status_update_async();
+                }
+            }
+            Err(err) => {
+                Self::finish_untrack_project_failed(clean_path, &err, started_for_cleanup).await;
             }
         }
-        if config_cleaned {
-            let _ = Self::run_gortex_cli_capture(
-                Duration::from_secs(15),
-                exe,
-                &["daemon", "reload"],
+        })
+    }
+
+    pub(super) async fn retry_untrack_store_forget(clean_path: &str, forget_target: &str) {
+        let Some(exe) = Self::get_managed_executable_path() else {
+            return;
+        };
+        if !Self::is_path_pending_action(clean_path, "untracking") {
+            return;
+        }
+        let exe_str = exe.to_string_lossy().to_string();
+        let stop_gen = DAEMON_STOP_GENERATION.load(Ordering::SeqCst);
+        let cancel_path = clean_path.to_string();
+        let (daemon_projs, _, alive, _) = {
+            Self::clear_tracked_status_cache();
+            Self::query_daemon_tracked_details(&exe_str)
+        };
+        if !alive {
+            return;
+        }
+        let mut relay_candidates: Vec<String> = Vec::new();
+        for dp in &daemon_projs {
+            if Path::new(&dp.path).is_dir() {
+                let c = clean_path_str(&dp.path);
+                if !relay_candidates.iter().any(|x| x.eq_ignore_ascii_case(&c)) {
+                    relay_candidates.push(c);
+                }
+            }
+        }
+        let _op_guard = gortex_lifecycle_lock().lock().await;
+        if !Self::is_path_pending_action(clean_path, "untracking") {
+            return;
+        }
+        for relay in &relay_candidates {
+            let cp = cancel_path.clone();
+            let _ = Self::run_gortex_cli_cancellable_capture(
+                &exe,
+                &[
+                    "repos",
+                    "forget",
+                    forget_target,
+                    "--index",
+                    relay,
+                    "--confirm",
+                    "--format",
+                    "json",
+                ],
+                move || {
+                    !GortexService::is_path_pending_action(&cp, "untracking")
+                        || DAEMON_STOP_GENERATION.load(Ordering::SeqCst) != stop_gen
+                },
             )
             .await;
         }
+    }
 
-        // 无硬时间上限的高频轻量化验证：优先用 AF_UNIX probe 与 config.yaml 确认，清空后再单次查库核对
-        let mut config_locked_ticks: u8 = 0;
-        loop {
-            let probe_opt = Self::query_daemon_probe_fast(&install_root);
-            let still_in_daemon = if let Some(ref probe) = probe_opt {
-                probe
-                    .tracked_repos
-                    .iter()
-                    .any(|p| path_matches_any_key(&p.path, target_keys))
-            } else {
+    pub(super) async fn finalize_untrack_project_success(
+        clean_path: &str,
+        target_keys: &[String],
+        started_for_cleanup: bool,
+    ) {
+        let install_root = Self::get_install_dir();
+        let config_path = install_root.join("config").join("gortex").join("config.yaml");
+        let exe_str = Self::get_executable_path().to_string_lossy().to_string();
+
+        let warnings_res: Result<Vec<String>, String> = async {
+            let _op_guard = gortex_lifecycle_lock().lock().await;
+            let _pause_guard = pause_reconcile();
+
+            if started_for_cleanup {
+                if let Err(stop_err) = Self::stop_daemon() {
+                    warn!("清理完毕后停止临时 Gortex daemon 失败: {}", stop_err);
+                }
                 Self::clear_tracked_status_cache();
-                let (cur_daemon, _, cur_alive, _) = Self::query_daemon_tracked_details(exe_str);
-                if !cur_alive {
-                    return Err("Gortex daemon 在清理验证期间断开，无法确认数据库图谱已清理。".to_string());
-                }
-                cur_daemon
-                    .iter()
-                    .any(|p| path_matches_any_key(&p.path, target_keys))
-            };
-
-            let still_in_config = read_gortex_config_repo_paths(config_path)
-                .iter()
-                .any(|p| path_matches_any_key(p, target_keys));
-
-            if still_in_config && !still_in_daemon {
-                config_locked_ticks = config_locked_ticks.saturating_add(1);
-                if config_locked_ticks >= 5 {
-                    return Err(
-                        "彻底 untrack 未完成：Gortex config.yaml 仍保留该项目记录（可能受 projects 配置锁定），本地记录未移除。"
-                            .to_string(),
-                    );
-                }
-            } else {
-                config_locked_ticks = 0;
             }
 
-            if !still_in_daemon && !still_in_config {
-                match Self::query_gortex_store_repos(exe, None) {
-                    Ok(rows) => {
-                        let still_in_store = rows
-                            .iter()
-                            .any(|r| path_matches_any_key(&r.path, target_keys));
-                        if !still_in_store {
-                            return Ok(());
-                        }
-                    }
-                    Err(err) => {
-                        if !Self::is_any_daemon_process_alive() {
-                            return Err(format!(
-                                "Gortex daemon 在清理验证期间断开，无法确认数据库图谱已清理: {}",
-                                err
-                            ));
-                        }
-                    }
-                }
+            let mut tracked = Self::get_tracked_projects();
+            let prev_len = tracked.len();
+            tracked.retain(|p| !path_matches_any_key(p, target_keys));
+            if tracked.len() != prev_len || Self::get_project_registry_path().is_file() {
+                Self::save_tracked_projects(&tracked)?;
             }
+            let _ = Self::update_app_config_and_sync(|cfg| {
+                for key in target_keys {
+                    cfg.remove_project_mcp_switch(key);
+                }
+            });
 
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            let mut warnings = Vec::new();
+            Self::cleanup_project_gortex_artifacts(
+                &exe_str,
+                target_keys,
+                &install_root,
+                true,
+                &mut warnings,
+            );
+            for key in target_keys {
+                invalidate_project_patrol_snapshots(key);
+            }
+            refresh_watch_enforcer_snapshots(&config_path, &Self::get_project_registry_path());
+            Ok(warnings)
         }
+        .await;
+
+        match warnings_res {
+            Ok(warnings) => {
+                Self::sync_app_config_handle_from_disk().await;
+                let mut suppress = target_keys.to_vec();
+                if !path_list_contains(&suppress, clean_path) {
+                    suppress.push(clean_path.to_string());
+                }
+                Self::mark_untrack_suppressed(&suppress, Duration::from_secs(30));
+                Self::clear_untrack_workflow_state(clean_path);
+                Self::remove_pending_task(clean_path, Some("untracking"));
+                if !warnings.is_empty() {
+                    Self::set_task_notice(Some(format!(
+                        "已彻底取消该项目的 Gortex track 并清理数据库，但部分项目接入配置需要处理。 {}",
+                        warnings.join(" ")
+                    )));
+                }
+                Self::clear_tracked_status_cache();
+                Self::broadcast_status_update_async();
+            }
+            Err(err) => {
+                Self::finish_untrack_project_failed_unlocked(clean_path, &err).await;
+            }
+        }
+    }
+
+    async fn finish_untrack_project_failed_unlocked(clean_path: &str, err: &str) {
+        warn!("[Gortex Untrack] 后台清理失败 ({}): {}", clean_path, err);
+        Self::mark_untrack_suppressed(&[clean_path.to_string()], Duration::from_secs(5));
+        Self::clear_untrack_workflow_state(clean_path);
+        Self::remove_pending_task(clean_path, Some("untracking"));
+        Self::set_task_notice(Some(err.to_string()));
+        Self::clear_tracked_status_cache();
+        Self::broadcast_status_update_async();
+    }
+
+    pub(super) async fn finish_untrack_project_failed(
+        clean_path: &str,
+        err: &str,
+        started_for_cleanup: bool,
+    ) {
+        if started_for_cleanup {
+            let _op_guard = gortex_lifecycle_lock().lock().await;
+            let _pause_guard = pause_reconcile();
+            if let Err(stop_err) = Self::stop_daemon() {
+                warn!("untrack 失败后停止临时 Gortex daemon 失败: {}", stop_err);
+            }
+        }
+        Self::finish_untrack_project_failed_unlocked(clean_path, err).await;
     }
 
     pub async fn untrack_project(path_str: &str) -> Result<GortexOperationResponse, String> {
@@ -5487,6 +6271,7 @@ impl GortexService {
             "untracking",
             Some("正在彻底清理 Gortex 数据库与项目接入配置...".to_string()),
         );
+        Self::set_reconcile_followup_needed(true);
         Self::clear_tracked_status_cache();
 
         let task_path = clean.clone();
@@ -5502,222 +6287,182 @@ impl GortexService {
     }
 
     async fn execute_untrack_background(clean_path: &str) {
-        let mut pre_keys = vec![clean_path.to_string()];
-        let p = Path::new(clean_path);
-        if p.exists() {
-            if let Ok(canon) = canonicalize_clean(p) {
-                let c = clean_path_str(&canon.to_string_lossy());
-                if !c.is_empty() && !path_list_contains(&pre_keys, &c) {
-                    pre_keys.push(c);
-                }
-            }
+        if !Self::is_path_pending_action(clean_path, "untracking") {
+            return;
         }
         let install_root = Self::get_install_dir();
-        let _ = Self::wait_until_target_not_indexing(&install_root, None, &pre_keys).await;
-
-        let res = {
-            let _op_guard = gortex_lifecycle_lock().lock().await;
-            if !Self::is_path_pending_action(clean_path, "untracking") {
-                return;
-            }
-            let _pause_guard = pause_reconcile();
-            Self::untrack_project_inner(clean_path).await
-        };
-
-        match res {
-            Ok((op_res, target_keys)) => {
-                Self::sync_app_config_handle_from_disk().await;
-                let mut suppress = target_keys;
-                if !path_list_contains(&suppress, clean_path) {
-                    suppress.push(clean_path.to_string());
+        if Self::get_managed_executable_path().is_none() {
+            let res: Result<Vec<String>, String> = {
+                let _op_guard = gortex_lifecycle_lock().lock().await;
+                if !Self::is_path_pending_action(clean_path, "untracking") {
+                    return;
                 }
-                Self::mark_untrack_suppressed(&suppress, Duration::from_secs(30));
-                Self::remove_pending_task(clean_path, Some("untracking"));
-                if let Some(w) = op_res.warnings.as_ref().filter(|w| !w.is_empty()) {
-                    Self::set_task_notice(Some(format!("{} {}", op_res.message, w.join(" "))));
+                let _pause_guard = pause_reconcile();
+                Self::untrack_project_unmanaged_inner(clean_path).await
+            };
+            match res {
+                Ok(target_keys) => {
+                    Self::sync_app_config_handle_from_disk().await;
+                    let mut suppress = target_keys;
+                    if !path_list_contains(&suppress, clean_path) {
+                        suppress.push(clean_path.to_string());
+                    }
+                    Self::mark_untrack_suppressed(&suppress, Duration::from_secs(30));
+                    Self::clear_untrack_workflow_state(clean_path);
+                    Self::remove_pending_task(clean_path, Some("untracking"));
+                    Self::clear_tracked_status_cache();
+                    Self::broadcast_status_update_async();
+                }
+                Err(err) => {
+                    Self::finish_untrack_project_failed_unlocked(clean_path, &err).await;
                 }
             }
-            Err(err) => {
-                warn!("[Gortex Untrack] 后台清理失败 ({}): {}", clean_path, err);
-                Self::mark_untrack_suppressed(&[clean_path.to_string()], Duration::from_secs(5));
-                Self::remove_pending_task(clean_path, Some("untracking"));
-                Self::set_task_notice(Some(err));
-            }
+            return;
         }
-        Self::clear_tracked_status_cache();
-        Self::broadcast_status_update_async();
-    }
 
-    async fn untrack_project_inner(
-        clean_path: &str,
-    ) -> Result<(GortexOperationResponse, Vec<String>), String> {
-        let install_root = Self::get_install_dir();
-        let config_path = install_root.join("config").join("gortex").join("config.yaml");
-
-        let Some(exe) = Self::get_managed_executable_path() else {
-            let any_process_running = !Self::find_non_cli_gortex_pids().is_empty();
-            if any_process_running {
-                return Err(
-                    "未检测到受管 Gortex，但仍有 Gortex 进程在运行，无法安全清理数据库；请先停止或安装 Gortex 后再执行 untrack。"
-                        .to_string(),
-                );
-            }
-            if has_gortex_database_files(&install_root) {
-                return Err(
-                    "未检测到受管 Gortex，但受管数据目录仍存在图谱数据库，无法彻底清理数据库残留；请先安装受管 Gortex 后再执行 untrack。"
-                        .to_string(),
-                );
-            }
-
-            let config_paths = read_gortex_config_repo_paths(&config_path);
-            let local_tracked = Self::get_tracked_projects();
-            let (_primary_target, target_keys) =
-                Self::collect_untrack_targets(clean_path, &[], &config_paths, &local_tracked);
-            Self::mark_untrack_suppressed(&target_keys, Duration::from_secs(600));
-
-            for key in &target_keys {
-                let _ = remove_project_from_gortex_config(&config_path, key)?;
-            }
-            let remaining_config = read_gortex_config_repo_paths(&config_path);
-            if remaining_config
-                .iter()
-                .any(|p| path_matches_any_key(p, &target_keys))
-            {
-                return Err(
-                    "彻底 untrack 未完成：Gortex config.yaml 中仍保留该项目（可能配置在 projects 节中，需手动移除）"
-                        .to_string(),
-                );
-            }
-
-            let mut tracked = Self::get_tracked_projects();
-            let prev_len = tracked.len();
-            tracked.retain(|p| !path_matches_any_key(p, &target_keys));
-            if tracked.len() != prev_len || Self::get_project_registry_path().is_file() {
-                Self::save_tracked_projects(&tracked)?;
-            }
-            let _ = Self::update_app_config_and_sync(|cfg| {
-                for key in &target_keys {
-                    cfg.remove_project_mcp_switch(key);
+        let pre_keys = Self::expand_untrack_pre_keys(clean_path);
+        let probe_state = tokio::task::spawn_blocking({
+            let install_clone = install_root.clone();
+            let pre_clone = pre_keys.clone();
+            move || {
+                let (proc_running, proc_starting, _, _) = Self::get_daemon_detailed_status();
+                let any_process_running =
+                    !Self::find_non_cli_gortex_pids().is_empty() || proc_running || proc_starting;
+                if proc_starting && Self::query_daemon_probe_fast(&install_clone).is_none() {
+                    return (true, false, false, false);
                 }
-            });
-
-            let exe_placeholder = install_root
-                .join("bin")
-                .join(GORTEX_EXECUTABLE_NAME)
-                .to_string_lossy()
-                .to_string();
-            let mut warnings = Vec::new();
-            Self::cleanup_project_gortex_artifacts(
-                &exe_placeholder,
-                &target_keys,
-                &install_root,
-                true,
-                &mut warnings,
-            );
-            for key in &target_keys {
-                invalidate_project_patrol_snapshots(key);
+                if let Some(probe) = Self::query_daemon_probe_fast(&install_clone) {
+                    let indexing = probe.tracked_repos.iter().any(|r| {
+                        path_matches_any_key(&r.path, &pre_clone)
+                            && matches!(
+                                normalize_probe_repo_status(&r.state),
+                                "indexing" | "identity_pending"
+                            )
+                    });
+                    return (false, true, indexing, any_process_running);
+                }
+                if proc_running || any_process_running {
+                    let exe_str = Self::get_executable_path().to_string_lossy().to_string();
+                    Self::clear_tracked_status_cache();
+                    let (projs, _, alive, _) = Self::query_daemon_tracked_details(&exe_str);
+                    let indexing = alive
+                        && projs.iter().any(|p| {
+                            path_matches_any_key(&p.path, &pre_clone)
+                                && matches!(p.status.as_str(), "indexing" | "identity_pending")
+                        });
+                    return (proc_starting && !alive, alive, indexing, any_process_running);
+                }
+                (false, false, false, false)
             }
+        })
+        .await
+        .unwrap_or((false, false, false, false));
 
-            refresh_watch_enforcer_snapshots(&config_path, &Self::get_project_registry_path());
-
-            let msg = if warnings.is_empty() {
-                "已清理该项目的本地 Gortex 记录与接入配置（未检测到受管 Gortex 与图谱数据库）。".to_string()
-            } else {
-                "已清理该项目的本地 Gortex 记录，但部分项目接入配置需要处理。".to_string()
-            };
-
-            return Ok((
-                GortexOperationResponse {
-                    message: msg,
-                    warnings: if warnings.is_empty() {
-                        None
-                    } else {
-                        Some(warnings)
-                    },
-                },
-                target_keys,
-            ));
-        };
-
-        let exe_str = exe.to_string_lossy().to_string();
-
-        let (proc_running, proc_starting, _, _) = Self::get_daemon_detailed_status();
-        let any_process_running =
-            !Self::find_non_cli_gortex_pids().is_empty() || proc_running || proc_starting;
-        Self::clear_tracked_status_cache();
-        let (mut daemon_projs, _, mut daemon_alive, _) =
-            if proc_starting && Self::query_daemon_probe_fast(&install_root).is_none() {
-                (Vec::new(), "starting".to_string(), false, None)
-            } else if proc_running || proc_starting || any_process_running {
-                Self::query_daemon_tracked_details(&exe_str)
-            } else {
-                (Vec::new(), "stopped".to_string(), false, None)
-            };
-
-        let cancel_gen = TRACK_CANCEL_GENERATION.load(Ordering::SeqCst);
-        let mut started_for_cleanup = false;
+        let (proc_starting, daemon_alive, target_indexing, any_process_running) = probe_state;
         if !daemon_alive {
             if proc_starting {
-                Self::wait_for_daemon_ready_cancellable(&exe, || {
-                    TRACK_CANCEL_GENERATION.load(Ordering::SeqCst) != cancel_gen
-                })?;
-                daemon_alive = true;
-            } else if any_process_running || proc_running {
-                return Err(
-                    "检测到 Gortex 进程异常未响应，无法彻底清理数据库图谱；请先点击“重置接管”恢复服务后再执行 untrack。"
-                        .to_string(),
+                Self::upsert_pending_task(
+                    clean_path,
+                    "untracking",
+                    Some("等待 Gortex daemon 启动就绪后执行彻底 untrack...".to_string()),
                 );
-            } else if has_gortex_database_files(&install_root) {
-                Self::start_daemon()?;
-                started_for_cleanup = true;
-                daemon_alive = true;
+                Self::set_untrack_workflow_state(
+                    clean_path,
+                    UntrackWorkflowStage::WaitingDaemonReady {
+                        started_for_cleanup: false,
+                    },
+                    pre_keys,
+                );
+                Self::set_reconcile_followup_needed(true);
+                Self::broadcast_status_update_async();
+                return;
             }
+            if any_process_running {
+                Self::finish_untrack_project_failed_unlocked(
+                    clean_path,
+                    "检测到 Gortex 进程异常未响应，无法彻底清理数据库图谱；请先点击“重置接管”恢复服务后再执行 untrack。",
+                )
+                .await;
+                return;
+            }
+        } else if target_indexing {
+            Self::upsert_pending_task(
+                clean_path,
+                "untracking",
+                Some("等待当前建图阶段结束后执行彻底 untrack...".to_string()),
+            );
+            Self::set_untrack_workflow_state(
+                clean_path,
+                UntrackWorkflowStage::WaitingNotIndexing {
+                    started_for_cleanup: false,
+                },
+                pre_keys,
+            );
+            Self::set_reconcile_followup_needed(true);
+            Self::broadcast_status_update_async();
+            return;
         }
 
-        if daemon_alive {
-            Self::clear_tracked_status_cache();
-            let (fresh_projs, _, fresh_alive, _) = Self::query_daemon_tracked_details(&exe_str);
-            daemon_projs = fresh_projs;
-            daemon_alive = fresh_alive;
+        Self::execute_untrack_purge_command(clean_path, false).await;
+    }
+
+    async fn untrack_project_unmanaged_inner(clean_path: &str) -> Result<Vec<String>, String> {
+        let install_root = Self::get_install_dir();
+        let config_path = install_root.join("config").join("gortex").join("config.yaml");
+        let any_process_running = !Self::find_non_cli_gortex_pids().is_empty();
+        if any_process_running {
+            return Err(
+                "未检测到受管 Gortex，但仍有 Gortex 进程在运行，无法安全清理数据库；请先停止或安装 Gortex 后再执行 untrack。"
+                    .to_string(),
+            );
+        }
+        if has_gortex_database_files(&install_root) {
+            return Err(
+                "未检测到受管 Gortex，但受管数据目录仍存在图谱数据库，无法彻底清理数据库残留；请先安装受管 Gortex 后再执行 untrack。"
+                    .to_string(),
+            );
         }
 
         let config_paths = read_gortex_config_repo_paths(&config_path);
         let local_tracked = Self::get_tracked_projects();
-        let (primary_target, target_keys) =
-            Self::collect_untrack_targets(clean_path, &daemon_projs, &config_paths, &local_tracked);
+        let (_primary_target, target_keys) =
+            Self::collect_untrack_targets(clean_path, &[], &config_paths, &local_tracked);
         Self::mark_untrack_suppressed(&target_keys, Duration::from_secs(600));
 
-        let purge_res = Self::execute_gortex_untrack_purge(
-            &exe,
-            &exe_str,
-            &config_path,
-            &primary_target,
-            &target_keys,
-            daemon_alive,
-        )
-        .await;
-
-        if started_for_cleanup {
-            if let Err(stop_err) = Self::stop_daemon() {
-                warn!("清理完毕后停止临时 Gortex daemon 失败: {}", stop_err);
-            }
-            Self::clear_tracked_status_cache();
+        for key in &target_keys {
+            let _ = remove_project_from_gortex_config(&config_path, key)?;
+        }
+        let remaining_config = read_gortex_config_repo_paths(&config_path);
+        if remaining_config
+            .iter()
+            .any(|p| path_matches_any_key(p, &target_keys))
+        {
+            return Err(
+                "彻底 untrack 未完成：Gortex config.yaml 中仍保留该项目（可能配置在 projects 节中，需手动移除）"
+                    .to_string(),
+            );
         }
 
-        purge_res?;
-
         let mut tracked = Self::get_tracked_projects();
+        let prev_len = tracked.len();
         tracked.retain(|p| !path_matches_any_key(p, &target_keys));
-        Self::save_tracked_projects(&tracked)?;
+        if tracked.len() != prev_len || Self::get_project_registry_path().is_file() {
+            Self::save_tracked_projects(&tracked)?;
+        }
         let _ = Self::update_app_config_and_sync(|cfg| {
             for key in &target_keys {
                 cfg.remove_project_mcp_switch(key);
             }
         });
 
+        let exe_placeholder = install_root
+            .join("bin")
+            .join(GORTEX_EXECUTABLE_NAME)
+            .to_string_lossy()
+            .to_string();
         let mut warnings = Vec::new();
         Self::cleanup_project_gortex_artifacts(
-            &exe_str,
+            &exe_placeholder,
             &target_keys,
             &install_root,
             true,
@@ -5728,24 +6473,14 @@ impl GortexService {
         }
 
         refresh_watch_enforcer_snapshots(&config_path, &Self::get_project_registry_path());
+        if !warnings.is_empty() {
+            Self::set_task_notice(Some(format!(
+                "已清理该项目的本地 Gortex 记录，但部分项目接入配置需要处理。 {}",
+                warnings.join(" ")
+            )));
+        }
 
-        let msg = if warnings.is_empty() {
-            "已彻底取消该项目的 Gortex track，并清理数据库图谱与配置记录（不删除项目文件）。".to_string()
-        } else {
-            "已彻底取消该项目的 Gortex track 并清理数据库，但部分项目接入配置需要处理。".to_string()
-        };
-
-        Ok((
-            GortexOperationResponse {
-                message: msg,
-                warnings: if warnings.is_empty() {
-                    None
-                } else {
-                    Some(warnings)
-                },
-            },
-            target_keys,
-        ))
+        Ok(target_keys)
     }
 
     pub async fn register_user_path() -> Result<GortexOperationResponse, String> {
@@ -5805,6 +6540,7 @@ impl GortexService {
 
     pub async fn uninstall() -> Result<GortexOperationResponse, String> {
         TRACK_CANCEL_GENERATION.fetch_add(1, Ordering::SeqCst);
+        DAEMON_STOP_GENERATION.fetch_add(1, Ordering::SeqCst);
         {
             let mut lock = PENDING_TASKS.lock().unwrap_or_else(|e| e.into_inner());
             lock.retain(|t| t.action != "tracking");
@@ -5867,6 +6603,12 @@ impl GortexService {
             }
             Self::clear_tracked_status_cache();
             Self::clear_active_task();
+            {
+                let mut lock = untrack_workflow_states()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                lock.clear();
+            }
             {
                 let mut lock = PENDING_TASKS.lock().unwrap_or_else(|e| e.into_inner());
                 lock.clear();

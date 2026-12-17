@@ -4193,9 +4193,11 @@ projects:
     fn test_normalize_probe_repo_status_maps_all_daemon_states() {
         use crate::tools::gortex::service::normalize_probe_repo_status;
 
-        assert_eq!(normalize_probe_repo_status(""), "indexing");
+        assert_eq!(normalize_probe_repo_status(""), "unindexed");
         assert_eq!(normalize_probe_repo_status("loading"), "indexing");
+        assert_eq!(normalize_probe_repo_status("indexing"), "indexing");
         assert_eq!(normalize_probe_repo_status("UNINITIALIZED"), "indexing");
+        assert_eq!(normalize_probe_repo_status("identity_pending"), "identity_pending");
         assert_eq!(normalize_probe_repo_status("unloaded"), "unindexed");
         assert_eq!(normalize_probe_repo_status("unindexed"), "unindexed");
         assert_eq!(normalize_probe_repo_status("missing"), "missing");
@@ -4203,6 +4205,10 @@ projects:
         assert_eq!(normalize_probe_repo_status("empty"), "empty");
         assert_eq!(normalize_probe_repo_status("stopped"), "stopped");
         assert_eq!(normalize_probe_repo_status("ready"), "ready");
+        assert_eq!(normalize_probe_repo_status("failed"), "failed");
+        assert_eq!(normalize_probe_repo_status("prefix_collision"), "collision");
+        assert_eq!(normalize_probe_repo_status("collision"), "collision");
+        assert_eq!(normalize_probe_repo_status("some_unknown_future_state"), "unknown");
     }
 
     #[test]
@@ -4620,6 +4626,485 @@ projects:
             &admitted_detail,
             &pending
         ));
+    }
+
+    #[test]
+    fn test_status_json_parse_failure_and_store_error_classification() {
+        use crate::tools::gortex::bridge::{DaemonProbeOutcome, DaemonProbeRepo, DaemonProbeResult};
+        use crate::tools::gortex::reconcile::{
+            evaluate_managed_db_reconciliation, ManagedDbReconcileInput,
+        };
+        use crate::tools::gortex::service::{
+            classify_store_repos_cli_output, resolve_daemon_status_json_parse_failure,
+            StoreQueryError,
+        };
+
+        // 1. Daemon status JSON parse failure must NOT fabricate serving=true with empty list
+        let (degraded_projs, degraded_health, degraded_active) =
+            resolve_daemon_status_json_parse_failure(DaemonProbeOutcome::TransientNotReady(
+                "no sock".to_string(),
+            ));
+        assert!(degraded_projs.is_empty());
+        assert_eq!(degraded_health, "degraded");
+        assert!(!degraded_active);
+
+        // When AF_UNIX probe succeeds, fallback preserves actual repo states (including failed/collision)
+        let (probe_projs, probe_health, probe_active) =
+            resolve_daemon_status_json_parse_failure(DaemonProbeOutcome::Ready(DaemonProbeResult {
+                tracked_repos: vec![
+                    DaemonProbeRepo {
+                        path: r"D:\repo\bad".to_string(),
+                        state: "failed".to_string(),
+                        ..Default::default()
+                    },
+                    DaemonProbeRepo {
+                        path: r"D:\repo\col".to_string(),
+                        state: "prefix_collision".to_string(),
+                        ..Default::default()
+                    },
+                ],
+            }));
+        assert!(probe_active);
+        assert_eq!(probe_health, "serving");
+        assert_eq!(probe_projs.len(), 2);
+        assert_eq!(probe_projs[0].status, "failed");
+        assert_eq!(probe_projs[1].status, "collision");
+
+        // 2. Store CLI output classification separates transient locks from protocol/decode failures
+        assert!(matches!(
+            classify_store_repos_cli_output(true, b"not-json", b""),
+            Err(StoreQueryError::Protocol(_))
+        ));
+        assert!(matches!(
+            classify_store_repos_cli_output(false, b"", b"unknown flag: --json"),
+            Err(StoreQueryError::Protocol(_))
+        ));
+        assert!(matches!(
+            classify_store_repos_cli_output(false, b"", b"database is locked"),
+            Err(StoreQueryError::Transient(_))
+        ));
+        assert_eq!(
+            classify_store_repos_cli_output(true, b"null", b"").unwrap(),
+            Vec::new()
+        );
+
+        // 3. Pending tracking with failed/collision status must fail fast (never marked completed or indexing)
+        let failed_path = r"C:\repo\failed-repo";
+        let col_path = r"C:\repo\collision-repo";
+        let pending_id_path = r"C:\repo\pending-id";
+        let daemon_projs = vec![
+            GortexProjectInfo {
+                path: failed_path.to_string(),
+                status: "failed".to_string(),
+                in_daemon: true,
+                ..Default::default()
+            },
+            GortexProjectInfo {
+                path: col_path.to_string(),
+                status: "collision".to_string(),
+                in_daemon: true,
+                ..Default::default()
+            },
+            GortexProjectInfo {
+                path: pending_id_path.to_string(),
+                status: "identity_pending".to_string(),
+                in_daemon: true,
+                ..Default::default()
+            },
+        ];
+        let pending = vec![
+            GortexPendingTask {
+                path: failed_path.to_string(),
+                action: "tracking".to_string(),
+                started_at_unix: 100,
+                message: None,
+            },
+            GortexPendingTask {
+                path: col_path.to_string(),
+                action: "tracking".to_string(),
+                started_at_unix: 100,
+                message: None,
+            },
+            GortexPendingTask {
+                path: pending_id_path.to_string(),
+                action: "tracking".to_string(),
+                started_at_unix: 100,
+                message: None,
+            },
+        ];
+        assert!(!GortexService::is_project_info_indexing(&daemon_projs[0], &pending));
+        assert!(!GortexService::is_project_info_indexing(&daemon_projs[1], &pending));
+        assert!(GortexService::is_project_info_indexing(&daemon_projs[2], &pending));
+
+        let input = ManagedDbReconcileInput {
+            tracked_projects: &[],
+            store_repos: &[],
+            store_available: false,
+            daemon_projs: &daemon_projs,
+            families: &[],
+            config_paths: &[],
+            pending_tasks: &pending,
+            suppressed_paths: &[],
+            daemon_alive: true,
+            daemon_starting: false,
+            trigger_active: false,
+            miss_counts: &std::collections::HashMap::new(),
+            miss_threshold: 3,
+        };
+        let plan = evaluate_managed_db_reconciliation(&input, |_| true);
+        assert!(plan.completed_tracking.is_empty());
+        assert_eq!(
+            plan.failed_tracking,
+            vec![
+                (failed_path.to_string(), "failed".to_string()),
+                (col_path.to_string(), "collision".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_evaluate_untrack_patrol_step_state_machine() {
+        use crate::tools::gortex::service::{
+            evaluate_untrack_patrol_step, UntrackPatrolAction, UntrackPatrolSnapshot,
+            UntrackWorkflowStage, UntrackWorkflowState,
+        };
+
+        let target = r"D:\repo\demo".to_string();
+        let keys = vec![target.clone()];
+
+        // 1. WaitingDaemonReady -> WaitingNotIndexing -> StartPurge (with no time cap)
+        let mut st = UntrackWorkflowState {
+            clean_path: target.clone(),
+            stage: UntrackWorkflowStage::WaitingDaemonReady {
+                started_for_cleanup: true,
+            },
+            pre_keys: keys.clone(),
+        };
+        assert_eq!(
+            evaluate_untrack_patrol_step(
+                &mut st,
+                &UntrackPatrolSnapshot {
+                    daemon_projs: &[],
+                    config_paths: &[],
+                    store_repos: &[],
+                    store_available: false,
+                    store_err_is_protocol: false,
+                    store_err_msg: None,
+                    daemon_alive: false,
+                    daemon_starting: true,
+                    any_process_alive: true,
+                }
+            ),
+            UntrackPatrolAction::None
+        );
+        let indexing_projs = vec![GortexProjectInfo {
+            path: target.clone(),
+            status: "indexing".to_string(),
+            in_daemon: true,
+            ..Default::default()
+        }];
+        assert_eq!(
+            evaluate_untrack_patrol_step(
+                &mut st,
+                &UntrackPatrolSnapshot {
+                    daemon_projs: &indexing_projs,
+                    config_paths: &[],
+                    store_repos: &[],
+                    store_available: false,
+                    store_err_is_protocol: false,
+                    store_err_msg: None,
+                    daemon_alive: true,
+                    daemon_starting: false,
+                    any_process_alive: true,
+                }
+            ),
+            UntrackPatrolAction::None
+        );
+        assert!(matches!(
+            st.stage,
+            UntrackWorkflowStage::WaitingNotIndexing { started_for_cleanup: true }
+        ));
+        let ready_projs = vec![GortexProjectInfo {
+            path: target.clone(),
+            status: "ready".to_string(),
+            in_daemon: true,
+            ..Default::default()
+        }];
+        assert_eq!(
+            evaluate_untrack_patrol_step(
+                &mut st,
+                &UntrackPatrolSnapshot {
+                    daemon_projs: &ready_projs,
+                    config_paths: &[],
+                    store_repos: &[],
+                    store_available: false,
+                    store_err_is_protocol: false,
+                    store_err_msg: None,
+                    daemon_alive: true,
+                    daemon_starting: false,
+                    any_process_alive: true,
+                }
+            ),
+            UntrackPatrolAction::StartPurge {
+                started_for_cleanup: true,
+            }
+        );
+        assert_eq!(st.stage, UntrackWorkflowStage::PurgingInFlight);
+
+        // 2. VerifyingPurge: config locked detection after 5 patrol ticks
+        let mut st_cfg = UntrackWorkflowState {
+            clean_path: target.clone(),
+            stage: UntrackWorkflowStage::VerifyingPurge {
+                primary_target: target.clone(),
+                target_keys: keys.clone(),
+                started_for_cleanup: false,
+                offline_config_only: false,
+                config_locked_ticks: 0,
+                store_protocol_err_ticks: 0,
+                store_residual_ticks: 0,
+                reforget_attempted: false,
+            },
+            pre_keys: keys.clone(),
+        };
+        for tick in 0..5 {
+            let act = evaluate_untrack_patrol_step(
+                &mut st_cfg,
+                &UntrackPatrolSnapshot {
+                    daemon_projs: &[],
+                    config_paths: &keys,
+                    store_repos: &[],
+                    store_available: true,
+                    store_err_is_protocol: false,
+                    store_err_msg: None,
+                    daemon_alive: true,
+                    daemon_starting: false,
+                    any_process_alive: true,
+                },
+            );
+            if tick < 4 {
+                assert_eq!(act, UntrackPatrolAction::None);
+            } else {
+                assert!(matches!(act, UntrackPatrolAction::Fail { started_for_cleanup: false, .. }));
+            }
+        }
+
+        // 3. VerifyingPurge: store residual triggers RetryStoreForget once at tick 5, fails at tick 10
+        let mut st_store = UntrackWorkflowState {
+            clean_path: target.clone(),
+            stage: UntrackWorkflowStage::VerifyingPurge {
+                primary_target: target.clone(),
+                target_keys: keys.clone(),
+                started_for_cleanup: true,
+                offline_config_only: false,
+                config_locked_ticks: 0,
+                store_protocol_err_ticks: 0,
+                store_residual_ticks: 0,
+                reforget_attempted: false,
+            },
+            pre_keys: keys.clone(),
+        };
+        let residual_rows = vec![GortexStoreRepoEntry {
+            path: target.clone(),
+            indexed: true,
+            ..Default::default()
+        }];
+        for tick in 1..=10 {
+            let act = evaluate_untrack_patrol_step(
+                &mut st_store,
+                &UntrackPatrolSnapshot {
+                    daemon_projs: &[],
+                    config_paths: &[],
+                    store_repos: &residual_rows,
+                    store_available: true,
+                    store_err_is_protocol: false,
+                    store_err_msg: None,
+                    daemon_alive: true,
+                    daemon_starting: false,
+                    any_process_alive: true,
+                },
+            );
+            if tick == 5 {
+                assert_eq!(
+                    act,
+                    UntrackPatrolAction::RetryStoreForget {
+                        forget_target: target.clone()
+                    }
+                );
+            } else if tick == 10 {
+                assert!(matches!(act, UntrackPatrolAction::Fail { started_for_cleanup: true, .. }));
+            } else {
+                assert_eq!(act, UntrackPatrolAction::None);
+            }
+        }
+
+        // 4. VerifyingPurge: protocol error fails cleanly after 3 ticks instead of spinning forever
+        let mut st_proto = UntrackWorkflowState {
+            clean_path: target.clone(),
+            stage: UntrackWorkflowStage::VerifyingPurge {
+                primary_target: target.clone(),
+                target_keys: keys.clone(),
+                started_for_cleanup: false,
+                offline_config_only: false,
+                config_locked_ticks: 0,
+                store_protocol_err_ticks: 0,
+                store_residual_ticks: 0,
+                reforget_attempted: false,
+            },
+            pre_keys: keys.clone(),
+        };
+        for tick in 1..=3 {
+            let act = evaluate_untrack_patrol_step(
+                &mut st_proto,
+                &UntrackPatrolSnapshot {
+                    daemon_projs: &[],
+                    config_paths: &[],
+                    store_repos: &[],
+                    store_available: false,
+                    store_err_is_protocol: true,
+                    store_err_msg: Some("bad json"),
+                    daemon_alive: true,
+                    daemon_starting: false,
+                    any_process_alive: true,
+                },
+            );
+            if tick < 3 {
+                assert_eq!(act, UntrackPatrolAction::None);
+            } else {
+                assert!(matches!(act, UntrackPatrolAction::Fail { .. }));
+            }
+        }
+
+        // 5. VerifyingPurge: clean daemon + config + store emits FinalizeSuccess
+        let mut st_ok = UntrackWorkflowState {
+            clean_path: target.clone(),
+            stage: UntrackWorkflowStage::VerifyingPurge {
+                primary_target: target.clone(),
+                target_keys: keys.clone(),
+                started_for_cleanup: true,
+                offline_config_only: false,
+                config_locked_ticks: 0,
+                store_protocol_err_ticks: 0,
+                store_residual_ticks: 0,
+                reforget_attempted: false,
+            },
+            pre_keys: keys.clone(),
+        };
+        assert_eq!(
+            evaluate_untrack_patrol_step(
+                &mut st_ok,
+                &UntrackPatrolSnapshot {
+                    daemon_projs: &[],
+                    config_paths: &[],
+                    store_repos: &[],
+                    store_available: true,
+                    store_err_is_protocol: false,
+                    store_err_msg: None,
+                    daemon_alive: true,
+                    daemon_starting: false,
+                    any_process_alive: true,
+                }
+            ),
+            UntrackPatrolAction::FinalizeSuccess {
+                target_keys: keys,
+                started_for_cleanup: true,
+            }
+        );
+    }
+
+    #[test]
+    fn test_evaluate_reconcile_followup_convergence() {
+        use crate::tools::gortex::reconcile::{
+            evaluate_reconcile_followup_with_tracker, FollowupSteadyTracker,
+            ReconcileFollowupInput,
+        };
+
+        let mut tracker = FollowupSteadyTracker::default();
+        let proj_only = vec![r"C:\repo\project-only".to_string()];
+
+        // Unloaded config entry stays active for ticks 1..2, then settles at tick 3
+        let input_proj_only = ReconcileFollowupInput {
+            daemon_alive: true,
+            daemon_starting: false,
+            trigger_active: false,
+            store_err_is_protocol: false,
+            daemon_projs: &[],
+            config_paths: &proj_only,
+            families: &[],
+            updated_tracked: &[],
+            pending_tasks: &[],
+            suppressed_paths: &[],
+            changed_or_reloaded: false,
+        };
+        for tick in 1..=3 {
+            let keep =
+                evaluate_reconcile_followup_with_tracker(&mut tracker, &input_proj_only, |_| true);
+            if tick < 3 {
+                assert!(keep);
+                assert!(tracker.settled_paths.is_empty());
+            } else {
+                assert!(!keep);
+                assert_eq!(tracker.settled_paths, proj_only);
+            }
+        }
+
+        // Any active indexing repo keeps followup active without capping
+        let indexing = vec![GortexProjectInfo {
+            path: r"C:\repo\big".to_string(),
+            status: "indexing".to_string(),
+            in_daemon: true,
+            ..Default::default()
+        }];
+        let input_indexing = ReconcileFollowupInput {
+            daemon_alive: true,
+            daemon_starting: false,
+            trigger_active: false,
+            store_err_is_protocol: false,
+            daemon_projs: &indexing,
+            config_paths: &proj_only,
+            families: &[],
+            updated_tracked: &[],
+            pending_tasks: &[],
+            suppressed_paths: &[],
+            changed_or_reloaded: false,
+        };
+        assert!(evaluate_reconcile_followup_with_tracker(
+            &mut tracker,
+            &input_indexing,
+            |_| true
+        ));
+    }
+
+    #[test]
+    fn test_bridge_fatal_socket_path_and_handshake_classification() {
+        use crate::tools::gortex::bridge::{
+            classify_dial_mcp_handshake_ack, query_daemon_probe_outcome, DaemonProbeOutcome,
+            DialMcpError,
+        };
+
+        assert!(matches!(
+            classify_dial_mcp_handshake_ack("not-json"),
+            Err(DialMcpError::Fatal(_))
+        ));
+        assert!(matches!(
+            classify_dial_mcp_handshake_ack(r#"{"ok":false,"error_code":"bad_mode","error_msg":"rejected"}"#),
+            Err(DialMcpError::Fatal(m)) if m.contains("rejected")
+        ));
+        assert_eq!(
+            classify_dial_mcp_handshake_ack(r#"{"ok":true,"session_id":"s1"}"#).unwrap(),
+            "s1"
+        );
+
+        #[cfg(target_os = "windows")]
+        {
+            let overlong_path = std::path::PathBuf::from(format!(
+                r"C:\{}\daemon.sock",
+                "a".repeat(120)
+            ));
+            assert!(matches!(
+                query_daemon_probe_outcome(&overlong_path),
+                DaemonProbeOutcome::ProtocolError(msg) if msg.contains("无效的 AF_UNIX socket 路径长度")
+            ));
+        }
     }
 }
 
