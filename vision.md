@@ -1,1 +1,1 @@
-vision: v1.0.66
+vision: v1.0.67
