@@ -111,7 +111,7 @@ const selectedSnipVersion = ref('')
 const snipInstallWorking = ref(false)
 const snipDeleteWorking = ref(false)
 const snipTrustWorking = ref(false)
-const gortex = reactive({ path: '', managedInstalled: false, managedRootExists: false, version: '', installing: false, installed: false, running: false, starting: false, startupPhase: '', anyProcessRunning: false, unmanagedProcessRunning: false, integrationPresent: false, mcpEnabled: false, patrolActive: false, enabledPlatformCount: 0, enabledProjectCount: 0, hasMcpArtifacts: false, processId: 0, activationState: 'not_installed', daemonHealth: 'stopped', takeoverState: '', mcpClientCount: 0, gortexProcessCount: 0, trackedDetails: [], codexAvailable: false, codexConfigured: false, codexComplete: false, codexEnabled: false, claudeAvailable: false, claudeConfigured: false, claudeComplete: false, claudeEnabled: false, cursorAvailable: false, cursorConfigured: false, cursorComplete: false, cursorEnabled: false, copilotAvailable: false, copilotConfigured: false, copilotComplete: false, copilotEnabled: false, openCodeAvailable: false, openCodeConfigured: false, openCodeComplete: false, openCodeEnabled: false, antigravityAvailable: false, antigravityConfigured: false, antigravityComplete: false, antigravityEnabled: false, geminiAvailable: false, geminiConfigured: false, geminiComplete: false, geminiEnabled: false, codexPrompt: false, codexPromptComplete: false, claudePrompt: false, claudePromptComplete: false, cursorPrompt: false, cursorPromptComplete: false, copilotPrompt: false, copilotPromptComplete: false, openCodePrompt: false, openCodePromptComplete: false, antigravityPrompt: false, antigravityPromptComplete: false, geminiPrompt: false, geminiPromptComplete: false, codexHook: false, codexHookComplete: false, claudeHook: false, claudeHookComplete: false, copilotHook: false, copilotHookComplete: false, openCodeHook: false, openCodeHookComplete: false, antigravityHook: false, antigravityHookComplete: false, geminiHook: false, geminiHookComplete: false, userPath: false, codexTrustStatus: 'not_applicable', codexTrustRequired: false, codexTrustNotice: '', codexTrustSteps: [], trackedProjects: [], projectMCPEnabled: false, projectMCPProjects: [], projectPromptReadyCount: 0, projectPromptTotalCount: 0, gortexDirReadyCount: 0, promptDocSwitches: [], legacyGlobalPromptPresent: false, defaultProject: '', activeTask: null, pendingTasks: [], taskNotice: '', statusKnown: false, loading: true, working: false, installWorking: false, notice: '' })
+const gortex = reactive({ path: '', managedInstalled: false, managedRootExists: false, version: '', installing: false, installed: false, running: false, starting: false, startupPhase: '', anyProcessRunning: false, unmanagedProcessRunning: false, integrationPresent: false, mcpEnabled: false, patrolActive: false, enabledPlatformCount: 0, enabledProjectCount: 0, hasMcpArtifacts: false, processId: 0, activationState: 'not_installed', daemonHealth: 'stopped', takeoverState: '', mcpClientCount: 0, gortexProcessCount: 0, backgroundBusy: false, trackedDetails: [], codexAvailable: false, codexConfigured: false, codexComplete: false, codexEnabled: false, claudeAvailable: false, claudeConfigured: false, claudeComplete: false, claudeEnabled: false, cursorAvailable: false, cursorConfigured: false, cursorComplete: false, cursorEnabled: false, copilotAvailable: false, copilotConfigured: false, copilotComplete: false, copilotEnabled: false, openCodeAvailable: false, openCodeConfigured: false, openCodeComplete: false, openCodeEnabled: false, antigravityAvailable: false, antigravityConfigured: false, antigravityComplete: false, antigravityEnabled: false, geminiAvailable: false, geminiConfigured: false, geminiComplete: false, geminiEnabled: false, codexPrompt: false, codexPromptComplete: false, claudePrompt: false, claudePromptComplete: false, cursorPrompt: false, cursorPromptComplete: false, copilotPrompt: false, copilotPromptComplete: false, openCodePrompt: false, openCodePromptComplete: false, antigravityPrompt: false, antigravityPromptComplete: false, geminiPrompt: false, geminiPromptComplete: false, codexHook: false, codexHookComplete: false, claudeHook: false, claudeHookComplete: false, copilotHook: false, copilotHookComplete: false, openCodeHook: false, openCodeHookComplete: false, antigravityHook: false, antigravityHookComplete: false, geminiHook: false, geminiHookComplete: false, userPath: false, codexTrustStatus: 'not_applicable', codexTrustRequired: false, codexTrustNotice: '', codexTrustSteps: [], trackedProjects: [], projectMCPEnabled: false, projectMCPProjects: [], projectPromptReadyCount: 0, projectPromptTotalCount: 0, gortexDirReadyCount: 0, promptDocSwitches: [], legacyGlobalPromptPresent: false, defaultProject: '', activeTask: null, pendingTasks: [], taskNotice: '', statusKnown: false, loading: true, working: false, installWorking: false, notice: '' })
 const gortexDiagnostics = reactive({ loading: false, doctorOk: false, doctorOutput: '', doctorError: '', statusOk: false, statusOutput: '', statusError: '' })
 const gortexUserPathWorking = ref(false)
 const gortexProjectPath = ref('')
@@ -152,7 +152,7 @@ watch(
     gortex.starting ||
     gortex.activationState === 'starting' ||
     gortex.pendingTasks.length > 0 ||
-    gortex.trackedDetails.some((p) => p.status === 'indexing'),
+    gortex.trackedDetails.some((p) => p.status === 'indexing' || p.rebuilding),
   (busy) => {
     if (busy) {
       startRotatingDots()
@@ -501,7 +501,7 @@ const pendingGortexTrackingTasks = computed(() => {
 
 function isGortexProjectRowIndexing(proj) {
   if (!proj || !proj.path) return false
-  if (proj.status === 'indexing') return true
+  if (proj.status === 'indexing' || proj.rebuilding) return true
   return (
     isGortexProjectTracking(proj.path) &&
     proj.status !== 'ready' &&
@@ -945,6 +945,7 @@ function applyGortexStatus(data, { silent = false } = {}) {
   gortex.codexTrustNotice = data.codex_trust_notice || ''
   gortex.codexTrustSteps = Array.isArray(data.codex_trust_steps) ? data.codex_trust_steps : []
   gortex.daemonHealth = data.daemon_health || (gortex.running ? 'serving' : 'stopped')
+  gortex.backgroundBusy = Boolean(data.background_busy)
   gortex.trackedDetails = Array.isArray(data.tracked_details)
     ? data.tracked_details.map((item) => ({ ...item, path: cleanPathDisplay(item.path) }))
     : []
@@ -1573,7 +1574,9 @@ function pollGortexUntilReady() {
       gortex.starting ||
       gortex.activationState === 'starting' ||
       gortex.daemonHealth === 'indexing' ||
-      (Array.isArray(gortex.pendingTasks) && gortex.pendingTasks.length > 0)
+      (Array.isArray(gortex.pendingTasks) && gortex.pendingTasks.length > 0) ||
+      (Array.isArray(gortex.trackedDetails) &&
+        gortex.trackedDetails.some((p) => p.status === 'indexing' || p.rebuilding))
     const terminal =
       !stillTransitioning &&
       (gortex.running ||
@@ -1598,6 +1601,7 @@ async function controlGortex(action) {
     stopGortexPolling()
   }
   gortex.working = true
+  lastGortexTaskNotice = ''
   gortex.notice = ''
   try {
     const response = await fetchWithTimeout(`/api/gortex/${action}`, { method: 'POST' }, 20000)
@@ -1973,6 +1977,7 @@ async function submitGortexTrack(rawPath, { clearInput = false } = {}) {
   }
   gortexTrackWorking.value = true
   gortex.working = true
+  lastGortexTaskNotice = ''
   gortex.notice = ''
   let triggered = false
   try {
@@ -2032,6 +2037,7 @@ async function untrackGortexProject(pathValue, allowRecordCleanup = false, allow
   }
   gortexUntrackingPath.value = clean
   gortex.working = true
+  lastGortexTaskNotice = ''
   gortex.notice = ''
   try {
     const response = await fetchWithTimeout(
@@ -3227,9 +3233,12 @@ onBeforeUnmount(() => {
                     <span v-else class="project-tag untracked">未 track</span>
                     <span v-if="proj.in_daemon && proj.in_config === false" class="project-tag warning">仅数据库残留</span>
                     <span v-if="proj.is_external" class="project-tag external">外部接入</span>
-                    <span v-if="isGortexProjectTracking(proj.path) && proj.status !== 'ready' && proj.status !== 'degraded' && proj.status !== 'empty' && proj.status !== 'stopped' && proj.status !== 'failed' && proj.status !== 'collision' && proj.status !== 'missing' && proj.status !== 'unknown'" class="project-tag indexing">建图中{{ rotatingDots }}</span>
-                    <span v-else-if="proj.status === 'ready'" class="project-tag ready">已就绪{{ proj.nodes ? (proj.nodes >= 1000 ? ` · ${(proj.nodes / 10000).toFixed(1)}万节点` : ` · ${proj.nodes}节点`) : '' }}</span>
-                    <span v-else-if="proj.status === 'indexing'" class="project-tag indexing">建图中{{ rotatingDots }}</span>
+                    <span v-if="isGortexProjectTracking(proj.path) && proj.status !== 'ready' && proj.status !== 'degraded' && proj.status !== 'empty' && proj.status !== 'stopped' && proj.status !== 'failed' && proj.status !== 'collision' && proj.status !== 'missing' && proj.status !== 'unknown'" class="project-tag indexing">{{ proj.rebuilding ? '重建索引中' : '建图中' }}{{ rotatingDots }}</span>
+                    <template v-else-if="proj.status === 'ready'">
+                      <span class="project-tag ready">已就绪{{ proj.nodes ? (proj.nodes >= 1000 ? ` · ${(proj.nodes / 10000).toFixed(1)}万节点` : ` · ${proj.nodes}节点`) : '' }}</span>
+                      <span v-if="proj.background_busy" class="project-tag starting">后台优化中</span>
+                    </template>
+                    <span v-else-if="proj.status === 'indexing'" class="project-tag indexing">{{ proj.rebuilding ? '重建索引中' : '建图中' }}{{ rotatingDots }}</span>
                     <span v-else-if="proj.status === 'identity_pending'" class="project-tag starting">识别仓库中{{ rotatingDots }}</span>
                     <span v-else-if="proj.status === 'starting'" class="project-tag starting">等待 daemon 就绪{{ rotatingDots }}</span>
                     <span v-else-if="proj.status === 'failed'" class="project-tag error">建图失败</span>

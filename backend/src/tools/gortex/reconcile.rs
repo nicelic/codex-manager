@@ -1464,7 +1464,7 @@ fn is_repo_confirmed_indexed_and_ready(
 
     if input.daemon_alive {
         if let Some(dp) = daemon_entry {
-            if !matches!(dp.status.as_str(), "ready" | "empty") {
+            if dp.rebuilding || !matches!(dp.status.as_str(), "ready" | "empty") {
                 return false;
             }
             if dp.status == "empty" {
@@ -1951,19 +1951,20 @@ pub async fn reconcile_tracks_once() -> bool {
         if !to_provision.is_empty() {
             let mut warns = Vec::new();
             for proj in &to_provision {
-                GortexService::provision_project_gortex_artifacts(
+                if GortexService::provision_project_gortex_artifacts(
                     proj,
                     &exe_str,
                     &install_clone,
                     true,
                     &mut warns,
-                );
+                ) {
+                    need_reload = true;
+                }
                 warm_project_patrol_snapshots(proj);
             }
             for w in warns {
                 warn!("[Gortex Reconcile] 自动部署项目产物警告: {}", w);
             }
-            need_reload = true;
             changed_ui = true;
         }
 
@@ -1990,10 +1991,20 @@ pub async fn reconcile_tracks_once() -> bool {
             }
         }
 
-        for p in &plan.completed_tracking {
-            GortexService::remove_pending_task(p, Some("tracking"));
-            changed_ui = true;
-            info!("[Gortex Track] 巡检确认 track 建图入库完成: {}", p);
+        if !plan.completed_tracking.is_empty() {
+            for p in &plan.completed_tracking {
+                GortexService::remove_pending_task(p, Some("tracking"));
+                changed_ui = true;
+                info!("[Gortex Track] 巡检确认 track 建图入库完成: {}", p);
+            }
+            if let Some(notice) = GortexService::format_track_completed_notice(
+                &plan.completed_tracking,
+                &plan.failed_tracking,
+                &plan.expired_tracking,
+                &stalled_unloaded,
+            ) {
+                GortexService::set_task_notice(Some(notice));
+            }
         }
         for p in &plan.newly_discovered_projects {
             changed_ui = true;

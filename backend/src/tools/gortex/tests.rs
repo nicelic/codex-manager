@@ -5106,5 +5106,304 @@ projects:
             ));
         }
     }
+
+    #[test]
+    fn test_gortex_daemon_status_rebuild_work_outstanding_and_lane_classification() {
+        use crate::tools::gortex::service::{
+            classify_gortex_daemon_repo_with_status, GortexService,
+        };
+        use crate::tools::gortex::types::{
+            GortexDaemonStatusJsonResponse, GortexDaemonTrackedRepo,
+        };
+
+        // 1. Null resilience for newly added daemon status fields
+        let null_extras: GortexDaemonStatusJsonResponse = serde_json::from_str(
+            r#"{
+                "ready": true,
+                "enrichment_complete": null,
+                "work_outstanding": null,
+                "repository_lanes": null,
+                "build_lane": null,
+                "tracked_repos": [
+                    {
+                        "prefix": "AppA",
+                        "path": "C:\\repo\\AppA",
+                        "files": 100,
+                        "nodes": 2000,
+                        "rebuilding": false,
+                        "rebuild_phase": null
+                    }
+                ]
+            }"#,
+        )
+        .expect("daemon status with null extended fields must parse");
+        assert_eq!(null_extras.tracked_repos.len(), 1);
+        assert_eq!(
+            classify_gortex_daemon_repo_with_status(&null_extras.tracked_repos[0], &null_extras),
+            ("ready", false, false)
+        );
+
+        // 2. Explicit rebuilding flag or IndexRepo lane / active retrack_in_progress blocks "ready"
+        let lane_rebuilding: GortexDaemonStatusJsonResponse = serde_json::from_str(
+            r#"{
+                "ready": true,
+                "enrichment_complete": false,
+                "tracked_repos": [
+                    {
+                        "prefix": "FlClash-0.9.0",
+                        "path": "E:\\repo\\FlClash-0.9.0",
+                        "files": 1302,
+                        "nodes": 27336,
+                        "loading": false
+                    }
+                ],
+                "repository_lanes": [
+                    {
+                        "repo": "FlClash-0.9.0",
+                        "holder": {
+                            "kind": "indexer.MultiIndexer.IndexRepo",
+                            "batch": null
+                        }
+                    }
+                ]
+            }"#,
+        )
+        .expect("parse IndexRepo lane");
+        assert_eq!(
+            classify_gortex_daemon_repo_with_status(
+                &lane_rebuilding.tracked_repos[0],
+                &lane_rebuilding
+            ),
+            ("indexing", true, true)
+        );
+
+        let work_rebuilding: GortexDaemonStatusJsonResponse = serde_json::from_str(
+            r#"{
+                "ready": true,
+                "tracked_repos": [
+                    {
+                        "prefix": "FlClash-0.9.0",
+                        "path": "E:\\repo\\FlClash-0.9.0",
+                        "files": 1302,
+                        "nodes": 27336
+                    }
+                ],
+                "work_outstanding": [
+                    {
+                        "prefix": "FlClash-0.9.0",
+                        "kind": "retrack_in_progress",
+                        "phase": "replace",
+                        "recovery_stopped": false
+                    }
+                ]
+            }"#,
+        )
+        .expect("parse retrack_in_progress");
+        assert_eq!(
+            classify_gortex_daemon_repo_with_status(
+                &work_rebuilding.tracked_repos[0],
+                &work_rebuilding
+            ),
+            ("indexing", true, true)
+        );
+
+        // Stopped recovery must NOT falsely lock repo in "indexing"
+        let stopped_work: GortexDaemonStatusJsonResponse = serde_json::from_str(
+            r#"{
+                "ready": true,
+                "tracked_repos": [
+                    {
+                        "prefix": "FlClash-0.9.0",
+                        "path": "E:\\repo\\FlClash-0.9.0",
+                        "files": 1302,
+                        "nodes": 27336
+                    }
+                ],
+                "work_outstanding": [
+                    {
+                        "prefix": "FlClash-0.9.0",
+                        "kind": "retrack_in_progress",
+                        "recovery_stopped": true
+                    }
+                ]
+            }"#,
+        )
+        .expect("parse stopped recovery work");
+        assert_eq!(
+            classify_gortex_daemon_repo_with_status(&stopped_work.tracked_repos[0], &stopped_work),
+            ("ready", false, false)
+        );
+
+        // 3. Slow enrichment / non-full repair sets background_busy without blocking ready
+        let enriching_only: GortexDaemonStatusJsonResponse = serde_json::from_str(
+            r#"{
+                "ready": true,
+                "enrichment_complete": false,
+                "tracked_repos": [
+                    {
+                        "prefix": "FlClash-0.9.0",
+                        "path": "E:\\repo\\FlClash-0.9.0",
+                        "files": 1302,
+                        "nodes": 27336
+                    }
+                ],
+                "repository_lanes": [
+                    {
+                        "repo": "FlClash-0.9.0",
+                        "holder": {
+                            "kind": "indexer.ContractStuckRepair.repairHeld",
+                            "batch": { "requests": 1, "paths": 3, "full": false }
+                        }
+                    }
+                ]
+            }"#,
+        )
+        .expect("parse non-blocking enrichment");
+        assert_eq!(
+            classify_gortex_daemon_repo_with_status(
+                &enriching_only.tracked_repos[0],
+                &enriching_only
+            ),
+            ("ready", false, true)
+        );
+
+        // 4. Missing path still takes precedence over rebuilding
+        let missing_rebuilding = GortexDaemonTrackedRepo {
+            missing: true,
+            rebuilding: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_gortex_daemon_repo_with_status(&missing_rebuilding, &null_extras).0,
+            "missing"
+        );
+
+        // Verify track completed notice formatting ignores overwrite when failures exist
+        assert_eq!(
+            GortexService::format_track_completed_notice(
+                &[r"E:\repo\FlClash".to_string()],
+                &[],
+                &[],
+                &[],
+            ),
+            Some("Gortex 建图已完成并入库就绪: E:\\repo\\FlClash".to_string())
+        );
+        assert_eq!(
+            GortexService::format_track_completed_notice(
+                &[r"C:\a".to_string(), r"C:\b".to_string()],
+                &[],
+                &[],
+                &[],
+            ),
+            Some("已完成 2 个项目的 Gortex 建图并入库就绪。".to_string())
+        );
+        assert_eq!(
+            GortexService::format_track_completed_notice(
+                &[r"C:\a".to_string()],
+                &[(r"C:\b".to_string(), "collision".to_string())],
+                &[],
+                &[],
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn test_reconcile_blocks_rebuilding_repo_and_track_strategy() {
+        use crate::tools::gortex::bridge::{DaemonProbeRepo, DaemonProbeResult};
+        use crate::tools::gortex::reconcile::{
+            evaluate_managed_db_reconciliation, ManagedDbReconcileInput,
+        };
+        use crate::tools::gortex::service::{
+            choose_track_execution_plan, should_reload_after_track, GortexService,
+            TrackExecutionPlan,
+        };
+        use crate::tools::gortex::types::{GortexPendingTask, GortexStoreRepoEntry};
+
+        // 1. Even if status is stale/ready in store, rebuilding=true keeps pending task alive
+        let p = r"C:\repo\rebuilding";
+        let daemon_projs = vec![GortexProjectInfo {
+            path: p.to_string(),
+            status: "ready".to_string(),
+            rebuilding: true,
+            in_daemon: true,
+            ..Default::default()
+        }];
+        let store_repos = vec![GortexStoreRepoEntry {
+            path: p.to_string(),
+            indexed: true,
+            ..Default::default()
+        }];
+        let pending = vec![GortexPendingTask {
+            path: p.to_string(),
+            action: "tracking".to_string(),
+            started_at_unix: 100,
+            message: None,
+        }];
+        let input = ManagedDbReconcileInput {
+            tracked_projects: &[],
+            store_repos: &store_repos,
+            store_available: true,
+            daemon_projs: &daemon_projs,
+            families: &[],
+            config_paths: &[p.to_string()],
+            pending_tasks: &pending,
+            suppressed_paths: &[],
+            daemon_alive: true,
+            daemon_starting: false,
+            trigger_active: false,
+            miss_counts: &std::collections::HashMap::new(),
+            miss_threshold: 3,
+        };
+        let plan = evaluate_managed_db_reconciliation(&input, |_| true);
+        assert!(plan.completed_tracking.is_empty());
+
+        // 2. Execution strategy minimizes duplicate reload / second full IndexRepo
+        assert_eq!(
+            choose_track_execution_plan(false, true, true),
+            TrackExecutionPlan::AlreadyAdmittedByStart
+        );
+        assert_eq!(
+            choose_track_execution_plan(true, true, false),
+            TrackExecutionPlan::DaemonReloadThenFallbackTrack
+        );
+        assert_eq!(
+            choose_track_execution_plan(true, false, false),
+            TrackExecutionPlan::CliTrack
+        );
+        assert_eq!(
+            choose_track_execution_plan(false, true, false),
+            TrackExecutionPlan::DaemonReloadThenFallbackTrack
+        );
+
+        assert!(!should_reload_after_track(false, false, true, false, true));
+        assert!(!should_reload_after_track(true, false, true, false, true));
+        assert!(!should_reload_after_track(false, true, false, false, true));
+        assert!(should_reload_after_track(false, true, true, false, true));
+        assert!(should_reload_after_track(true, false, false, true, true));
+        assert!(should_reload_after_track(true, false, false, false, false));
+
+        // 3. probe_has_active_repo excludes failed/collision/unloaded entries
+        let keys = vec![r"C:\repo\x".to_string()];
+        let probe_rejected = DaemonProbeResult {
+            tracked_repos: vec![DaemonProbeRepo {
+                path: r"C:\repo\x".to_string(),
+                state: "prefix_collision".to_string(),
+                ..Default::default()
+            }],
+        };
+        assert!(!GortexService::probe_has_active_repo(
+            Some(&probe_rejected),
+            &keys
+        ));
+        let probe_ok = DaemonProbeResult {
+            tracked_repos: vec![DaemonProbeRepo {
+                path: r"C:\repo\x".to_string(),
+                state: "ready".to_string(),
+                ..Default::default()
+            }],
+        };
+        assert!(GortexService::probe_has_active_repo(Some(&probe_ok), &keys));
+    }
 }
 

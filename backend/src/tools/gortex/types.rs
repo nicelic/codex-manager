@@ -138,6 +138,8 @@ pub struct GortexStatusResponse {
     pub mcp_client_count: usize,
     #[serde(default)]
     pub gortex_process_count: usize,
+    #[serde(default)]
+    pub background_busy: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -175,6 +177,10 @@ pub struct GortexProjectInfo {
     pub project_mcp_complete: bool,
     #[serde(default)]
     pub project_mcp_agents: Vec<String>,
+    #[serde(default)]
+    pub rebuilding: bool,
+    #[serde(default)]
+    pub background_busy: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -182,8 +188,76 @@ pub struct GortexDaemonStatusJsonResponse {
     pub version: Option<String>,
     pub pid: Option<u32>,
     pub ready: Option<bool>,
+    #[serde(default)]
+    pub enrichment_complete: Option<bool>,
+    #[serde(default)]
+    pub warmup_incomplete: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub warmup_incomplete_reason: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub tracked_repos: Vec<GortexDaemonTrackedRepo>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub work_outstanding: Vec<GortexWorkOutstandingEntry>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub repository_lanes: Vec<GortexRepositoryLaneEntry>,
+    #[serde(default)]
+    pub build_lane: Option<GortexBuildLaneEntry>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
+pub struct GortexWorkOutstandingEntry {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub prefix: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub kind: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub phase: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub passes: Vec<String>,
+    #[serde(default)]
+    pub recovery_stopped: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
+pub struct GortexRepositoryLaneBatch {
+    #[serde(default)]
+    pub requests: usize,
+    #[serde(default)]
+    pub paths: usize,
+    #[serde(default)]
+    pub full: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
+pub struct GortexRepositoryLaneHolder {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub kind: String,
+    #[serde(default)]
+    pub batch: Option<GortexRepositoryLaneBatch>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
+pub struct GortexRepositoryLaneEntry {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub repo: String,
+    #[serde(default)]
+    pub holder: Option<GortexRepositoryLaneHolder>,
+    #[serde(default)]
+    pub batch_admission_waiting: usize,
+    #[serde(default)]
+    pub lane_waiting: usize,
+    #[serde(default)]
+    pub reconcile_queued: usize,
+}
+
+#[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
+pub struct GortexBuildLaneEntry {
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub interactive_queued: usize,
+    #[serde(default)]
+    pub background_queued: usize,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -201,6 +275,12 @@ pub struct GortexDaemonTrackedRepo {
     pub missing: bool,
     #[serde(default)]
     pub loading: bool,
+    #[serde(default)]
+    pub rebuilding: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub rebuild_phase: String,
+    #[serde(default)]
+    pub rebuild_percent: i64,
     #[serde(default)]
     pub unloaded: bool,
     #[serde(default)]
