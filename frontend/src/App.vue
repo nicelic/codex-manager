@@ -111,7 +111,7 @@ const selectedSnipVersion = ref('')
 const snipInstallWorking = ref(false)
 const snipDeleteWorking = ref(false)
 const snipTrustWorking = ref(false)
-const gortex = reactive({ path: '', managedInstalled: false, managedRootExists: false, version: '', installing: false, installed: false, running: false, starting: false, startupPhase: '', anyProcessRunning: false, unmanagedProcessRunning: false, integrationPresent: false, mcpEnabled: false, patrolActive: false, enabledPlatformCount: 0, enabledProjectCount: 0, hasMcpArtifacts: false, processId: 0, activationState: 'not_installed', daemonHealth: 'stopped', takeoverState: '', mcpClientCount: 0, gortexProcessCount: 0, backgroundBusy: false, trackedDetails: [], codexAvailable: false, codexConfigured: false, codexComplete: false, codexEnabled: false, claudeAvailable: false, claudeConfigured: false, claudeComplete: false, claudeEnabled: false, cursorAvailable: false, cursorConfigured: false, cursorComplete: false, cursorEnabled: false, copilotAvailable: false, copilotConfigured: false, copilotComplete: false, copilotEnabled: false, openCodeAvailable: false, openCodeConfigured: false, openCodeComplete: false, openCodeEnabled: false, antigravityAvailable: false, antigravityConfigured: false, antigravityComplete: false, antigravityEnabled: false, geminiAvailable: false, geminiConfigured: false, geminiComplete: false, geminiEnabled: false, codexPrompt: false, codexPromptComplete: false, claudePrompt: false, claudePromptComplete: false, cursorPrompt: false, cursorPromptComplete: false, copilotPrompt: false, copilotPromptComplete: false, openCodePrompt: false, openCodePromptComplete: false, antigravityPrompt: false, antigravityPromptComplete: false, geminiPrompt: false, geminiPromptComplete: false, codexHook: false, codexHookComplete: false, claudeHook: false, claudeHookComplete: false, copilotHook: false, copilotHookComplete: false, openCodeHook: false, openCodeHookComplete: false, antigravityHook: false, antigravityHookComplete: false, geminiHook: false, geminiHookComplete: false, userPath: false, codexTrustStatus: 'not_applicable', codexTrustRequired: false, codexTrustNotice: '', codexTrustSteps: [], trackedProjects: [], projectMCPEnabled: false, projectMCPProjects: [], projectPromptReadyCount: 0, projectPromptTotalCount: 0, gortexDirReadyCount: 0, promptDocSwitches: [], legacyGlobalPromptPresent: false, defaultProject: '', activeTask: null, pendingTasks: [], taskNotice: '', statusKnown: false, loading: true, working: false, installWorking: false, notice: '' })
+const gortex = reactive({ path: '', managedInstalled: false, managedRootExists: false, version: '', installing: false, installed: false, running: false, starting: false, startupPhase: '', anyProcessRunning: false, unmanagedProcessRunning: false, integrationPresent: false, mcpEnabled: false, patrolActive: false, enabledPlatformCount: 0, enabledProjectCount: 0, hasMcpArtifacts: false, processId: 0, activationState: 'not_installed', daemonHealth: 'stopped', takeoverState: '', mcpClientCount: 0, gortexProcessCount: 0, backgroundBusy: false, trackedDetails: [], codexAvailable: false, codexConfigured: false, codexComplete: false, codexEnabled: false, claudeAvailable: false, claudeConfigured: false, claudeComplete: false, claudeEnabled: false, cursorAvailable: false, cursorConfigured: false, cursorComplete: false, cursorEnabled: false, copilotAvailable: false, copilotConfigured: false, copilotComplete: false, copilotEnabled: false, openCodeAvailable: false, openCodeConfigured: false, openCodeComplete: false, openCodeEnabled: false, antigravityAvailable: false, antigravityConfigured: false, antigravityComplete: false, antigravityEnabled: false, geminiAvailable: false, geminiConfigured: false, geminiComplete: false, geminiEnabled: false, codexPrompt: false, codexPromptComplete: false, claudePrompt: false, claudePromptComplete: false, cursorPrompt: false, cursorPromptComplete: false, copilotPrompt: false, copilotPromptComplete: false, openCodePrompt: false, openCodePromptComplete: false, antigravityPrompt: false, antigravityPromptComplete: false, geminiPrompt: false, geminiPromptComplete: false, codexHook: false, codexHookComplete: false, claudeHook: false, claudeHookComplete: false, copilotHook: false, copilotHookComplete: false, openCodeHook: false, openCodeHookComplete: false, antigravityHook: false, antigravityHookComplete: false, geminiHook: false, geminiHookComplete: false, userPath: false, codexTrustStatus: 'not_applicable', codexTrustRequired: false, codexTrustNotice: '', codexTrustSteps: [], trackedProjects: [], projectMCPEnabled: false, projectMCPProjects: [], projectPromptReadyCount: 0, projectPromptTotalCount: 0, gortexDirReadyCount: 0, promptDocSwitches: [], promptLanguage: 'en', legacyGlobalPromptPresent: false, defaultProject: '', activeTask: null, pendingTasks: [], taskNotice: '', statusKnown: false, loading: true, working: false, installWorking: false, notice: '' })
 const gortexDiagnostics = reactive({ loading: false, doctorOk: false, doctorOutput: '', doctorError: '', statusOk: false, statusOutput: '', statusError: '', copiedKind: '' })
 let gortexDiagnosticsCopyTimer = 0
 const gortexDoctorDisplayText = computed(() =>
@@ -1020,6 +1020,9 @@ function applyGortexStatus(data, { silent = false } = {}) {
   gortex.projectPromptTotalCount = Number(data.project_prompt_total_count) || 0
   gortex.gortexDirReadyCount = Number(data.gortex_dir_ready_count) || 0
   gortex.promptDocSwitches = Array.isArray(data.prompt_doc_switches) ? data.prompt_doc_switches : []
+  gortex.promptLanguage = typeof data.prompt_language === 'string' && data.prompt_language.trim()
+    ? data.prompt_language.trim().toLowerCase()
+    : 'en'
   gortex.legacyGlobalPromptPresent = Boolean(data.legacy_global_prompt_present)
   gortex.defaultProject = cleanPathDisplay(data.default_project || '')
   gortex.pendingTasks = Array.isArray(data.pending_tasks)
@@ -2000,6 +2003,53 @@ async function updateGortexPromptDocs(switchesMap) {
     gortex.working = false
     await loadGortexStatus({ silent: true })
   }
+}
+
+
+const gortexPromptLanguageLabel = computed(() =>
+  gortex.promptLanguage === 'zh' ? '中文' : '英文'
+)
+const gortexPromptLanguageButtonText = computed(() =>
+  gortex.promptLanguage === 'zh' ? '提示词/英文' : '提示词/中文'
+)
+
+async function updateGortexPromptLanguage(language) {
+  if (gortexBusy.value || !language || language === gortex.promptLanguage) return
+  gortex.working = true
+  gortex.notice = ''
+  try {
+    const response = await fetchWithTimeout('/api/gortex/prompt-language', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ language }),
+    }, 60000)
+    const responseText = await response.text()
+    let data = {}
+    try { data = responseText ? JSON.parse(responseText) : {} } catch {
+      throw new Error(responseText.trim() || 'Gortex 提示词语言接口返回了无效响应')
+    }
+    if (!response.ok) throw new Error(data.message || responseText.trim() || '切换 Gortex 提示词语言失败')
+    const warningText = Array.isArray(data.warnings) && data.warnings.length ? ` ${data.warnings.join(' ')}` : ''
+    gortex.notice = `${data.message || 'Gortex 提示词语言已切换。'}${warningText}`
+  } catch (error) {
+    gortex.notice = error.message || '切换 Gortex 提示词语言失败'
+  } finally {
+    gortex.working = false
+    await loadGortexStatus({ silent: true })
+  }
+}
+
+function requestGortexPromptLanguageSwitch(event) {
+  if (gortexBusy.value) return
+  const target = gortex.promptLanguage === 'zh' ? 'en' : 'zh'
+  const targetLabel = target === 'zh' ? '中文' : '英文'
+  openConfirmation({
+    title: '切换提示词语言',
+    description: `确认将所有 Gortex 提示词切换为${targetLabel}？系统会先删除当前受管提示词文件和平台规则区块，再重新创建${targetLabel}版本。`,
+    confirmLabel: '确定切换',
+    trigger: event?.currentTarget,
+    onConfirm: () => updateGortexPromptLanguage(target),
+  })
 }
 
 function toggleGortexPromptDoc(docName, enabled) {
@@ -3270,6 +3320,12 @@ onBeforeUnmount(() => {
               <span>仅控制项目 .gortex 目录下的 10 个 .md 提示词文件。勾选时在注册 MCP、项目注册及巡检中生成对应文件；取消勾选会立即删除已生成的对应文件，开关状态持久落盘（移除 MCP 不会重置）。</span>
             </label>
             <div class="gortex-prompt-docs-actions">
+              <span class="gortex-prompt-language-current">当前：{{ gortexPromptLanguageLabel }}</span>
+              <button
+                type="button"
+                :disabled="gortexBusy"
+                @click="requestGortexPromptLanguageSwitch($event)"
+              >{{ gortexPromptLanguageButtonText }}</button>
               <span class="gortex-prompt-docs-count">已启用 {{ gortexEnabledPromptDocCount }}/{{ gortexDisplayPromptDocs.length }}</span>
               <button type="button" :disabled="gortexBusy || !gortexDisplayPromptDocs.length || gortexAllPromptDocsEnabled" @click="setAllGortexPromptDocs(true)">全选</button>
               <button type="button" :disabled="gortexBusy || !gortexAnyPromptDocEnabled" @click="setAllGortexPromptDocs(false)">全不选</button>

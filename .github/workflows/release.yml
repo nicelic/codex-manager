@@ -127,12 +127,28 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          if (-not (Test-Path "gortex/使用gortex-mcp前必读内容.md")) {
-            Write-Error "gortex/ prompt directory or required file is missing from Git checkout! Make sure 'gortex/' is committed before tagging a release."
+          $zhDir = "gortex/gortex母本提示词/中文"
+          $enDir = "gortex/gortex母本提示词/English"
+          $requiredZh = Join-Path $zhDir "使用gortex-mcp前必读内容.md"
+          $requiredEn = Join-Path $enDir "before-using-gortex-mcp.md"
+          if (-not (Test-Path $requiredZh) -or -not (Test-Path $requiredEn)) {
+            Write-Error "Both localized Gortex prompt directories and prerequisite files must be present in Git checkout."
             exit 1
           }
-          Write-Host "Embedded Gortex prompt files:"
-          Get-ChildItem -Path "gortex" -Filter "*.md" | ForEach-Object { Write-Host " - $($_.Name) ($($_.Length) bytes)" }
+          $zhFiles = @(Get-ChildItem -Path $zhDir -Filter "*.md")
+          $enFiles = @(Get-ChildItem -Path $enDir -Filter "*.md")
+          if ($zhFiles.Count -ne 10 -or $enFiles.Count -ne 10) {
+            Write-Error "Expected 10 Chinese and 10 English Gortex prompt documents; found $($zhFiles.Count) and $($enFiles.Count)."
+            exit 1
+          }
+          if (-not ($enFiles.Name -contains "other.md")) {
+            Write-Error "English Gortex prompt filename other.md is missing."
+            exit 1
+          }
+          Write-Host "Embedded Chinese Gortex prompt files:"
+          $zhFiles | ForEach-Object { Write-Host " - $($_.Name) ($($_.Length) bytes)" }
+          Write-Host "Embedded English Gortex prompt files:"
+          $enFiles | ForEach-Object { Write-Host " - $($_.Name) ($($_.Length) bytes)" }
 
       - name: "Run Backend Tests & Clippy"
         shell: pwsh

@@ -122,6 +122,8 @@ pub struct GortexStatusResponse {
     #[serde(default)]
     pub prompt_doc_switches: Vec<GortexPromptDocOption>,
     #[serde(default)]
+    pub prompt_language: String,
+    #[serde(default)]
     pub legacy_global_prompt_present: bool,
     pub default_project: String,
     pub integration_present: bool,
@@ -425,6 +427,12 @@ pub struct GortexPromptDocOption {
 pub struct GortexPromptDocsRequest {
     #[serde(default)]
     pub switches: BTreeMap<String, bool>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct GortexPromptLanguageRequest {
+    #[serde(default)]
+    pub language: String,
 }
 
 #[derive(Debug, Deserialize, Default)]

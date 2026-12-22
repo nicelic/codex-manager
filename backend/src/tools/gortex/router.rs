@@ -10,7 +10,8 @@ use serde_json::json;
 use crate::state::AppState;
 use super::service::GortexService;
 use super::types::{
-    GortexInstallRequest, GortexPlatformActionRequest, GortexPromptDocsRequest, GortexTrackRequest,
+    GortexInstallRequest, GortexPlatformActionRequest, GortexPromptDocsRequest,
+    GortexPromptLanguageRequest, GortexTrackRequest,
 };
 
 #[derive(Debug, Deserialize)]
@@ -280,6 +281,29 @@ pub async fn set_prompt_docs(
     }
 }
 
+pub async fn set_prompt_language(
+    State(state): State<AppState>,
+    Json(payload): Json<GortexPromptLanguageRequest>,
+) -> impl IntoResponse {
+    match GortexService::set_prompt_language(payload.language).await {
+        Ok(res) => {
+            GortexService::sync_app_state_config(&state).await;
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "message": res.message,
+                    "warnings": res.warnings,
+                    "success": true
+                })),
+            )
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "message": err, "success": false })),
+        ),
+    }
+}
+
 pub async fn trust() -> impl IntoResponse {
     match tokio::task::spawn_blocking(GortexService::trust_codex).await {
         Ok(Ok(res)) => (
@@ -424,6 +448,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/gortex/project/register", post(register_project))
         .route("/api/gortex/project/remove", post(remove_project))
         .route("/api/gortex/prompt-docs", post(set_prompt_docs))
+        .route("/api/gortex/prompt-language", post(set_prompt_language))
         .route("/api/gortex/trust", post(trust))
         .route("/api/gortex/diagnostics", post(diagnostics))
         .route("/api/gortex/track", post(track))

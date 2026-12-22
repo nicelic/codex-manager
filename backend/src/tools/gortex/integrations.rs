@@ -1,5 +1,5 @@
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -8,6 +8,11 @@ use super::ownership::{
     gortex_artifact_fingerprint, gortex_json_artifact_fingerprint, gortex_mcp_entry_looks_managed,
     gortex_mcp_registration_allowed, gortex_opencode_entry_looks_managed, gortex_ownership_key,
     read_gortex_ownership, write_gortex_ownership,
+};
+use super::prompt_language::{
+    all_prompt_doc_filenames, embedded_prompt_docs_for_language, prompt_doc_filename,
+    prompt_doc_key_from_name,
+    PromptLanguage, PROMPT_DOC_KEYS,
 };
 use super::types::{GortexCodexTrustInfo, GortexOwnedArtifact, GortexOwnedMCP};
 use crate::common::windows::{
@@ -38,45 +43,66 @@ pub const GORTEX_DEFAULT_PROMPT_FILES: &[&str] = &[
     "其他.md",
 ];
 
-#[derive(rust_embed::RustEmbed)]
-#[folder = "../gortex"]
-pub struct GortexPromptAssets;
+/// Shared by all seven platform/project prompt bodies and the bridge initialize layer; keep both translations semantically aligned.
+pub const GORTEX_TASK_TRACKING_RULE_ZH: &str = r#"## Todo 任务拆分与进度跟进
+
+请积极使用平台内置的 Todo 任务列表拆分并跟进任务进度；若平台不支持 Todo 工具，则在项目根目录下创建 `任务/<任务名称>.md`（UTF-8 编码，同一任务复用同一文件），任务完成后保留该 `.md` 文件，不要删除。
+
+拆分要求：不设总字数、单条字数和任务数量上限，可按复杂度写详细，但每条须具体、可执行、可验收，避免凑数废话。
+
+核对要求：执行前建清单；每推进/完成一步即时对照真实结果更新状态（待办/进行中/已完成/阻塞或跳过）；发现新事项随时补充；最终回复前必须逐项核对全部任务，确认有实际依据后再标记完成，未完成项须如实说明。"#;
+
+pub const GORTEX_TASK_TRACKING_RULE_EN: &str = r#"## Todo task breakdown and progress tracking
+
+Actively use the platform's built-in Todo task list to break down tasks and track progress. If the platform does not support a Todo tool, create `任务/<任务名称>.md` in the project root (UTF-8 encoded; reuse the same file for the same task). Keep the `.md` file after the task is completed; do not delete it.
+
+Task decomposition: there is no upper limit on total length, per-item length, or task count. Write as much detail as the complexity requires, but every item must be specific, actionable, and verifiable; avoid filler added merely to increase the count.
+
+Verification requirements: create the checklist before execution; whenever a step advances or completes, immediately update its status against the actual result (`todo` / `in progress` / `completed` / `blocked` or `skipped`); add newly discovered items at any time; before the final response, verify every task item one by one and mark it completed only when there is actual supporting evidence; report incomplete items truthfully."#;
 
 pub const GORTEX_OPENCODE_PLUGIN_DOC: &str = include_str!("../../../assets/gortex-opencode-plugin.js");
 
+/// Returns the prompt documents for the configured language. The root gortex/ files
+/// remain source mothers; only the two localized directories are embedded at runtime.
 pub fn gortex_embedded_prompt_docs() -> Vec<(String, Vec<u8>)> {
-    let mut map: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    for file in GortexPromptAssets::iter() {
-        let name = file.as_ref().trim().to_string();
-        if name.is_empty() {
-            continue;
-        }
-        if let Some(asset) = GortexPromptAssets::get(&name) {
-            map.insert(name, asset.data.into_owned());
-        }
-    }
-    for &required in GORTEX_DEFAULT_PROMPT_FILES {
-        map.entry(required.to_string()).or_default();
-    }
-    map.into_iter().collect()
+    gortex_embedded_prompt_docs_for_language(crate::tools::gortex::prompt_language::current_prompt_language())
+}
+
+pub fn gortex_embedded_prompt_docs_for_language(language: PromptLanguage) -> Vec<(String, Vec<u8>)> {
+    embedded_prompt_docs_for_language(language)
+        .into_iter()
+        .filter_map(|(key, bytes)| prompt_doc_filename(language, &key).map(|name| (name.to_string(), bytes)))
+        .collect()
 }
 
 pub fn normalize_gortex_prompt_doc_name(raw: &str) -> Option<&'static str> {
-    let target = raw.trim().to_ascii_lowercase();
+    let key = prompt_doc_key_from_name(raw)?;
     GORTEX_DEFAULT_PROMPT_FILES
         .iter()
         .copied()
-        .find(|name| name.to_ascii_lowercase() == target)
+        .find(|name| prompt_doc_key_from_name(name) == Some(key))
 }
 
 pub fn enabled_gortex_prompt_doc_set(
     cfg: &crate::common::AppConfig,
 ) -> std::collections::BTreeSet<String> {
-    GORTEX_DEFAULT_PROMPT_FILES
-        .iter()
-        .filter(|&&name| cfg.is_prompt_doc_enabled(name))
-        .map(|&name| name.to_string())
-        .collect()
+    let language = PromptLanguage::parse(&cfg.gortex_prompt_language);
+    let mut enabled = std::collections::BTreeSet::new();
+    for key in PROMPT_DOC_KEYS {
+        let Some(canonical) = prompt_doc_filename(PromptLanguage::Chinese, key) else {
+            continue;
+        };
+        if !cfg.is_prompt_doc_enabled(canonical) {
+            continue;
+        }
+        // Keep both localized aliases in the set so existing document-switch and
+        // rendering code remains stable while output filenames follow the language.
+        enabled.insert(canonical.to_string());
+        if let Some(name) = prompt_doc_filename(language, key) {
+            enabled.insert(name.to_string());
+        }
+    }
+    enabled
 }
 
 pub const GORTEX_AGENTS: &[&str] = &[
@@ -788,12 +814,12 @@ pub fn upsert_gortex_prompt(path: &Path, body: &str) -> Result<(bool, String), S
     Ok((true, fp))
 }
 
-/// 生成注入各平台全局规则入口的极简内置引导提示词（全量启用基线；具体索引与细则统一位于项目 `.gortex/使用gortex-mcp前必读内容.md`）
+/// 生成注入各平台全局规则入口的极简内置引导提示词（全量启用基线；索引与细则位于当前语言的项目 `.gortex/` 文档）
 ///
 /// [母本同步审查必读]
-/// 本函数及下方 `gortex_builtin_prompt_body_for_docs` 中的内置规则文案与 `gortex/使用gortex-mcp前必读内容.md` 强耦合。
-/// 后续分析或审查代码时，必须同步读取 `gortex/*.md`（尤其是 `gortex/使用gortex-mcp前必读内容.md`）；若上游更新了规范导致母本变动，
-/// 必须检查此处内置引导是否仍是旧口径，并在总结中明确指出需要同步的差异。
+/// 本函数及下方 `gortex_builtin_prompt_body_for_docs` 中的内置规则文案与双语母本、文件名映射强耦合。
+/// 后续分析或审查代码时，必须同步读取根目录 `gortex/*.md`、`gortex母本提示词/中文`、`gortex母本提示词/English`，
+/// 并核对 `prompt_language.rs` 的特殊文件名映射；若上游更新规范或文件名，必须在总结中明确列出需要同步的代码差异。
 pub fn gortex_builtin_prompt_body() -> &'static str {
     r#"## Gortex MCP 协作入口规范
 
@@ -802,6 +828,76 @@ pub fn gortex_builtin_prompt_body() -> &'static str {
 1. **前置必读与未纳管兜底**：使用 Gortex MCP 之前，必须先使用宿主原生只读工具完整读取目标项目下的 `.gortex/使用gortex-mcp前必读内容.md`；**`.gortex/` 目录已经具备各个检索、精读、分析、改码的完整命令需求**，首次调用任一业务门面前，必须先按该索引完整读取对应分文档，**严禁跳过分文档凭 Schema 猜参调用**。若当前目录无此文件，先一跳 `workspace.repos` 核对目标路径是否命中 `members[].path`：命中则改读目标项目下的 `.gortex/使用gortex-mcp前必读内容.md`；未命中说明未纳管，直接使用宿主原生工具。
 2. **严禁 CLI `--help` 与 `help` 干扰**：**严禁在终端运行任何 `gortex` CLI 命令**，绝对不能使用 `gortex --help`、`gortex -help`、`gortex <子命令> --help`、`gortex call` 等（MCP 不可用时直接报错停步）。**严禁调用 `explore`、`view`、`analyze(kind:"help")`、`search(ast, detector:"help")`，严禁开局空转 `capabilities`**（仅严格对照分文档仍报参数错误时，才允许对单个报错操作调一次 `capabilities(detail:"schema")`）。
 3. **跨仓隔离与同会话免重复读取**：多仓或 `unbound_global` 时按工作区匹配 `members[].path` 锁定 `repo` 前缀，非跨仓任务显式限定 `options.repo` 或 `<repo>/` 前缀，不扫描无关项目，亦不随意调用 `set_active_project`。所有已 `track` 项目的 `.gortex/` 同源，**同一会话已完整载入过必读或分文档后，切换至其他已 `track` 项目时无需重复读取**。"#
+}
+
+
+fn gortex_builtin_prompt_body_english_for_docs(
+    enabled_docs: Option<&std::collections::BTreeSet<String>>,
+) -> String {
+    let enabled = enabled_docs.cloned().unwrap_or_else(|| {
+        all_prompt_doc_filenames()
+            .map(str::to_string)
+            .collect()
+    });
+    let required_name = prompt_doc_filename(PromptLanguage::English, "required")
+        .unwrap_or("before-using-gortex-mcp.md");
+    let subdocs = PROMPT_DOC_KEYS
+        .iter()
+        .filter(|&&key| key != "required")
+        .filter_map(|&key| {
+            let zh = prompt_doc_filename(PromptLanguage::Chinese, key)?;
+            let en = prompt_doc_filename(PromptLanguage::English, key)?;
+            if enabled.contains(zh) || enabled.contains(en) {
+                Some(en)
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>();
+    let required_enabled = enabled.contains(GORTEX_REQUIRED_PROMPT_FILE)
+        || enabled.contains(required_name);
+    let enabled_list = subdocs
+        .iter()
+        .map(|name| format!(".gortex/{name}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let read_note = if required_enabled {
+        format!(
+            "1. Prerequisites and untracked fallback: before using Gortex MCP, use a host read-only tool to read .gortex/{required_name} completely. The .gortex directory contains the full command requirements; before the first call to each enabled facade, read its matching document ({enabled_list}) and never guess parameters from the schema. If the current directory has no {required_name}, call workspace.repos once to check members[].path; use the tracked project's document when matched, otherwise use host tools for the untracked directory."
+        )
+    } else if !subdocs.is_empty() {
+        format!(
+            "1. Read enabled facade documents on demand and use the untracked fallback: before the first call to a facade, use a host read-only tool to read the enabled .gortex documents ({enabled_list}). If the current directory has no .gortex directory, call workspace.repos once to check members[].path; if it is not tracked, use host tools for that untracked directory."
+        )
+    } else {
+        "1. Untracked fallback: call the Gortex MCP contract directly; if the directory is not tracked, verify it with workspace.repos and use host tools for that untracked directory.".to_string()
+    };
+    format!(
+        "## Gortex MCP collaboration entry rules\n\nIn tracked projects, all code discovery, search, close reading, analysis, and editing must use the Gortex MCP closed loop; host tools are limited to reading .gortex/*.md rules, reading MCP spill files, Git, compilation, tests, runtime debugging, and untracked or excluded directories. All tools, file operations, and commands must use UTF-8.\n\n{}\n2. No CLI --help or help interference: never run any gortex CLI command, including gortex --help, gortex -help, gortex <subcommand> --help, or gortex call. Never use explore, view, analyze(kind:\"help\"), search(ast, detector:\"help\"), or an empty capabilities probe. Only after a strict document comparison still produces a parameter validation error may you call capabilities(detail:\"schema\") once for that operation.\n3. Repository isolation and same-session reuse: in multi-repository or unbound_global work, resolve the repository prefix with workspace.repos, use the <repo>/ prefix where required, do not scan unrelated projects, and do not switch the active project casually. Tracked projects share the same .gortex contract, so a document already read in the same session does not need to be read again.\n",
+        read_note
+    )
+}
+
+pub fn gortex_builtin_prompt_body_for_language(
+    language: PromptLanguage,
+    enabled_docs: Option<&std::collections::BTreeSet<String>>,
+) -> String {
+    let body = if matches!(language, PromptLanguage::English) {
+        gortex_builtin_prompt_body_english_for_docs(enabled_docs)
+    } else if let Some(enabled) = enabled_docs {
+        gortex_builtin_prompt_body_for_docs_zh(Some(enabled))
+    } else {
+        gortex_builtin_prompt_body().to_string()
+    };
+    let task_rule = match language {
+        PromptLanguage::Chinese => GORTEX_TASK_TRACKING_RULE_ZH,
+        PromptLanguage::English => GORTEX_TASK_TRACKING_RULE_EN,
+    };
+    if body.contains(task_rule) {
+        body
+    } else {
+        format!("{}\n\n{}", body.trim_end(), task_rule)
+    }
 }
 
 fn is_all_prompt_docs_enabled(enabled_docs: &std::collections::BTreeSet<String>) -> bool {
@@ -815,6 +911,13 @@ fn is_all_prompt_docs_enabled(enabled_docs: &std::collections::BTreeSet<String>)
 /// - 若存在已勾选的分文档，仅列举当前已勾选的文件名，避免“空指文档”；
 /// - 若全不选（0/10），仅保留 MCP 闭环/UTF-8/禁 CLI `--help`/多仓隔离等底层规范，不提及 `.gortex/`。
 pub fn gortex_builtin_prompt_body_for_docs(
+    enabled_docs: Option<&std::collections::BTreeSet<String>>,
+) -> String {
+    let language = crate::tools::gortex::prompt_language::current_prompt_language();
+    gortex_builtin_prompt_body_for_language(language, enabled_docs)
+}
+
+fn gortex_builtin_prompt_body_for_docs_zh(
     enabled_docs: Option<&std::collections::BTreeSet<String>>,
 ) -> String {
     let Some(enabled) = enabled_docs else {
@@ -875,15 +978,144 @@ pub fn gortex_builtin_prompt_body_for_docs(
     )
 }
 
-/// 根据 UI 开关动态渲染项目级 `.gortex/*.md` 写入内容：
-/// - 保持 `gortex/` 母本源码完全只读，仅在写入生产项目 `.gortex/使用gortex-mcp前必读内容.md` 时剔除未勾选分文档的索引引用；
-/// - 其余 9 份子文档或全选态原样透传母本字节，不做任何改写。
+fn render_english_required_prompt_doc_bytes(
+    raw_bytes: &[u8],
+    enabled: &BTreeSet<String>,
+) -> Vec<u8> {
+    let text = String::from_utf8_lossy(raw_bytes);
+    let has_crlf = text.contains("\r\n");
+    let line_ending = if has_crlf { "\r\n" } else { "\n" };
+    let enabled_key = |key: &str| {
+        prompt_doc_filename(PromptLanguage::Chinese, key)
+            .map(|name| enabled.contains(name))
+            .unwrap_or(false)
+            || prompt_doc_filename(PromptLanguage::English, key)
+                .map(|name| enabled.contains(name))
+                .unwrap_or(false)
+    };
+    let edit_enabled = enabled_key("edit");
+    let mut out_lines: Vec<String> = Vec::new();
+
+    for raw_line in normalize_gortex_line_endings(&text).lines() {
+        let mut line = raw_line.to_string();
+
+        if line.starts_with("  - **Daily core") {
+            let items = [
+                ("search", "before code search, read `.gortex/search.md`"),
+                (
+                    "read",
+                    "before close-reading source/files, read `.gortex/read.md`",
+                ),
+                ("edit", "before editing, read `.gortex/edit.md`"),
+            ]
+            .into_iter()
+            .filter(|(key, _)| enabled_key(key))
+            .map(|(_, value)| value)
+            .collect::<Vec<_>>();
+            if items.is_empty() {
+                continue;
+            }
+            line = format!("  - **Daily core (read before the first call)**: {}.", items.join("; "));
+        } else if line.starts_with("  - **Specialized advanced facades") {
+            let items = [
+                ("refactor", "`.gortex/refactor.md` (semantic refactoring, rename/delete)"),
+                (
+                    "change",
+                    "`.gortex/change.md` (pre-change impact and write-receipt checks)",
+                ),
+                (
+                    "analyze",
+                    "`.gortex/analyze.md` (static graph analysis and architecture metrics)",
+                ),
+                (
+                    "relations",
+                    "`.gortex/relations.md` (relation graph hub `relations`)",
+                ),
+                ("trace", "`.gortex/trace.md` (trace hub `trace`)"),
+                (
+                    "other",
+                    "`.gortex/other.md` (`session` unlock and `capabilities` fallback notes)",
+                ),
+            ]
+            .into_iter()
+            .filter(|(key, _)| enabled_key(key))
+            .map(|(_, value)| value)
+            .collect::<Vec<_>>();
+            if items.is_empty() {
+                continue;
+            }
+            line = format!(
+                "  - **Specialized advanced facades (read before the first call to the corresponding facade)**: {}.",
+                items.join(", ")
+            );
+        } else if line.starts_with("Rule: stable editing route") && !edit_enabled {
+            line = line.replace(" (details in `.gortex/edit.md`)", "");
+        } else if line.contains("Follow the subdocument for expansion, three-failure circuit breaking, and timeout verification.")
+            && !edit_enabled
+        {
+            line = line.replace(
+                " Follow the subdocument for expansion, three-failure circuit breaking, and timeout verification.",
+                "",
+            );
+        } else if line.starts_with("> Summary (general analysis/editing path") {
+            let search_step = if enabled_key("search") {
+                "read `.gortex/search.md` and use `search` to locate precisely"
+            } else {
+                "use `search` to locate precisely"
+            };
+            let read_step = if enabled_key("read") {
+                "read `.gortex/read.md` and use unfolded `read` to inspect source"
+            } else {
+                "use unfolded `read` to inspect source"
+            };
+            let rel_step = if enabled_key("relations") {
+                "read `.gortex/relations.md` and use `relations` to check impact"
+            } else {
+                "use `relations` to check impact"
+            };
+            let edit_step = match (enabled_key("edit"), enabled_key("refactor")) {
+                (true, true) => "read `.gortex/edit.md`/`.gortex/refactor.md` and perform stable edits",
+                (true, false) => "read `.gortex/edit.md` and perform stable edits",
+                (false, true) => "read `.gortex/refactor.md` and perform stable edits",
+                (false, false) => "perform stable edits",
+            };
+            let extra_docs = ["change", "trace", "analyze"]
+                .into_iter()
+                .filter(|key| enabled_key(key))
+                .map(|key| format!("`{}`", key))
+                .collect::<Vec<_>>();
+            let extra_clause = if extra_docs.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "For {}, read the matching `.md` before selecting an operation; ",
+                    extra_docs.join(", ")
+                )
+            };
+            line = format!(
+                "> Summary (general analysis/editing path; **before each first call to an enabled facade, first read its matching `.gortex/*.md` subdocument**): `workspace.repos` identifies the repository prefix → {} → {} → {} → {} → native compile/test/`git` closes the loop. {}**never run any Gortex CLI command from a terminal (including `--help`/`-help`), never call `help`, and never issue an empty `capabilities` probe**.",
+                search_step, read_step, rel_step, edit_step, extra_clause
+            );
+        }
+
+        out_lines.push(line);
+    }
+
+    let mut rendered = out_lines.join(line_ending);
+    if text.ends_with('\n') && !rendered.ends_with('\n') {
+        rendered.push_str(line_ending);
+    }
+    rendered.into_bytes()
+}
+
+/// 根据 UI 开关动态渲染当前语言的项目级 `.gortex/*.md` 写入内容：
+/// - 保持根目录 `gortex/` 母本源码完全只读；中文与英文总览文档都按当前开关裁剪未启用分文档的索引引用；
+/// - 其余 9 份子文档或全选态原样透传对应语言目录中的嵌入字节，不做额外改写。
 ///
 /// [母本同步审查必读]
-/// 本函数按 `gortex/使用gortex-mcp前必读内容.md` 的固定行首与固定文案（`  - **日常核心`、`  - **专项进阶`、
-/// `铁律：稳态编辑路由总纲`、`> 总结（通用分析与改码主链路`）执行动态裁剪与重建。
-/// 后续若用户改进了 `gortex/使用gortex-mcp前必读内容.md` 或新增/改名了分文档，审查时必须扫描读取 `gortex/*.md`
-/// 核对这些锚点行与硬编码条目是否失效；若母本已变化而此处尚未适配，必须在分析总结中明确列出。
+/// 中文总览按中文锚点裁剪，英文总览按英文锚点裁剪；两种语言的特殊文件名均由 `prompt_language.rs` 映射。
+/// 后续若用户改进根目录 `gortex/*.md`、双语目录或新增/改名分文档，审查时必须同步读取三处母本并核对这些锚点与映射；
+/// 若母本或文件名变化而此处尚未适配，必须在分析总结中明确列出。
 pub fn render_gortex_prompt_doc_bytes(
     doc_name: &str,
     raw_bytes: &[u8],
@@ -892,8 +1124,13 @@ pub fn render_gortex_prompt_doc_bytes(
     let Some(enabled) = enabled_docs else {
         return raw_bytes.to_vec();
     };
-    if doc_name != GORTEX_REQUIRED_PROMPT_FILE || is_all_prompt_docs_enabled(enabled) {
+    let language = crate::tools::gortex::prompt_language::current_prompt_language();
+    let required_name = prompt_doc_filename(language, "required").unwrap_or(GORTEX_REQUIRED_PROMPT_FILE);
+    if doc_name != required_name || is_all_prompt_docs_enabled(enabled) {
         return raw_bytes.to_vec();
+    }
+    if matches!(language, PromptLanguage::English) {
+        return render_english_required_prompt_doc_bytes(raw_bytes, enabled);
     }
 
     let text = String::from_utf8_lossy(raw_bytes);

@@ -87,6 +87,10 @@ pub struct AppConfig {
     pub gortex_project_mcp_switches: BTreeMap<String, bool>,
     #[serde(default, deserialize_with = "deserialize_gortex_switch_map")]
     pub gortex_prompt_doc_switches: BTreeMap<String, bool>,
+    /// Prompt language for all Gortex documents, platform blocks, and bridge text.
+    /// `en` is the first-run default; localized filenames are resolved from stable IDs.
+    #[serde(default = "default_gortex_prompt_language")]
+    pub gortex_prompt_language: String,
 }
 
 pub const UPSTREAM_API_KEY_PLACEHOLDER: &str = "PUT_YOUR_UPSTREAM_API_KEY_HERE";
@@ -119,6 +123,10 @@ fn default_retry_status_codes() -> String {
     "100-199,300-399,401-407,409-499,500-503,505-523,525-599".to_string()
 }
 
+fn default_gortex_prompt_language() -> String {
+    "en".to_string()
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
@@ -140,6 +148,7 @@ impl Default for AppConfig {
             gortex_platform_switches: BTreeMap::new(),
             gortex_project_mcp_switches: BTreeMap::new(),
             gortex_prompt_doc_switches: BTreeMap::new(),
+            gortex_prompt_language: default_gortex_prompt_language(),
         }
     }
 }
@@ -384,6 +393,7 @@ impl AppConfig {
         self.gortex_platform_switches = other.gortex_platform_switches.clone();
         self.gortex_project_mcp_switches = other.gortex_project_mcp_switches.clone();
         self.gortex_prompt_doc_switches = other.gortex_prompt_doc_switches.clone();
+        self.gortex_prompt_language = other.gortex_prompt_language.clone();
     }
 
     pub fn has_any_patrol_target(&self) -> bool {
@@ -436,6 +446,13 @@ impl AppConfig {
             norm_prompt_docs.insert(trimmed, v);
         }
         self.gortex_prompt_doc_switches = norm_prompt_docs;
+
+        let language = self.gortex_prompt_language.trim().to_ascii_lowercase();
+        self.gortex_prompt_language = if matches!(language.as_str(), "zh" | "cn" | "中文" | "chinese") {
+            "zh".to_string()
+        } else {
+            "en".to_string()
+        };
     }
 
     pub fn load_or_default<P: AsRef<Path>>(path: P) -> Self {

@@ -12,6 +12,9 @@ use super::bridge::{query_daemon_probe_outcome, DaemonProbeOutcome};
 use super::integrations::*;
 use super::ownership::*;
 use super::project_mcp::*;
+use super::prompt_language::{
+    all_prompt_doc_filenames, prompt_doc_filename, prompt_doc_key_from_name, PromptLanguage,
+};
 use super::reconcile::{
     clear_mcp_patrol_snapshots, ensure_gortex_watch_config,
     invalidate_global_agent_patrol_snapshots, invalidate_project_patrol_snapshots,
@@ -3181,12 +3184,18 @@ impl GortexService {
             .filter(|&&a| app_cfg.is_platform_mcp_enabled(a))
             .count();
 
+        let prompt_language = PromptLanguage::parse(&app_cfg.gortex_prompt_language);
         let enabled_prompt_docs = enabled_gortex_prompt_doc_set(&app_cfg);
         let prompt_doc_switches: Vec<GortexPromptDocOption> = GORTEX_DEFAULT_PROMPT_FILES
             .iter()
-            .map(|&name| GortexPromptDocOption {
-                name: name.to_string(),
-                enabled: enabled_prompt_docs.contains(name),
+            .filter_map(|&canonical| {
+                let key = prompt_doc_key_from_name(canonical)?;
+                let localized = prompt_doc_filename(prompt_language, key)?;
+                Some(GortexPromptDocOption {
+                    name: localized.to_string(),
+                    enabled: enabled_prompt_docs.contains(localized)
+                        || enabled_prompt_docs.contains(canonical),
+                })
             })
             .collect();
 
@@ -3487,6 +3496,7 @@ impl GortexService {
             project_prompt_total_count,
             gortex_dir_ready_count,
             prompt_doc_switches,
+            prompt_language: app_cfg.gortex_prompt_language.clone(),
             legacy_global_prompt_present,
             default_project,
             integration_present,
@@ -5182,7 +5192,10 @@ impl GortexService {
             Ok(GortexOperationResponse {
                 message: format!(
                     "已保存项目提示词开关（启用 {}/{} 个文档）。",
-                    enabled_set.len(),
+                    GORTEX_DEFAULT_PROMPT_FILES
+                        .iter()
+                        .filter(|name| enabled_set.contains(**name))
+                        .count(),
                     GORTEX_DEFAULT_PROMPT_FILES.len()
                 ),
                 warnings: if warnings.is_empty() { None } else { Some(warnings) },
@@ -5190,6 +5203,130 @@ impl GortexService {
         })
         .await
         .map_err(|e| format!("更新项目提示词开关失败: {}", e))??;
+
+        Ok(resp)
+    }
+
+
+    pub async fn set_prompt_language(
+        raw_language: String,
+    ) -> Result<GortexOperationResponse, String> {
+        let target = PromptLanguage::parse(&raw_language);
+        let target_code = target.code().to_string();
+        let _op_guard = gortex_lifecycle_lock().lock().await;
+        let resp = tokio::task::spawn_blocking(move || -> Result<GortexOperationResponse, String> {
+            let _pause_guard = pause_reconcile();
+            let exe = Self::get_executable_path();
+            let exe_opt = if exe.is_file() {
+                Some(exe.to_string_lossy().to_string())
+            } else {
+                None
+            };
+            let install_root = Self::get_install_dir();
+            let config_path = install_root.join("config").join("gortex").join("config.yaml");
+            let current = Self::read_app_config();
+            if PromptLanguage::parse(&current.gortex_prompt_language) == target {
+                return Ok(GortexOperationResponse {
+                    message: format!("提示词语言已经是 {}。", target.label()),
+                    warnings: None,
+                });
+            }
+
+            let updated_cfg = Self::update_app_config_and_sync(|cfg| {
+                cfg.gortex_prompt_language = target_code.clone();
+            })?;
+            let enabled_set = enabled_gortex_prompt_doc_set(&updated_cfg);
+            let all_names = all_prompt_doc_filenames()
+                .map(str::to_string)
+                .collect::<Vec<_>>();
+
+            let ownership_snapshot = read_gortex_ownership(&install_root).unwrap_or_default();
+            let mut all_projects =
+                Self::collect_all_known_project_paths(&config_path, exe_opt.as_deref());
+            for owned_proj in gortex_all_projects_from_ownership(&ownership_snapshot) {
+                if !path_list_contains(&all_projects, &owned_proj) {
+                    all_projects.push(owned_proj);
+                }
+            }
+
+            let mut warnings = Vec::new();
+            // Remove every localized project document before recreating the target language.
+            for project in &all_projects {
+                for warning in remove_project_prompt_docs_by_names(
+                    project,
+                    &install_root,
+                    &all_names,
+                ) {
+                    if !warnings.contains(&warning) {
+                        warnings.push(warning);
+                    }
+                }
+            }
+
+            for project in &all_projects {
+                if updated_cfg.is_project_mcp_enabled(project) && Path::new(project).is_dir() {
+                    for warning in ensure_project_gortex_docs_mode_with_filter(
+                        project,
+                        &install_root,
+                        true,
+                        Some(&enabled_set),
+                    ) {
+                        if !warnings.contains(&warning) {
+                            warnings.push(warning);
+                        }
+                    }
+                    if gortex_agent_available("cursor") || gortex_cursor_rule_path(project).is_file() {
+                        for warning in upsert_project_cursor_rule_owned_with_docs(
+                            project,
+                            &install_root,
+                            Some(&enabled_set),
+                        ) {
+                            if !warnings.contains(&warning) {
+                                warnings.push(warning);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // sync_global_prompt_for_agent removes the managed block before writing
+            // the target language, preserving user text around the block.
+            let mut global_warnings = Vec::new();
+            for &agent in GORTEX_AGENTS {
+                if updated_cfg.is_platform_mcp_enabled(agent) {
+                    Self::sync_global_prompt_for_agent(
+                        agent,
+                        &updated_cfg,
+                        gortex_agent_available(agent),
+                        &mut global_warnings,
+                    );
+                } else {
+                    Self::sync_global_prompt_for_agent(
+                        agent,
+                        &updated_cfg,
+                        false,
+                        &mut global_warnings,
+                    );
+                }
+            }
+            for warning in global_warnings {
+                if !warnings.contains(&warning) {
+                    warnings.push(warning);
+                }
+            }
+
+            refresh_watch_enforcer_snapshots(&config_path, &Self::get_project_registry_path());
+            if updated_cfg.has_any_patrol_target() {
+                warm_mcp_patrol_snapshots(&all_projects);
+            }
+
+            Ok(GortexOperationResponse {
+                message: format!("已切换全部 Gortex 提示词为 {}。", target.label()),
+                warnings: if warnings.is_empty() { None } else { Some(warnings) },
+            })
+        })
+        .await
+        .map_err(|e| format!("切换 Gortex 提示词语言失败: {}", e))??;
 
         Ok(resp)
     }

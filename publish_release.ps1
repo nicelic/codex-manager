@@ -6,9 +6,18 @@ if (-not $root) { $root = Get-Location }
 
 # 0. Verify gortex/ prompt assets exist and are committed in Git before publishing
 $gortexDir = Join-Path $root "gortex"
-$requiredPrompt = Join-Path $gortexDir "使用gortex-mcp前必读内容.md"
-if (-not (Test-Path $requiredPrompt)) {
-    Write-Error "Missing embedded prompt assets at $requiredPrompt! Ensure gortex/ exists before publishing."
+$zhPromptDir = Join-Path $gortexDir "gortex母本提示词\中文"
+$enPromptDir = Join-Path $gortexDir "gortex母本提示词\English"
+$requiredZhPrompt = Join-Path $zhPromptDir "使用gortex-mcp前必读内容.md"
+$requiredEnPrompt = Join-Path $enPromptDir "before-using-gortex-mcp.md"
+if (-not (Test-Path $requiredZhPrompt) -or -not (Test-Path $requiredEnPrompt)) {
+    Write-Error "Missing Chinese/English Gortex prompt assets. Ensure both localized directories exist before publishing."
+    exit 1
+}
+$zhPromptFiles = @(Get-ChildItem -Path $zhPromptDir -Filter "*.md")
+$enPromptFiles = @(Get-ChildItem -Path $enPromptDir -Filter "*.md")
+if ($zhPromptFiles.Count -ne 10 -or $enPromptFiles.Count -ne 10) {
+    Write-Error "Expected 10 Chinese and 10 English Gortex prompt files; found $($zhPromptFiles.Count) and $($enPromptFiles.Count)."
     exit 1
 }
 $gitTrackedGortex = & git -C $root ls-files -- gortex

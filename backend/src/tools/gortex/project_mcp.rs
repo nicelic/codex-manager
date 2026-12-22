@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use super::integrations::{
     codex_toml_entry_matches_expected, extract_codex_gortex_section, gortex_agent_available,
-    gortex_all_project_rule_files, gortex_builtin_prompt_body, gortex_builtin_prompt_body_for_docs,
+    gortex_all_project_rule_files, gortex_builtin_prompt_body_for_docs,
     gortex_cursor_frontmatter_info, gortex_cursor_rule_path, gortex_embedded_prompt_docs,
     gortex_legacy_project_rule_files, gortex_marked_block, gortex_prompt_block,
     join_codex_toml_with_block, normalize_gortex_line_endings,
@@ -13,6 +13,9 @@ use super::integrations::{
     remove_gortex_prompt, render_codex_toml_block, render_gortex_prompt_doc_bytes,
     upsert_gortex_cursor_prompt, GORTEX_AGENTS, GORTEX_DEFAULT_PROMPT_FILES,
     GORTEX_REQUIRED_PROMPT_FILE,
+};
+use super::prompt_language::{
+    all_prompt_doc_filenames, current_prompt_language, prompt_doc_filename,
 };
 use super::ownership::{
     gortex_artifact_fingerprint, gortex_delete_project_mcp_record,
@@ -685,17 +688,14 @@ pub fn ensure_project_gortex_docs_mode_with_filter(
     let is_doc_enabled = |name: &str| enabled_docs.map(|set| set.contains(name)).unwrap_or(true);
 
     let mut enabled_entries: Vec<(String, Vec<u8>)> = Vec::new();
-    let mut disabled_names: BTreeSet<String> = BTreeSet::new();
-    for &default_name in GORTEX_DEFAULT_PROMPT_FILES {
-        if !is_doc_enabled(default_name) {
-            disabled_names.insert(default_name.to_string());
-        }
-    }
+    // Remove every localized filename before recreating the selected language. This
+    // prevents a language switch from leaving stale Chinese/English files behind.
+    let mut disabled_names: BTreeSet<String> =
+        all_prompt_doc_filenames().map(str::to_string).collect();
     for (name, bytes) in embedded_docs {
         if is_doc_enabled(&name) {
+            disabled_names.remove(&name);
             enabled_entries.push((name, bytes));
-        } else {
-            disabled_names.insert(name);
         }
     }
 
@@ -885,6 +885,12 @@ pub fn ensure_project_gortex_prompt_docs_with_cursor(
     };
 
     gortex_delete_project_prompt_records(&mut ownership, &project_clean);
+    for name in all_prompt_doc_filenames() {
+        let stale = gortex_dir.join(name);
+        if stale.is_file() {
+            let _ = fs::remove_file(stale);
+        }
+    }
 
     for (name, embedded_bytes) in gortex_embedded_prompt_docs() {
         let target = gortex_dir.join(&name);
@@ -921,8 +927,8 @@ pub fn ensure_project_gortex_prompt_docs_with_cursor(
 
     let cursor_rule = gortex_cursor_rule_path(&project_clean);
     if cursor_available {
-        let builtin_body = gortex_builtin_prompt_body();
-        match upsert_gortex_cursor_prompt(&cursor_rule, builtin_body) {
+        let builtin_body = gortex_builtin_prompt_body_for_docs(None);
+        match upsert_gortex_cursor_prompt(&cursor_rule, &builtin_body) {
             Ok((_, fp)) => {
                 gortex_project_prompt_record(
                     &mut ownership,
@@ -1036,13 +1042,9 @@ pub fn remove_project_gortex_prompt_docs(
                 warnings.push(format!("删除项目 .gortex 目录失败 ({}): {}", gortex_dir.display(), e));
             }
         } else {
-            let mut managed_names: std::collections::BTreeSet<String> = GORTEX_DEFAULT_PROMPT_FILES
-                .iter()
-                .map(|s| (*s).to_string())
-                .collect();
-            for (name, _) in gortex_embedded_prompt_docs() {
-                managed_names.insert(name);
-            }
+            // 删除中文与英文两套受管文件，避免语言切换或升级后残留另一版本。
+            let managed_names: std::collections::BTreeSet<String> =
+                all_prompt_doc_filenames().map(str::to_string).collect();
 
             for fname in managed_names {
                 let fpath = gortex_dir.join(&fname);
@@ -1391,22 +1393,35 @@ pub fn inspect_project_gortex_status_with_prompt_docs(
         }
     }
 
+    let prompt_language = current_prompt_language();
     let enabled_target_docs: Vec<&str> = GORTEX_DEFAULT_PROMPT_FILES
         .iter()
-        .copied()
-        .filter(|&name| enabled_docs.map(|set| set.contains(name)).unwrap_or(true))
+        .filter(|&&name| enabled_docs.map(|set| set.contains(name)).unwrap_or(true))
+        .filter_map(|&name| {
+            prompt_doc_filename(
+                prompt_language,
+                super::prompt_language::prompt_doc_key_from_name(name)?,
+            )
+        })
         .collect();
     let disabled_target_docs: Vec<&str> = GORTEX_DEFAULT_PROMPT_FILES
         .iter()
-        .copied()
-        .filter(|&name| !enabled_docs.map(|set| set.contains(name)).unwrap_or(true))
+        .filter(|&&name| !enabled_docs.map(|set| set.contains(name)).unwrap_or(true))
+        .filter_map(|&name| {
+            prompt_doc_filename(
+                prompt_language,
+                super::prompt_language::prompt_doc_key_from_name(name)?,
+            )
+        })
         .collect();
 
     let (prompt_configured, prompt_complete) = if enabled_target_docs.is_empty() {
         (false, false)
     } else {
-        let required_doc_exists = if enabled_target_docs.contains(&GORTEX_REQUIRED_PROMPT_FILE) {
-            gortex_dir.join(GORTEX_REQUIRED_PROMPT_FILE).is_file()
+        let required_doc_name =
+            prompt_doc_filename(prompt_language, "required").unwrap_or(GORTEX_REQUIRED_PROMPT_FILE);
+        let required_doc_exists = if enabled_target_docs.contains(&required_doc_name) {
+            gortex_dir.join(required_doc_name).is_file()
         } else {
             enabled_target_docs
                 .iter()

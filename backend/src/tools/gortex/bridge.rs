@@ -12,10 +12,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::integrations::{
-    enabled_gortex_prompt_doc_set, gortex_embedded_prompt_docs, GORTEX_DEFAULT_PROMPT_FILES,
-    GORTEX_REQUIRED_PROMPT_FILE,
+    enabled_gortex_prompt_doc_set, gortex_embedded_prompt_docs_for_language,
+    GORTEX_DEFAULT_PROMPT_FILES, GORTEX_REQUIRED_PROMPT_FILE,
+    GORTEX_TASK_TRACKING_RULE_EN, GORTEX_TASK_TRACKING_RULE_ZH,
 };
 use super::service::GortexService;
+use super::prompt_language::{
+    all_prompt_doc_filenames, current_prompt_language, prompt_doc_filename,
+    prompt_doc_key_from_name, PromptLanguage,
+};
 use crate::common::process::is_pid_alive;
 use crate::common::windows::{
     canonicalize_clean, canonicalize_or_clean, clean_path_str, get_user_profile_dir,
@@ -604,9 +609,9 @@ struct BridgePromptSwitchCache {
 }
 
 fn default_all_enabled_prompt_docs() -> BTreeSet<String> {
-    GORTEX_DEFAULT_PROMPT_FILES
-        .iter()
-        .map(|&name| name.to_string())
+    // No config file means first-run defaults: both localized aliases are enabled.
+    all_prompt_doc_filenames()
+        .map(str::to_string)
         .collect()
 }
 
@@ -722,31 +727,39 @@ fn classify_tool_error_target(tool_name: &str) -> Option<ToolErrorTarget> {
 }
 
 /// 第 3 步（从内置母本原样抽取各命令完整基准模板）：
-/// 直接读取编译期嵌入的 `gortex/*.md` 母本（`GortexPromptAssets`），抽取每个门面的
+/// 读取当前语言目录中编译期嵌入的 Gortex 母本，抽取每个门面的
 /// `完整基准调用模板（工具：`xxx`...）` 区块并原样返回：
 /// - 只返回出错工具自身的完整模板列表，绝不混入其他工具或整篇参数字典；
 /// - 母本 `gortex/relations.md`（6 条）与 `gortex/analyze.md`（7 条）保持作者精简后的原样内容，不自行增改；
 /// - 以后用户只需维护 `gortex/*.md` 母本并重新编译，桥接报错模板自动同步更新，无需人工二次复制。
 ///
 /// [母本同步审查必读]
-/// 1. 编译期绑定：`GortexPromptAssets` 在编译阶段嵌入 `../gortex/*.md`，修改母本后必须重新编译 exe（并在生产环境执行移除/重注册或重启桥接进程）才会生效；
-/// 2. 审查强扫描义务：后期任何人或 AI 审查/分析本文件模板与纠偏逻辑时，**必须先完整扫描并读取仓库 `gortex/*.md` 最新母本**，逐一核对：
+/// 1. 编译期绑定：当前语言从 `gortex/gortex母本提示词/中文` 或 `gortex/gortex母本提示词/English` 内嵌；修改任一母本后必须重新编译 exe（并在生产环境执行移除/重注册或重启桥接进程）才会生效；
+/// 2. 审查强扫描义务：后期任何人或 AI 审查/分析本文件模板与纠偏逻辑时，**必须先完整读取根目录 `gortex/*.md` 原始母本，并核对 `prompt_language.rs` 的中英文文件名映射**，逐一核对：
 ///    - 本函数标题/终止边界（`"完整基准调用模板"` + ``（工具：`{tool}` `` 与 `` `operation` ``/`参数说明`/`### `/`## `/`---`）是否仍能完整命中母本；
 ///    - 下方 `gortex_tool_override_description_for_docs`、`rewrite_edit_tool_schema`、`build_tool_error_hint_with_docs` 中硬编码的 `Contract:` / Schema / 红线提示是否仍与最新 `gortex/*.md` 一致；
-/// 3. 差异必报原则：一旦发现代码内硬编码契约、抽取规则或已编译提示词与 `gortex/*.md` 母本存在任何陈旧或不一致之处，**必须在审查总结中明确列出变化与差异点**，严禁默不作声跳过。
+/// 3. 文件名变更必报：若提示词文件名、特殊英文文件名或映射表发生变化，审查时必须明确列出受影响代码引用并提醒 AI 先同步文件名；
+/// 4. 差异必报原则：一旦发现代码内硬编码契约、抽取规则或已编译提示词与 `gortex/*.md` 母本存在任何陈旧或不一致之处，**必须在审查总结中明确列出变化与差异点**，严禁默不作声跳过。
 pub fn extract_benchmark_templates_block(md_text: &str, tool_name: &str) -> Option<String> {
     let normalized = md_text.replace("\r\n", "\n").replace('\r', "\n");
     let lines: Vec<&str> = normalized.lines().collect();
-    let needle = format!("（工具：`{}`", tool_name);
+    let zh_needle = format!("（工具：`{}`", tool_name);
+    let en_needle = format!("(tool: `{}`", tool_name);
     let start_idx = lines
         .iter()
-        .position(|line| line.contains("完整基准调用模板") && line.contains(&needle))?;
+        .position(|line| {
+            let has_heading = line.contains("完整基准调用模板")
+                || line.contains("Complete baseline template");
+            let has_tool = line.contains(&zh_needle) || line.contains(&en_needle);
+            has_heading && has_tool
+        })?;
 
     let mut end_idx = lines.len();
     for (offset, line) in lines[start_idx + 1..].iter().enumerate() {
         let trimmed = line.trim();
         if trimmed.starts_with("`operation`")
             || trimmed.starts_with("参数说明")
+            || trimmed.starts_with("Parameter notes")
             || trimmed.starts_with("### ")
             || trimmed.starts_with("## ")
             || trimmed.starts_with("---")
@@ -765,10 +778,17 @@ pub fn extract_benchmark_templates_block(md_text: &str, tool_name: &str) -> Opti
     Some(lines[start_idx..end_idx].join("\n"))
 }
 
-fn cached_benchmark_templates() -> &'static BTreeMap<&'static str, String> {
-    static TEMPLATES: OnceLock<BTreeMap<&'static str, String>> = OnceLock::new();
-    TEMPLATES.get_or_init(|| {
-        let docs: BTreeMap<String, String> = gortex_embedded_prompt_docs()
+fn cached_benchmark_templates_for_language(
+    language: PromptLanguage,
+) -> &'static BTreeMap<&'static str, String> {
+    static ZH_TEMPLATES: OnceLock<BTreeMap<&'static str, String>> = OnceLock::new();
+    static EN_TEMPLATES: OnceLock<BTreeMap<&'static str, String>> = OnceLock::new();
+    let templates = match language {
+        PromptLanguage::Chinese => &ZH_TEMPLATES,
+        PromptLanguage::English => &EN_TEMPLATES,
+    };
+    templates.get_or_init(|| {
+        let docs: BTreeMap<String, String> = gortex_embedded_prompt_docs_for_language(language)
             .into_iter()
             .map(|(name, bytes)| (name, String::from_utf8_lossy(&bytes).to_string()))
             .collect();
@@ -789,7 +809,10 @@ fn cached_benchmark_templates() -> &'static BTreeMap<&'static str, String> {
 
         let mut out = BTreeMap::new();
         for target in targets {
-            let doc_name = tool_error_target_doc_name(target);
+            let logical_name = tool_error_target_doc_name(target);
+            let doc_name = prompt_doc_key_from_name(logical_name)
+                .and_then(|key| prompt_doc_filename(language, key))
+                .unwrap_or(logical_name);
             let tool_name = tool_error_target_name(target);
             if let Some(md_text) = docs.get(doc_name) {
                 if let Some(block) = extract_benchmark_templates_block(md_text, tool_name) {
@@ -799,6 +822,10 @@ fn cached_benchmark_templates() -> &'static BTreeMap<&'static str, String> {
         }
         out
     })
+}
+
+fn cached_benchmark_templates() -> &'static BTreeMap<&'static str, String> {
+    cached_benchmark_templates_for_language(current_prompt_language())
 }
 
 pub fn get_benchmark_templates_for_tool(tool_name: &str) -> Option<&'static str> {
@@ -859,15 +886,64 @@ fn extract_live_state_suffix(existing: &str) -> Option<&str> {
 
 /// 第 4 步（握手引导与 UI 开关联动）：
 /// 根据当前已启用的 `.gortex/*.md` 动态生成 `initialize.instructions`：
-/// - 全选时返回 `GORTEX_MCP_INITIALIZE_INSTRUCTIONS` 原文；
+/// - 全选时以 `GORTEX_MCP_INITIALIZE_INSTRUCTIONS` 为基础，并追加当前语言的任务拆分与进度跟进规则；
 /// - 取消某业务门面文档时，不再要求模型去读不存在的 `.gortex/<门面名>.md`；
 /// - 取消 `使用gortex-mcp前必读内容.md` 或全不选时，移除不存在的必读/目录要求，仅保留底层 MCP 闭环与禁 CLI `--help` 约束。
+fn build_mcp_initialize_instructions_english(
+    enabled_docs: Option<&BTreeSet<String>>,
+) -> String {
+    let Some(enabled) = enabled_docs else {
+        return format!("Gortex MCP is mandatory. Use UTF-8 for every tool, file, and command. Read .gortex/before-using-gortex-mcp.md before using the facades; never run a Gortex CLI command or use help as discovery.\n\n{}", GORTEX_TASK_TRACKING_RULE_EN);
+    };
+    let required = enabled.contains("使用gortex-mcp前必读内容.md")
+        || enabled.contains("before-using-gortex-mcp.md");
+    let facades = [
+        ("search.md", "search"),
+        ("read.md", "read"),
+        ("edit.md", "edit"),
+        ("refactor.md", "refactor"),
+        ("change.md", "change"),
+        ("relations.md", "relations"),
+        ("trace.md", "trace"),
+        ("analyze.md", "analyze"),
+        ("other.md", "session"),
+    ];
+    let names = facades
+        .iter()
+        .filter(|(file, _)| enabled.contains(*file))
+        .map(|(_, name)| *name)
+        .collect::<Vec<_>>();
+    let step_one = if required && !names.is_empty() {
+        format!(
+            "1. Before using Gortex MCP, read .gortex/before-using-gortex-mcp.md with a host read-only tool. Before each enabled facade, read its .gortex document first: {}.",
+            names.join("/")
+        )
+    } else if required {
+        "1. Before using Gortex MCP, read .gortex/before-using-gortex-mcp.md with a host read-only tool.".to_string()
+    } else if !names.is_empty() {
+        format!(
+            "1. Read the enabled .gortex facade documents before their first call: {}.",
+            names.join("/")
+        )
+    } else {
+        "1. No project prompt documents are enabled; follow the tool contract directly.".to_string()
+    };
+    let base = format!(
+        "Gortex MCP mandatory guidance: every tool, file operation, and command must use UTF-8. {} 2. Never run gortex --help, gortex -help, gortex <subcommand> --help, gortex call, or any Gortex CLI command. Never use explore, view, analyze(kind:\"help\"), search(ast, detector:\"help\"), or an empty capabilities probe. 3. Use Gortex MCP for tracked-source discovery, reading, analysis, and editing; host tools are for .gortex rules, spill files, Git, build/test/debug, and untracked directories. 4. In multi-repository work, resolve the <repo>/ prefix with workspace.repos and do not scan unrelated projects.",
+        step_one
+    );
+    format!("{base}\n\n{}", GORTEX_TASK_TRACKING_RULE_EN)
+}
+
 pub fn build_mcp_initialize_instructions(enabled_docs: Option<&BTreeSet<String>>) -> String {
+    if matches!(current_prompt_language(), PromptLanguage::English) {
+        return build_mcp_initialize_instructions_english(enabled_docs);
+    }
     if is_all_prompt_docs_enabled_opt(enabled_docs) {
-        return GORTEX_MCP_INITIALIZE_INSTRUCTIONS.to_string();
+        return format!("{}\n\n{}", GORTEX_MCP_INITIALIZE_INSTRUCTIONS, GORTEX_TASK_TRACKING_RULE_ZH);
     }
     let Some(enabled) = enabled_docs else {
-        return GORTEX_MCP_INITIALIZE_INSTRUCTIONS.to_string();
+        return format!("{}\n\n{}", GORTEX_MCP_INITIALIZE_INSTRUCTIONS, GORTEX_TASK_TRACKING_RULE_ZH);
     };
 
     let required_enabled = enabled.contains(GORTEX_REQUIRED_PROMPT_FILE);
@@ -920,10 +996,11 @@ pub fn build_mcp_initialize_instructions(enabled_docs: Option<&BTreeSet<String>>
         "5. 多仓/`unbound_global` 先调 `workspace.repos` 锁 `repo` 前缀，同会话切换已 `track` 项目无需重复读取已加载的 `.gortex/` 文档。"
     };
 
-    format!(
+    let base = format!(
         "Gortex MCP 强制使用引导：全程（含所有工具调用、文件读写与终端命令）必须使用 UTF-8 编码，使用其他编码或格式须事先经用户明确确认；{}2. 严禁在终端运行任何 `gortex` CLI 命令，绝对不能使用 `gortex --help` / `gortex -help` / `gortex <子命令> --help` / `gortex call`；3. 代码探测、精读、分析与编辑必须全程使用 Gortex MCP 闭环，避免与宿主原生读写/搜索/编辑工具混用；原生工具仅用于{}；{}{}",
         step_one, allow_docs, step_four, step_five
-    )
+    );
+    format!("{base}\n\n{}", GORTEX_TASK_TRACKING_RULE_ZH)
 }
 
 pub fn inject_mcp_initialize_instructions(raw_line: &str) -> Option<String> {
@@ -985,10 +1062,43 @@ macro_rules! gortex_neutral_desc {
 /// 本函数内 `search` / `read` / `edit` / `refactor` 的 `Contract:` 摘要为硬编码文本（因上游 gortex 更新而改母本时容易遗漏同步）。
 /// 后续分析或审查此处时，必须对照最新 `gortex/search.md`、`gortex/read.md`、`gortex/edit.md`、`gortex/refactor.md` 原文逐项核验；
 /// 若母本参数/模板已变更而此处仍是旧契约，须在分析总结中显式指出需同步更新。
+fn gortex_tool_override_description_english(
+    name: &str,
+    enabled_docs: Option<&BTreeSet<String>>,
+) -> String {
+    let required_on = enabled_docs
+        .map(|set| set.contains("before-using-gortex-mcp.md") || set.contains(GORTEX_REQUIRED_PROMPT_FILE))
+        .unwrap_or(true);
+    let suffix = " Use UTF-8, keep the MCP closed loop, and never run a Gortex CLI help command.";
+    match name {
+        "search" => format!("Search code, symbols, files, and knowledge assets. Read .gortex/search.md before the first call when enabled.{}", suffix),
+        "read" => format!("Read files, symbols, editing context, and history. Read .gortex/read.md before the first call when enabled.{}", suffix),
+        "edit" => format!("Edit files, symbols, and atomic batches. Read .gortex/edit.md before the first call when enabled.{}", suffix),
+        "refactor" => format!("Perform semantic renames and safe deletes. Read .gortex/refactor.md before the first call when enabled.{}", suffix),
+        "change" => format!("Assess change impact, signature compatibility, tests, and receipts. Read .gortex/change.md when enabled.{}", suffix),
+        "relations" => format!("Query callers, callees, implementations, imports, and references. Read .gortex/relations.md when enabled.{}", suffix),
+        "trace" => format!("Trace bounded call chains, data flow, taint, control flow, and graph walks. Read .gortex/trace.md when enabled.{}", suffix),
+        "analyze" => format!("Run graph analysis and architecture metrics. Pass a valid kind explicitly; never use help. Read .gortex/analyze.md when enabled.{}", suffix),
+        "workspace" | "workspace_admin" => {
+            if required_on {
+                format!("Use the tracked project rules in .gortex/before-using-gortex-mcp.md.{}", suffix)
+            } else {
+                format!("Inspect workspace repositories and index state.{}", suffix)
+            }
+        }
+        "session" => format!("Manage session editing mode and workflow phases. Read .gortex/other.md when enabled.{}", suffix),
+        "capabilities" => format!("Use only after a validation error to inspect one exact schema; never probe at startup.{}", suffix),
+        _ => format!("Call the Gortex MCP tool according to its schema.{}", suffix),
+    }
+}
+
 fn gortex_tool_override_description_for_docs(
     name: &str,
     enabled_docs: Option<&BTreeSet<String>>,
 ) -> String {
+    if matches!(current_prompt_language(), PromptLanguage::English) {
+        return gortex_tool_override_description_english(name, enabled_docs);
+    }
     let required_on = is_prompt_doc_enabled_opt(GORTEX_REQUIRED_PROMPT_FILE, enabled_docs);
     let other_on = is_prompt_doc_enabled_opt("其他.md", enabled_docs);
 
@@ -1097,50 +1207,38 @@ fn set_schema_prop_description(
 /// `EDIT_FIELD_DESCS` 中的 11 个字段约束硬编码自 `gortex/edit.md`；若上游 gortex 调整 `edit` 参数结构且母本已更新，
 /// 审查时需读取 `gortex/edit.md` 比对是否过期，并在总结中报告差异。
 fn rewrite_edit_tool_schema(props: &mut serde_json::Map<String, Value>) {
-    const EDIT_FIELD_DESCS: &[(&str, &str)] = &[
-        (
-            "operation",
-            "Must be 'file', 'symbol', 'write', or 'batch'. Always pass explicitly.",
-        ),
-        (
-            "target",
-            "Required ONLY for file/write ({file:'<repo>/path'}) or symbol ({symbol:'<repo>/path::Sym'}). FORBIDDEN for operation='batch'.",
-        ),
-        (
-            "match",
-            "Exact existing substring (3-8 unique lines). ONLY for operation='file' or 'symbol'. Do NOT use old_string at top level; FORBIDDEN for batch.",
-        ),
-        (
-            "replacement",
-            "Replacement text. ONLY for operation='file' or 'symbol'. Do NOT use new_string at top level; FORBIDDEN for batch.",
-        ),
+    const EN: &[(&str, &str)] = &[
+        ("operation", "Must be 'file', 'symbol', 'write', or 'batch'. Always pass explicitly."),
+        ("target", "Required ONLY for file/write ({file:'<repo>/path'}) or symbol ({symbol:'<repo>/path::Sym'}). FORBIDDEN for operation='batch'."),
+        ("match", "Exact existing substring (3-8 unique lines). ONLY for operation='file' or 'symbol'. Do NOT use old_string at top level; FORBIDDEN for batch."),
+        ("replacement", "Replacement text. ONLY for operation='file' or 'symbol'. Do NOT use new_string at top level; FORBIDDEN for batch."),
         ("content", "Complete file text. ONLY for operation='write'."),
-        (
-            "changes",
-            "ONLY for operation='batch' (2-6 items, no null). Every item MUST specify op: 'edit_file'{path,old_string,new_string,replace_all?}, 'edit_symbol'{id,old_source,new_source}, 'move_file'{source,destination,expected_sha256?}, or 'delete_file'{path,expected_sha256?}. FORBIDDEN inside changes[]: match, replacement, target.",
-        ),
-        (
-            "guard",
-            "ONLY for operation='file': {expected_occurrences?: number}. Do NOT put base_sha here (put base_sha in options).",
-        ),
-        (
-            "options",
-            "FORBIDDEN: repo, project, workspace, scope. Allowed: base_sha/mutation_id/physical_evidence/digest (file/symbol/write), replace_all/allow_parse_errors (file), allow_parse_errors (write), transaction_id/status_only (batch).",
-        ),
-        (
-            "dry_run",
-            "Optional boolean (default false; pass false on real edits). file/symbol/write return unified-diff preview; batch dry_run:true only checks dependency order/paths (does NOT verify old_string/old_source match on disk). FORBIDDEN with options.physical_evidence:true.",
-        ),
-        (
-            "commit_evidence",
-            "Optional 'v1' ONLY for operation='batch' on initial write: attaches per-file before_sha256/after_sha256 and replacement byte offsets.",
-        ),
-        (
-            "output",
-            "Omit for file/symbol/write in normal calls. For batch omit or {compact:false}.",
-        ),
+        ("changes", "ONLY for operation='batch' (2-6 items, no null). Every item MUST specify op: 'edit_file'{path,old_string,new_string,replace_all?}, 'edit_symbol'{id,old_source,new_source}, 'move_file'{source,destination,expected_sha256?}, or 'delete_file'{path,expected_sha256?}. FORBIDDEN inside changes[]: match, replacement, target."),
+        ("guard", "ONLY for operation='file': {expected_occurrences?: number}. Do NOT put base_sha here (put base_sha in options)."),
+        ("options", "FORBIDDEN: repo, project, workspace, scope. Allowed: base_sha/mutation_id/physical_evidence/digest (file/symbol/write), replace_all/allow_parse_errors (file), allow_parse_errors (write), transaction_id/status_only (batch)."),
+        ("dry_run", "Optional boolean (default false; pass false on real edits). file/symbol/write return unified-diff preview; batch dry_run:true only checks dependency order/paths (does NOT verify old_string/old_source match on disk). FORBIDDEN with options.physical_evidence:true."),
+        ("commit_evidence", "Optional 'v1' ONLY for operation='batch' on initial write: attaches per-file before_sha256/after_sha256 and replacement byte offsets."),
+        ("output", "Omit for file/symbol/write in normal calls. For batch omit or {compact:false}."),
     ];
-    for &(key, desc) in EDIT_FIELD_DESCS {
+    const ZH: &[(&str, &str)] = &[
+        ("operation", "必须显式传 file、symbol、write 或 batch。"),
+        ("target", "仅 file/write 需要 {file:'<repo>/path'} 或 symbol 需要 {symbol:'<repo>/path::Sym'}；operation=batch 禁止传 target。"),
+        ("match", "精确的原文片段（3~8 行唯一锚点）。仅 file 或 symbol 使用；顶层禁止使用 old_string，batch 禁止此字段。"),
+        ("replacement", "替换后的文本。仅 file 或 symbol 使用；顶层禁止使用 new_string，batch 禁止此字段。"),
+        ("content", "完整文件内容。仅 write 使用。"),
+        ("changes", "仅 batch 使用（2~6 项，禁止 null）。每项必须显式写 op：edit_file{path,old_string,new_string,replace_all?}、edit_symbol{id,old_source,new_source}、move_file{source,destination,expected_sha256?} 或 delete_file{path,expected_sha256?}；changes[] 内禁止 match、replacement、target。"),
+        ("guard", "仅 file 使用：{expected_occurrences?: number}。不要把 base_sha 放在 guard 中，base_sha 必须放在 options。"),
+        ("options", "禁止传 repo、project、workspace、scope。允许：file/symbol/write 的 base_sha/mutation_id/physical_evidence/digest，file 的 replace_all/allow_parse_errors，write 的 allow_parse_errors，batch 的 transaction_id/status_only。"),
+        ("dry_run", "可选布尔值（默认 false，真实修改建议显式传 false）。file/symbol/write 返回 unified-diff；batch 的 dry_run:true 只检查依赖顺序与路径生命周期，不核对磁盘 old_string/old_source；禁止与 options.physical_evidence:true 同传。"),
+        ("commit_evidence", "仅 batch 初次真实写盘时可选传 'v1'，返回各文件 before_sha256/after_sha256 与替换字节偏移证据。"),
+        ("output", "file/symbol/write 通常省略。batch 省略或传 {compact:false}；禁止传 output:null 或 compact:true。"),
+    ];
+    let descriptions = if matches!(current_prompt_language(), PromptLanguage::English) {
+        EN
+    } else {
+        ZH
+    };
+    for &(key, desc) in descriptions {
         set_schema_prop_description(props, key, desc);
     }
 }
@@ -1156,11 +1254,51 @@ fn rewrite_edit_tool_schema(props: &mut serde_json::Map<String, Value>) {
 /// - 审查或排查“AI 仍按旧模板报错”问题时，必须先扫描读取对应 `gortex/*.md` 母本全文，核对：
 ///   1) 动态抽取的 `完整基准调用模板` 区块是否包含最新模板（及是否重新编译了二进制）；
 ///   2) 硬编码前置红线文案是否与最新母本产生冲突或漂移；一旦发现变化，必须在最终总结中如实说明。
+fn build_tool_error_hint_english(
+    target: ToolErrorTarget,
+    err_text: &str,
+) -> String {
+    let lower = err_text.to_ascii_lowercase();
+    if lower.contains("tool_blocked_by_mode") {
+        return "[Gortex correction] Editing is locked. Call session(operation:\"planning_mode\", arguments:{mode:\"editing\"}) and retry.".to_string();
+    }
+    if lower.contains("tool_out_of_phase") {
+        return "[Gortex correction] The workflow phase blocks this call. Call session(operation:\"workflow\", arguments:{action:\"advance\"}) or stop the workflow, then retry.".to_string();
+    }
+    if lower.contains("no_lsp_for") {
+        return "[Gortex correction] No LSP is ready for this language. Stop retrying the LSP operation and use native compilation checks and edit.file.".to_string();
+    }
+    if lower.contains("file_not_indexed") {
+        return "[Gortex correction] The target is not a code-symbol file. Do not reindex-loop; use read(operation:\"file\", ...) or the native tool.".to_string();
+    }
+    if target == ToolErrorTarget::Analyze
+        && (lower.contains("expensive analysis already running") || lower.contains("enrichment"))
+    {
+        return "[Gortex correction] Heavy graph analysis is single-flight and requires enrichment_complete; call it serially after warm-up.".to_string();
+    }
+    let tool_name = tool_error_target_name(target);
+    let doc_name = prompt_doc_key_from_name(tool_error_target_doc_name(target))
+        .and_then(|key| prompt_doc_filename(PromptLanguage::English, key))
+        .unwrap_or("before-using-gortex-mcp.md");
+    let lead = format!(
+        "[Gortex correction] Re-read .gortex/{doc_name} and copy the documented template exactly before retrying {tool_name}."
+    );
+    let template = get_benchmark_templates_for_tool(tool_name).unwrap_or("");
+    if template.is_empty() {
+        lead
+    } else {
+        format!("{lead}\n{template}")
+    }
+}
+
 fn build_tool_error_hint_with_docs(
     target: ToolErrorTarget,
     err_text: &str,
     enabled_docs: Option<&BTreeSet<String>>,
 ) -> String {
+    if matches!(current_prompt_language(), PromptLanguage::English) {
+        return build_tool_error_hint_english(target, err_text);
+    }
     let lower = err_text.to_ascii_lowercase();
     if lower.contains("tool_blocked_by_mode") {
         return "[Gortex 纠偏] 当前处于规划锁定模式，先调用 session(operation:\"planning_mode\", arguments:{mode:\"editing\"}) 解锁后再重试。".to_string();
@@ -1399,7 +1537,13 @@ pub fn rewrite_mcp_tools_list_response_with_docs(
 
         if name == "analyze" {
             if let Some(kind_obj) = props.get_mut("kind").and_then(|v| v.as_object_mut()) {
-                let kind_desc = if analyze_doc_on {
+                let kind_desc = if matches!(current_prompt_language(), PromptLanguage::English) {
+                    if analyze_doc_on {
+                        "Required analysis kind (see .gortex/analyze.md; never omit it or pass \"help\")."
+                    } else {
+                        "Required analysis kind; never omit it or pass \"help\"."
+                    }
+                } else if analyze_doc_on {
                     "必填分析类型（见 .gortex/analyze.md；严禁省略或传 \"help\"）。"
                 } else {
                     "必填分析类型（严禁省略或传 \"help\"）。"
@@ -1416,7 +1560,11 @@ pub fn rewrite_mcp_tools_list_response_with_docs(
             set_schema_prop_description(
                 props,
                 "target",
-                "按 .gortex/read.md 选填单一属性：file、symbol、symbols 或 artifact（history 可传 symbol 或省略 target）。",
+                if matches!(current_prompt_language(), PromptLanguage::English) {
+                    "Select one target property from file, symbol, symbols, or artifact according to .gortex/read.md."
+                } else {
+                    "按 .gortex/read.md 选填单一属性：file、symbol、symbols 或 artifact（history 可传 symbol 或省略 target）。"
+                },
             );
         } else if name == "edit" && edit_doc_on {
             rewrite_edit_tool_schema(props);
