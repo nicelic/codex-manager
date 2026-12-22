@@ -872,8 +872,13 @@ fn gortex_builtin_prompt_body_english_for_docs(
     } else {
         "1. Untracked fallback: call the Gortex MCP contract directly; if the directory is not tracked, verify it with workspace.repos and use host tools for that untracked directory.".to_string()
     };
+    let host_tools = if enabled.is_empty() {
+        "reading MCP spill files, Git, compilation, tests, runtime debugging, and untracked or excluded directories"
+    } else {
+        "reading .gortex/*.md rules, reading MCP spill files, Git, compilation, tests, runtime debugging, and untracked or excluded directories"
+    };
     format!(
-        "## Gortex MCP collaboration entry rules\n\nIn tracked projects, all code discovery, search, close reading, analysis, and editing must use the Gortex MCP closed loop; host tools are limited to reading .gortex/*.md rules, reading MCP spill files, Git, compilation, tests, runtime debugging, and untracked or excluded directories. All tools, file operations, and commands must use UTF-8.\n\n{}\n2. No CLI --help or help interference: never run any gortex CLI command, including gortex --help, gortex -help, gortex <subcommand> --help, or gortex call. Never use explore, view, analyze(kind:\"help\"), search(ast, detector:\"help\"), or an empty capabilities probe. Only after a strict document comparison still produces a parameter validation error may you call capabilities(detail:\"schema\") once for that operation.\n3. Repository isolation and same-session reuse: in multi-repository or unbound_global work, resolve the repository prefix with workspace.repos, use the <repo>/ prefix where required, do not scan unrelated projects, and do not switch the active project casually. Tracked projects share the same .gortex contract, so a document already read in the same session does not need to be read again.\n",
+        "## Gortex MCP collaboration entry rules\n\nIn tracked projects, all code discovery, search, close reading, analysis, and editing must use the Gortex MCP closed loop; host tools are limited to {host_tools}. All tools, file operations, and commands must use UTF-8.\n\n{}\n2. No CLI --help or help interference: never run any gortex CLI command, including gortex --help, gortex -help, gortex <subcommand> --help, or gortex call. Never use explore, view, analyze(kind:\"help\"), search(ast, detector:\"help\"), or an empty capabilities probe. Only after a strict document comparison still produces a parameter validation error may you call capabilities(detail:\"schema\") once for that operation.\n3. Repository isolation and same-session reuse: in multi-repository or unbound_global work, resolve the repository prefix with workspace.repos, use the <repo>/ prefix where required, do not scan unrelated projects, and do not switch the active project casually. Tracked projects share the same .gortex contract, so a document already read in the same session does not need to be read again.\n",
         read_note
     )
 }

@@ -1070,10 +1070,22 @@ fn gortex_tool_override_description_english(
         .map(|set| set.contains("before-using-gortex-mcp.md") || set.contains(GORTEX_REQUIRED_PROMPT_FILE))
         .unwrap_or(true);
     let suffix = " Use UTF-8, keep the MCP closed loop, and never run a Gortex CLI help command.";
-    match name {
+    let doc_enabled = |key: &str| {
+        enabled_docs
+            .map(|set| {
+                prompt_doc_filename(PromptLanguage::Chinese, key)
+                    .map(|name| set.contains(name))
+                    .unwrap_or(false)
+                    || prompt_doc_filename(PromptLanguage::English, key)
+                        .map(|name| set.contains(name))
+                        .unwrap_or(false)
+            })
+            .unwrap_or(true)
+    };
+    let mut description = match name {
         "search" => format!("Search code, symbols, files, and knowledge assets. Read .gortex/search.md before the first call when enabled.{}", suffix),
-        "read" => format!("Read files, symbols, editing context, and history. Read .gortex/read.md before the first call when enabled.{}", suffix),
-        "edit" => format!("Edit files, symbols, and atomic batches. Read .gortex/edit.md before the first call when enabled.{}", suffix),
+        "read" => format!("Read files, symbols, editing context, and history. Read .gortex/read.md before the first call when enabled. Contract: use read.symbols for source batches, keep compress_bodies=false, and cap output.max_bytes at 52000.{}", suffix),
+        "edit" => format!("Edit files, symbols, and atomic batches. Read .gortex/edit.md before the first call when enabled. Contract: operation='batch' uses changes with old_string/new_string; never pass top-level old_string/new_string or target/match/replacement for batch.{}", suffix),
         "refactor" => format!("Perform semantic renames and safe deletes. Read .gortex/refactor.md before the first call when enabled.{}", suffix),
         "change" => format!("Assess change impact, signature compatibility, tests, and receipts. Read .gortex/change.md when enabled.{}", suffix),
         "relations" => format!("Query callers, callees, implementations, imports, and references. Read .gortex/relations.md when enabled.{}", suffix),
@@ -1086,10 +1098,36 @@ fn gortex_tool_override_description_english(
                 format!("Inspect workspace repositories and index state.{}", suffix)
             }
         }
-        "session" => format!("Manage session editing mode and workflow phases. Read .gortex/other.md when enabled.{}", suffix),
+        "session" => match (required_on, doc_enabled("other")) {
+            (true, true) => format!("Use the tracked project rules in .gortex/before-using-gortex-mcp.md and the session notes in .gortex/other.md.{}", suffix),
+            (false, true) => format!("Manage session editing mode and workflow phases. Read .gortex/other.md when enabled.{}", suffix),
+            (true, false) => format!("Use the tracked project rules in .gortex/before-using-gortex-mcp.md.{}", suffix),
+            (false, false) => format!("Manage session editing mode and workflow phases.{}", suffix),
+        },
         "capabilities" => format!("Use only after a validation error to inspect one exact schema; never probe at startup.{}", suffix),
         _ => format!("Call the Gortex MCP tool according to its schema.{}", suffix),
+    };
+
+    for (key, file) in [
+        ("required", "before-using-gortex-mcp.md"),
+        ("search", "search.md"),
+        ("read", "read.md"),
+        ("edit", "edit.md"),
+        ("refactor", "refactor.md"),
+        ("change", "change.md"),
+        ("relations", "relations.md"),
+        ("trace", "trace.md"),
+        ("analyze", "analyze.md"),
+        ("other", "other.md"),
+    ] {
+        if !doc_enabled(key) {
+            description = description
+                .replace(&format!(" Read .gortex/{file} before the first call when enabled."), "")
+                .replace(&format!(" Read .gortex/{file} when enabled."), "")
+                .replace(&format!(" Use the tracked project rules in .gortex/{file}."), "")
+        }
     }
+    description
 }
 
 fn gortex_tool_override_description_for_docs(
@@ -1415,7 +1453,7 @@ pub fn inject_tool_call_error_hint_with_docs(
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        if msg.contains("[Gortex 纠偏]") {
+        if msg.contains("[Gortex 纠偏]") || msg.contains("[Gortex correction]") {
             return None;
         }
         let hint = build_tool_error_hint_with_docs(target, &msg, enabled_docs);
@@ -1437,7 +1475,7 @@ pub fn inject_tool_call_error_hint_with_docs(
     if let Some(items) = result.get("content").and_then(|v| v.as_array()) {
         for item in items {
             if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
-                if t.contains("[Gortex 纠偏]") {
+                if t.contains("[Gortex 纠偏]") || t.contains("[Gortex correction]") {
                     return None;
                 }
                 if !combined.is_empty() {
