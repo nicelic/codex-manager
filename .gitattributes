@@ -1,0 +1,3 @@
+# Ensure embedded English Gortex prompt documents always check out with LF
+# line endings (even when core.autocrlf=true on Windows CI runners).
+gortex/gortex母本提示词/English/*.md text eol=lf
