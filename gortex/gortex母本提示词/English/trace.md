@@ -3,7 +3,7 @@
 > 1. `trace.flow`, `trace.taint`, and `trace.path` calculate from the committed base graph (they do not include unsaved edit buffers; if calling `path`/`call_chain` immediately after an `edit` write, add top-level `"require_fresh": true`, `"freshness_scope": "relations"`, and an absolute RFC3339 `"wait_deadline"`).
 > 2. `trace.cfg` supports only `function`/`method` and is limited to **7 languages** (`go, python, javascript, typescript, java, rust, ruby`); do not call it for other languages.
 > 3. The `trace.graph` DSL has at most 5 pipeline stages. `path=<prefix>` matches the graph storage path prefix directly (**multi-repository mode requires the `<repo>/` prefix**!).
-> 4. **False `accepted_by` error warning**: when `target.file` is passed by mistake, the server error may falsely list `flow`/`path`/`taint` in `accepted_by` as supported operations — no `trace` facade accepts `target.file`; pass `symbol` or `query` strictly according to the endpoint type below.
+> 4. **False `accepted_by` error warning**: when `target.file` is passed by mistake, the server error may falsely list `flow`/`path`/`taint` in `accepted_by` as supported operations — no `trace` operation accepts `target.file`; pass `symbol` or `query` strictly according to the endpoint type below.
 > 5. **52 KB budget and zero prohibition**: tracing can grow through combinations. Use normal first-hop limits (`taint: 10~20`, `call_chain: 20~40`, `graph: 25~50`, `walk.token_budget: 3000~6000`); pass `"max_bytes": 52000` explicitly for the first 5 operations; never set `limit`/`max_bytes`/`token_budget`/`max_tokens` to `0`.
 ### 10. `trace` — cross-function path, data-flow, taint, and control-flow tracing (flat facade, 7 operations)
 Complete baseline templates (tool: `trace`):

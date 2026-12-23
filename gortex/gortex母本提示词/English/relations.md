@@ -38,7 +38,7 @@ Other parameter positions:
       The last 3 (`references`, `declaration`, `import_path`) forbid `repo`/`project`/`workspace`/`scope` and other repository selectors.
     Confidence filters (distinguish `cluster` precisely):
       `min_tier` (confidence descending: `"lsp_resolved" > "lsp_dispatch" > "ast_resolved" > "ast_inferred" > "text_matched"`): supported by `callers`, `dependencies`, `usages`, `implementations`, `overrides`, `hierarchy`, `dependents`, `references` (8 operations, **not `cluster`**).
-      `include_speculative` (boolean): supported by `callers`, `dependencies`, `usages`, `implementations`, `overrides`, `hierarchy`, `dependents` (7 operations, **not `cluster` or `references`).
+      `include_speculative` (boolean): supported by `callers`, `dependencies`, `usages`, `implementations`, `overrides`, `hierarchy`, `dependents` (7 operations, **not `cluster` or `references`**).
     `exclude_tests` (boolean): supported only by `callers`, `usages`, `references` (`dependencies`/`dependents` do not support it!).
     `callers`/`dependencies`: `depth` (default `2`, normal `1~3`, `<=4`), `limit` (default `50`, normal `20~40`, 52 KB upper bound `<=90`, never `0`).
     `usages`: `context` (one of `"parameter_type"`, `"return_type"`, `"field"`, `"value"`, `"type"`, `"attribute"`, `"generic_arg"`, `"call"`, `"import"`), `flavor` (comma-separated, including `"component"`), `return_usage` (one of `"discarded"`, `"assigned"`, `"partially_ignored"`, `"returned"`, `"goroutine"`, `"deferred"`, `"argument"`, `"condition"`), `group_by` (`"file"`), `limit` (default `50`, normal `20~40`, 52 KB upper bound `<=75`, **never `0` (server treats 0 as unlimited)**), `max_tokens` (as needed `<=14800`, never `0`).

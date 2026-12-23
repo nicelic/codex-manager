@@ -10,12 +10,13 @@ use super::integrations::{
     gortex_legacy_project_rule_files, gortex_marked_block, gortex_prompt_block,
     join_codex_toml_with_block, normalize_gortex_line_endings,
     parse_codex_gortex_section_to_json, parse_jsonc_value, prompt_block_matches_head_tail,
-    remove_gortex_prompt, render_codex_toml_block, render_gortex_prompt_doc_bytes,
-    upsert_gortex_cursor_prompt, GORTEX_AGENTS, GORTEX_DEFAULT_PROMPT_FILES,
+    remove_gortex_prompt, render_codex_toml_block,
+    upsert_gortex_cursor_prompt, GORTEX_AGENTS,
     GORTEX_REQUIRED_PROMPT_FILE,
 };
 use super::prompt_language::{
-    all_prompt_doc_filenames, current_prompt_language, prompt_doc_filename,
+    all_prompt_doc_filenames, current_prompt_language, doc_enabled_by_key, prompt_doc_filename,
+    prompt_doc_key_from_name, PROMPT_DOC_KEYS,
 };
 use super::ownership::{
     gortex_artifact_fingerprint, gortex_delete_project_mcp_record,
@@ -684,8 +685,17 @@ pub fn ensure_project_gortex_docs_mode_with_filter(
     }
 
     let gortex_dir = gortex_project_dir(&project_clean);
-    let embedded_docs = gortex_embedded_prompt_docs();
-    let is_doc_enabled = |name: &str| enabled_docs.map(|set| set.contains(name)).unwrap_or(true);
+    let language = current_prompt_language();
+    let embedded_docs = super::integrations::gortex_embedded_prompt_docs_for_language(language);
+    let is_doc_enabled = |name: &str| {
+        enabled_docs
+            .map(|set| {
+                prompt_doc_key_from_name(name)
+                    .map(|key| doc_enabled_by_key(set, key))
+                    .unwrap_or_else(|| set.contains(name))
+            })
+            .unwrap_or(true)
+    };
 
     let mut enabled_entries: Vec<(String, Vec<u8>)> = Vec::new();
     // Remove every localized filename before recreating the selected language. This
@@ -773,7 +783,13 @@ pub fn ensure_project_gortex_docs_mode_with_filter(
                 continue;
             }
         }
-        let rendered_bytes = render_gortex_prompt_doc_bytes(name, embedded_bytes, enabled_docs);
+        let rendered_bytes =
+            super::integrations::render_gortex_prompt_doc_bytes_for_language(
+                language,
+                name,
+                embedded_bytes,
+                enabled_docs,
+            );
         if let Err(e) = fs::write(&target, &rendered_bytes) {
             warnings.push(format!("写入项目提示词 {} 失败: {}", target.display(), e));
             continue;
@@ -958,7 +974,7 @@ pub fn upsert_project_cursor_rule_owned(project: &str, install_root: &Path) -> V
     upsert_project_cursor_rule_owned_with_docs(project, install_root, None)
 }
 
-/// 按当前 UI 开关动态重建项目 Cursor 规则块（仅边界定位，不核对旧正文直接整块覆盖替换）。
+/// 按当前 UI 开关与语言动态重建项目 Cursor 规则块（先移除旧受管块，再写入新版本，保留用户自定义内容）。
 pub fn upsert_project_cursor_rule_owned_with_docs(
     project: &str,
     install_root: &Path,
@@ -970,6 +986,9 @@ pub fn upsert_project_cursor_rule_owned_with_docs(
         return warnings;
     }
     let cursor_rule = gortex_cursor_rule_path(&project_clean);
+    if let Err(e) = remove_gortex_prompt(&cursor_rule, "") {
+        warnings.push(format!("清理旧 Cursor 项目规则 {} 失败: {}", cursor_rule.display(), e));
+    }
     let builtin_body = gortex_builtin_prompt_body_for_docs(enabled_docs);
     match upsert_gortex_cursor_prompt(&cursor_rule, &builtin_body) {
         Ok((_, fp)) => {
@@ -1394,25 +1413,23 @@ pub fn inspect_project_gortex_status_with_prompt_docs(
     }
 
     let prompt_language = current_prompt_language();
-    let enabled_target_docs: Vec<&str> = GORTEX_DEFAULT_PROMPT_FILES
+    let enabled_target_docs: Vec<&str> = PROMPT_DOC_KEYS
         .iter()
-        .filter(|&&name| enabled_docs.map(|set| set.contains(name)).unwrap_or(true))
-        .filter_map(|&name| {
-            prompt_doc_filename(
-                prompt_language,
-                super::prompt_language::prompt_doc_key_from_name(name)?,
-            )
+        .filter(|&&key| {
+            enabled_docs
+                .map(|set| doc_enabled_by_key(set, key))
+                .unwrap_or(true)
         })
+        .filter_map(|&key| prompt_doc_filename(prompt_language, key))
         .collect();
-    let disabled_target_docs: Vec<&str> = GORTEX_DEFAULT_PROMPT_FILES
+    let disabled_target_docs: Vec<&str> = PROMPT_DOC_KEYS
         .iter()
-        .filter(|&&name| !enabled_docs.map(|set| set.contains(name)).unwrap_or(true))
-        .filter_map(|&name| {
-            prompt_doc_filename(
-                prompt_language,
-                super::prompt_language::prompt_doc_key_from_name(name)?,
-            )
+        .filter(|&&key| {
+            !enabled_docs
+                .map(|set| doc_enabled_by_key(set, key))
+                .unwrap_or(true)
         })
+        .filter_map(|&key| prompt_doc_filename(prompt_language, key))
         .collect();
 
     let (prompt_configured, prompt_complete) = if enabled_target_docs.is_empty() {
@@ -1441,7 +1458,10 @@ pub fn inspect_project_gortex_status_with_prompt_docs(
     };
 
     let expected_rule_block = normalize_gortex_line_endings(&gortex_prompt_block(
-        &gortex_builtin_prompt_body_for_docs(enabled_docs),
+        &super::integrations::gortex_builtin_prompt_body_for_language(
+            prompt_language,
+            enabled_docs,
+        ),
     ))
     .trim()
     .to_string();
@@ -1457,7 +1477,8 @@ pub fn inspect_project_gortex_status_with_prompt_docs(
                     gortex_cursor_frontmatter_info(&String::from_utf8_lossy(&data));
                 cursor_complete = front_present
                     && front_valid
-                    && prompt_block_matches_head_tail(&block, &expected_rule_block);
+                    && prompt_block_matches_head_tail(&block, &expected_rule_block)
+                    && super::integrations::prompt_block_matches_language(&block, prompt_language);
             }
         }
     }

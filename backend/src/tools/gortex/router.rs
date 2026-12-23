@@ -285,7 +285,17 @@ pub async fn set_prompt_language(
     State(state): State<AppState>,
     Json(payload): Json<GortexPromptLanguageRequest>,
 ) -> impl IntoResponse {
-    match GortexService::set_prompt_language(payload.language).await {
+    let Some(language) = super::prompt_language::PromptLanguage::parse_strict(&payload.language)
+    else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "message": format!("不支持的提示词语言: {}", payload.language.trim()),
+                "success": false
+            })),
+        );
+    };
+    match GortexService::set_prompt_language(language.code().to_string()).await {
         Ok(res) => {
             GortexService::sync_app_state_config(&state).await;
             (
@@ -293,6 +303,7 @@ pub async fn set_prompt_language(
                 Json(json!({
                     "message": res.message,
                     "warnings": res.warnings,
+                    "prompt_language": language.code(),
                     "success": true
                 })),
             )

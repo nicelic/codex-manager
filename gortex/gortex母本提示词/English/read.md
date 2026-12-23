@@ -4,7 +4,7 @@ II. Source reading hub (`read` [7])
 > 2. After obtaining a complete `<repo>/path::Symbol` ID, prefer `read.symbols` (normal batch `2~6`, at most `<=12` within 52 KB) or `read.source` (one symbol). Ambiguous short names return `symbol shorthand "..." is ambiguous`. `read.history` does not resolve short names.
 > 3. Absolutely no folding: `read.file`/`read.source`/`read.editing_context` must explicitly keep `"compress_bodies": false`.
 > 4. **Scalar budget reminder**: `output.max_bytes` clips only top-level array fields (such as `omissions`/`dependents`); it **never truncates** the scalar `content` body of `read.file` or the scalar `source` body of `read.source`. Keep the body within 52 KB with `read.file` `options.limit` (and `options.max_chars: 49000` for overlong lines/compressed files); use paged `read.file` reads for a single function over 350 lines.
-> 5. **Frequent wrong-parameter warning**: among the 7 operations, **only `summary` allows `options.repo`** (passing `repo` to the other 6, including `file`/`source`/`symbols`, returns `invalid_argument`), and **only `file` allows `options.new_user_task`. `summary` on a file with no defined symbols returns `file_not_indexed`; immediately use `read.file` and do not retry. `editing_context` accepts only `target.file` or `target.symbol` (not `target.symbols`).
+> 5. **Frequent wrong-parameter warning**: among the 7 operations, **only `summary` allows `options.repo`** (passing `repo` to the other 6, including `file`/`source`/`symbols`, returns `invalid_argument`), and **only `file` allows `options.new_user_task`**. `summary` on a file with no defined symbols returns `file_not_indexed`; immediately use `read.file` and do not retry. `editing_context` accepts only `target.file` or `target.symbol` (not `target.symbols`).
 > 6. **No blind reads and no zero**: prefer `read.summary` → `read.source`/`read.symbols` for code. When `read.file` is necessary, start with normal `limit: 50~80`; **never pass `limit: 0` (it reads to EOF) or `max_bytes: 0`**.
 4. `read` — close reading of source and files (flat facade, 7 operations)
 Complete baseline templates (tool: `read`):
@@ -34,7 +34,7 @@ Other parameter positions:
   `context`:
     `"compress_bodies"` (boolean, must explicitly be `false`): applies to `file`, `source`, and `editing_context`; never set it to `true`.
     `"context_lines"` (integer, default `3`, normal `2~5`): applies to `source` and `symbols` (effective only with `include_source: true`) and adds context lines around the symbol.
-    `"max_lines` (integer, default `0`): although accepted by `file` and `source`, omit it when preparing to read or edit complete code (do not pass explicit `0` either).
+    `"max_lines"` (integer, default `0`): although accepted by `file` and `source`, omit it when preparing to read or edit complete code (do not pass explicit `0` either).
   `options` (strict `repo` and `new_user_task` boundaries):
     Domain selectors (only `summary` allows them): `summary` supports `repo` (including `"*"`), `project`, `scope`, `workspace`, and `ref` (for a non-active repository in multi-repository work, `options.repo` is required; when `repo`/`project`/`ref` is explicit, `scope` no longer narrows repositories); the other 6 operations (`file`/`source`/`symbols`/`editing_context`/`history`/`artifact`) forbid `repo`/`project`/`workspace`/`scope` and other repository selectors.
     `"new_user_task"` (boolean): legal only for `read.file` (pass `true` only on the first call for a new user question); forbidden for the other 6.

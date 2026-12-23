@@ -53,4 +53,4 @@
   `output` 位置：
     前 8 项：`{"format": "json", "max_bytes": 52000}`（**严禁传 `0` 取消上限**；其中 `callers`/`dependencies`/`dependents`/`usages`/`cluster` 声明 `compact`，按规范禁传 `compact: true`）；
     `references`、`declaration`：`{"format": "json"}`（Schema 无 `max_bytes`；`declaration` 底层支持 `json`/`toon` 无 `gcx`）；
-    `import_path`：不传 `output`。
+    `import_path`：不传 `output`。

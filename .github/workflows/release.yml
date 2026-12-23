@@ -129,20 +129,44 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $zhDir = "gortex/gortex母本提示词/中文"
           $enDir = "gortex/gortex母本提示词/English"
-          $requiredZh = Join-Path $zhDir "使用gortex-mcp前必读内容.md"
-          $requiredEn = Join-Path $enDir "before-using-gortex-mcp.md"
-          if (-not (Test-Path $requiredZh) -or -not (Test-Path $requiredEn)) {
-            Write-Error "Both localized Gortex prompt directories and prerequisite files must be present in Git checkout."
+          $expectedZh = @(
+            "使用gortex-mcp前必读内容.md",
+            "search.md",
+            "read.md",
+            "edit.md",
+            "refactor.md",
+            "change.md",
+            "analyze.md",
+            "relations.md",
+            "trace.md",
+            "其他.md"
+          ) | Sort-Object
+          $expectedEn = @(
+            "before-using-gortex-mcp.md",
+            "search.md",
+            "read.md",
+            "edit.md",
+            "refactor.md",
+            "change.md",
+            "analyze.md",
+            "relations.md",
+            "trace.md",
+            "other.md"
+          ) | Sort-Object
+          if (-not (Test-Path $zhDir) -or -not (Test-Path $enDir)) {
+            Write-Error "Both localized Gortex prompt directories must be present in Git checkout."
             exit 1
           }
-          $zhFiles = @(Get-ChildItem -Path $zhDir -Filter "*.md")
-          $enFiles = @(Get-ChildItem -Path $enDir -Filter "*.md")
-          if ($zhFiles.Count -ne 10 -or $enFiles.Count -ne 10) {
-            Write-Error "Expected 10 Chinese and 10 English Gortex prompt documents; found $($zhFiles.Count) and $($enFiles.Count)."
+          $zhFiles = @(Get-ChildItem -Path $zhDir -Filter "*.md" -File)
+          $enFiles = @(Get-ChildItem -Path $enDir -Filter "*.md" -File)
+          $actualZh = @($zhFiles | Select-Object -ExpandProperty Name | Sort-Object)
+          $actualEn = @($enFiles | Select-Object -ExpandProperty Name | Sort-Object)
+          if (($actualZh -join "`n") -ne ($expectedZh -join "`n")) {
+            Write-Error "Chinese Gortex prompt file list mismatch! Expected: $($expectedZh -join ', ') | Actual: $($actualZh -join ', ')"
             exit 1
           }
-          if (-not ($enFiles.Name -contains "other.md")) {
-            Write-Error "English Gortex prompt filename other.md is missing."
+          if (($actualEn -join "`n") -ne ($expectedEn -join "`n")) {
+            Write-Error "English Gortex prompt file list mismatch! Expected: $($expectedEn -join ', ') | Actual: $($actualEn -join ', ')"
             exit 1
           }
           Write-Host "Embedded Chinese Gortex prompt files:"

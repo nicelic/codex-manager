@@ -8,16 +8,42 @@ if (-not $root) { $root = Get-Location }
 $gortexDir = Join-Path $root "gortex"
 $zhPromptDir = Join-Path $gortexDir "gortex母本提示词\中文"
 $enPromptDir = Join-Path $gortexDir "gortex母本提示词\English"
-$requiredZhPrompt = Join-Path $zhPromptDir "使用gortex-mcp前必读内容.md"
-$requiredEnPrompt = Join-Path $enPromptDir "before-using-gortex-mcp.md"
-if (-not (Test-Path $requiredZhPrompt) -or -not (Test-Path $requiredEnPrompt)) {
-    Write-Error "Missing Chinese/English Gortex prompt assets. Ensure both localized directories exist before publishing."
+$expectedZhNames = @(
+    "使用gortex-mcp前必读内容.md",
+    "search.md",
+    "read.md",
+    "edit.md",
+    "refactor.md",
+    "change.md",
+    "analyze.md",
+    "relations.md",
+    "trace.md",
+    "其他.md"
+) | Sort-Object
+$expectedEnNames = @(
+    "before-using-gortex-mcp.md",
+    "search.md",
+    "read.md",
+    "edit.md",
+    "refactor.md",
+    "change.md",
+    "analyze.md",
+    "relations.md",
+    "trace.md",
+    "other.md"
+) | Sort-Object
+if (-not (Test-Path $zhPromptDir) -or -not (Test-Path $enPromptDir)) {
+    Write-Error "Missing Chinese/English Gortex prompt directories. Ensure both localized directories exist before publishing."
     exit 1
 }
-$zhPromptFiles = @(Get-ChildItem -Path $zhPromptDir -Filter "*.md")
-$enPromptFiles = @(Get-ChildItem -Path $enPromptDir -Filter "*.md")
-if ($zhPromptFiles.Count -ne 10 -or $enPromptFiles.Count -ne 10) {
-    Write-Error "Expected 10 Chinese and 10 English Gortex prompt files; found $($zhPromptFiles.Count) and $($enPromptFiles.Count)."
+$actualZhNames = @(Get-ChildItem -Path $zhPromptDir -Filter "*.md" -File | Select-Object -ExpandProperty Name | Sort-Object)
+$actualEnNames = @(Get-ChildItem -Path $enPromptDir -Filter "*.md" -File | Select-Object -ExpandProperty Name | Sort-Object)
+if (($actualZhNames -join "`n") -ne ($expectedZhNames -join "`n")) {
+    Write-Error "Chinese Gortex prompt file list mismatch!`nExpected: $($expectedZhNames -join ', ')`nActual:   $($actualZhNames -join ', ')"
+    exit 1
+}
+if (($actualEnNames -join "`n") -ne ($expectedEnNames -join "`n")) {
+    Write-Error "English Gortex prompt file list mismatch!`nExpected: $($expectedEnNames -join ', ')`nActual:   $($actualEnNames -join ', ')"
     exit 1
 }
 $gitTrackedGortex = & git -C $root ls-files -- gortex

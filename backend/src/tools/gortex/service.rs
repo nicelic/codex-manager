@@ -13,7 +13,8 @@ use super::integrations::*;
 use super::ownership::*;
 use super::project_mcp::*;
 use super::prompt_language::{
-    all_prompt_doc_filenames, prompt_doc_filename, prompt_doc_key_from_name, PromptLanguage,
+    all_filenames_for_key, all_prompt_doc_filenames, doc_enabled_by_key, prompt_doc_filename,
+    PromptLanguage, PROMPT_DOC_KEYS,
 };
 use super::reconcile::{
     clear_mcp_patrol_snapshots, ensure_gortex_watch_config,
@@ -3186,15 +3187,14 @@ impl GortexService {
 
         let prompt_language = PromptLanguage::parse(&app_cfg.gortex_prompt_language);
         let enabled_prompt_docs = enabled_gortex_prompt_doc_set(&app_cfg);
-        let prompt_doc_switches: Vec<GortexPromptDocOption> = GORTEX_DEFAULT_PROMPT_FILES
+        // [Filename-sync review warning] UI switch labels follow `prompt_language.rs` mappings.
+        let prompt_doc_switches: Vec<GortexPromptDocOption> = PROMPT_DOC_KEYS
             .iter()
-            .filter_map(|&canonical| {
-                let key = prompt_doc_key_from_name(canonical)?;
+            .filter_map(|&key| {
                 let localized = prompt_doc_filename(prompt_language, key)?;
                 Some(GortexPromptDocOption {
                     name: localized.to_string(),
-                    enabled: enabled_prompt_docs.contains(localized)
-                        || enabled_prompt_docs.contains(canonical),
+                    enabled: doc_enabled_by_key(&enabled_prompt_docs, key),
                 })
             })
             .collect();
@@ -5116,10 +5116,12 @@ impl GortexService {
             })?;
 
             let enabled_set = enabled_gortex_prompt_doc_set(&updated_cfg);
-            let disabled_names: Vec<String> = GORTEX_DEFAULT_PROMPT_FILES
+            // [Filename-sync review warning] Remove both Chinese and English filenames for every disabled key.
+            let disabled_names: Vec<String> = PROMPT_DOC_KEYS
                 .iter()
-                .filter(|&&name| !enabled_set.contains(name))
-                .map(|&name| name.to_string())
+                .filter(|&&key| !doc_enabled_by_key(&enabled_set, key))
+                .flat_map(|&key| all_filenames_for_key(key))
+                .map(str::to_string)
                 .collect();
 
             let ownership_snapshot = read_gortex_ownership(&install_root).unwrap_or_default();
@@ -5192,11 +5194,11 @@ impl GortexService {
             Ok(GortexOperationResponse {
                 message: format!(
                     "已保存项目提示词开关（启用 {}/{} 个文档）。",
-                    GORTEX_DEFAULT_PROMPT_FILES
+                    PROMPT_DOC_KEYS
                         .iter()
-                        .filter(|name| enabled_set.contains(**name))
+                        .filter(|&&key| doc_enabled_by_key(&enabled_set, key))
                         .count(),
-                    GORTEX_DEFAULT_PROMPT_FILES.len()
+                    PROMPT_DOC_KEYS.len()
                 ),
                 warnings: if warnings.is_empty() { None } else { Some(warnings) },
             })
@@ -5208,10 +5210,13 @@ impl GortexService {
     }
 
 
+    /// [Filename-sync review warning] Deletes all localized project `.md` filenames and replaces
+    /// managed rule blocks for all seven platforms before recreating the target language version.
     pub async fn set_prompt_language(
         raw_language: String,
     ) -> Result<GortexOperationResponse, String> {
-        let target = PromptLanguage::parse(&raw_language);
+        let target = PromptLanguage::parse_strict(&raw_language)
+            .ok_or_else(|| format!("不支持的提示词语言: {}", raw_language.trim()))?;
         let target_code = target.code().to_string();
         let _op_guard = gortex_lifecycle_lock().lock().await;
         let resp = tokio::task::spawn_blocking(move || -> Result<GortexOperationResponse, String> {
@@ -5315,6 +5320,12 @@ impl GortexService {
                 }
             }
 
+            for &agent in GORTEX_AGENTS {
+                invalidate_global_agent_patrol_snapshots(agent);
+            }
+            for project in &all_projects {
+                invalidate_project_patrol_snapshots(project);
+            }
             refresh_watch_enforcer_snapshots(&config_path, &Self::get_project_registry_path());
             if updated_cfg.has_any_patrol_target() {
                 warm_mcp_patrol_snapshots(&all_projects);

@@ -149,6 +149,8 @@ input:disabled { border-color: #243b52; color: #60738b; background: #08111c; cur
 .gortex-prompt-docs-header label { margin-bottom: 0; }
 .gortex-prompt-docs-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; flex-wrap: wrap; }
 .gortex-prompt-docs-actions button { min-height: 30px; padding: 4px 10px; font-size: 12px; }
+.gortex-prompt-docs-actions .gortex-prompt-language-button { border-color: #36688d; background: #10253a; color: #e6f4ff; }
+.gortex-prompt-docs-actions .gortex-prompt-language-button:hover:not(:disabled) { border-color: #66d9ef; background: #173452; }
 .gortex-prompt-docs-count { color: #9eb2cb; font: 12px Consolas, "Microsoft YaHei", monospace; white-space: nowrap; }
 .gortex-prompt-docs-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
 .llmtrim-control .gortex-prompt-doc-item { display: flex; align-items: center; gap: 9px; min-width: 0; margin: 0; padding: 8px 11px; border: 1px solid #27415e; border-radius: 8px; background: #0b1727; cursor: pointer; transition: border-color .15s ease, background .15s ease; }

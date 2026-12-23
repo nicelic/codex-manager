@@ -1290,7 +1290,7 @@ projects:
         if test_prompt_is_chinese() {
             assert!(inst.contains("Gortex MCP 强制使用引导"));
         } else {
-            assert!(inst.contains("Gortex MCP is mandatory"));
+            assert!(inst.contains("Gortex MCP mandatory guidance"));
         }
         assert_eq!(inst, expected_init);
 
@@ -1334,7 +1334,8 @@ projects:
         if test_prompt_is_chinese() {
             assert!(search_desc.contains("避免与原生工具混用"));
         } else {
-            assert!(search_desc.contains("Use UTF-8"));
+            assert!(search_desc.contains("avoid mixing with native tools"));
+            assert!(search_desc.contains("explicit user confirmation in advance"));
         }
         assert!(search_tool["inputSchema"]["properties"].get("view").is_none());
         let analyze_tool = tools_arr.iter().find(|t| t["name"] == "analyze").unwrap();
@@ -3018,11 +3019,7 @@ projects:
         let hinted_match = inject_tool_call_error_hint(match_err, ToolErrorTarget::Edit).unwrap();
         let vm: serde_json::Value = serde_json::from_str(&hinted_match).unwrap();
         let hinted_match_text = vm["result"]["content"][0]["text"].as_str().unwrap();
-        if test_prompt_is_chinese() {
-            assert!(hinted_match_text.contains("read(operation:\"file\""));
-        } else {
-            assert!(hinted_match_text.contains(".gortex/edit.md"));
-        }
+        assert!(hinted_match_text.contains("read(operation:\"file\""));
 
         // Mode lock failure gets planning_mode unlock command
         let mode_err = r#"{"jsonrpc":"2.0","id":11,"result":{"isError":true,"content":[{"type":"text","text":"tool_blocked_by_mode"}]}}"#;
@@ -3047,36 +3044,25 @@ projects:
         let hinted_drift = inject_tool_call_error_hint(drift_err, ToolErrorTarget::Edit).unwrap();
         assert!(hinted_drift.contains("base_sha"));
         assert!(!hinted_drift.contains("唯一锚点取 3~8 行"));
+        assert!(!hinted_drift.contains("3~8-line anchor"));
 
         // Uncertain write / timeout must direct caller to receipt / status_only instead of blind replay
         let timeout_err = r#"{"jsonrpc":"2.0","id":11,"result":{"isError":true,"content":[{"type":"text","text":"mutation_commit=commit-1 the work may still complete in the background"}]}}"#;
         let hinted_timeout =
             inject_tool_call_error_hint(timeout_err, ToolErrorTarget::Edit).unwrap();
-        if test_prompt_is_chinese() {
-            assert!(hinted_timeout.contains("change(operation:\\\"receipt\\\")"));
-        } else {
-            assert!(hinted_timeout.contains(".gortex/edit.md"));
-        }
+        assert!(hinted_timeout.contains("change(operation:\\\"receipt\\\")"));
 
         // Pending symbol edit on refactor gets require_fresh + freshness_scope hint
         let pending_err = r#"{"jsonrpc":"2.0","id":12,"result":{"isError":true,"content":[{"type":"text","text":"symbol_edit_pending: wait for background publication"}]}}"#;
         let hinted_pending =
             inject_tool_call_error_hint(pending_err, ToolErrorTarget::Refactor).unwrap();
-        if test_prompt_is_chinese() {
-            assert!(hinted_pending.contains("require_fresh"));
-            assert!(hinted_pending.contains("freshness_scope"));
-        } else {
-            assert!(hinted_pending.contains(".gortex/refactor.md"));
-        }
+        assert!(hinted_pending.contains("require_fresh"));
+        assert!(hinted_pending.contains("freshness_scope"));
 
         // Projection deadline on search gets text/files fallback hint
         let proj_err = r#"{"jsonrpc":"2.0","id":13,"result":{"isError":true,"content":[{"type":"text","text":"projection: build past the deadline"}]}}"#;
         let hinted_proj = inject_tool_call_error_hint(proj_err, ToolErrorTarget::Search).unwrap();
-        if test_prompt_is_chinese() {
-            assert!(hinted_proj.contains("search(operation:\\\"text\\\")"));
-        } else {
-            assert!(hinted_proj.contains(".gortex/search.md"));
-        }
+        assert!(hinted_proj.contains("search(operation:\\\"text\\\")"));
     }
 
     #[test]
@@ -3282,7 +3268,8 @@ projects:
         if test_prompt_is_chinese() {
             assert!(refactor_desc.contains("避免与原生工具混用"));
         } else {
-            assert!(refactor_desc.contains("Use UTF-8"));
+            assert!(refactor_desc.contains("avoid mixing with native tools"));
+            assert!(refactor_desc.contains("explicit user confirmation in advance"));
         }
         let session_desc = tools_arr
             .iter()
@@ -3303,7 +3290,8 @@ projects:
         if test_prompt_is_chinese() {
             assert!(relations_desc.contains("避免与原生工具混用"));
         } else {
-            assert!(relations_desc.contains("Use UTF-8"));
+            assert!(relations_desc.contains("avoid mixing with native tools"));
+            assert!(relations_desc.contains("explicit user confirmation in advance"));
         }
 
         // Verify enabled relations call still classifies when 8/10 active
@@ -5635,6 +5623,186 @@ projects:
         assert_eq!(plan.degraded_tracking, vec![degraded_proj.path]);
         assert!(plan.completed_tracking.is_empty());
         assert!(plan.newly_discovered_projects.is_empty());
+    }
+
+    #[test]
+    fn test_bilingual_prompt_full_parity_and_guards() {
+        use std::collections::BTreeSet;
+        use crate::tools::gortex::bridge::{
+            build_mcp_initialize_instructions_for_language,
+            get_benchmark_templates_for_tool_in_language,
+            inject_tool_call_error_hint_for_language,
+            rewrite_mcp_tools_list_response_for_language, ToolErrorTarget,
+            GORTEX_MCP_INITIALIZE_INSTRUCTIONS, GORTEX_MCP_INITIALIZE_INSTRUCTIONS_EN,
+        };
+        use crate::tools::gortex::integrations::{
+            gortex_builtin_prompt_body_for_language, gortex_embedded_prompt_docs_for_language,
+            gortex_prompt_block, prompt_block_matches_language,
+            render_gortex_prompt_doc_bytes_for_language, GORTEX_TASK_TRACKING_RULE_EN,
+            GORTEX_TASK_TRACKING_RULE_ZH,
+        };
+        use crate::tools::gortex::prompt_language::{
+            all_filenames_for_key, prompt_doc_filename, PromptLanguage, PROMPT_DOC_KEYS,
+        };
+
+        let all_keys: BTreeSet<String> = PROMPT_DOC_KEYS.iter().map(|&k| k.to_string()).collect();
+        let mut keys_8 = all_keys.clone();
+        keys_8.remove("refactor");
+        keys_8.remove("other");
+        let mut only_required = BTreeSet::new();
+        only_required.insert("required".to_string());
+        let mut no_required = BTreeSet::new();
+        no_required.insert("search".to_string());
+        no_required.insert("read".to_string());
+        let empty = BTreeSet::new();
+
+        for lang in [PromptLanguage::Chinese, PromptLanguage::English] {
+            let todo_rule = match lang {
+                PromptLanguage::Chinese => GORTEX_TASK_TRACKING_RULE_ZH,
+                PromptLanguage::English => GORTEX_TASK_TRACKING_RULE_EN,
+            };
+            let base_init = match lang {
+                PromptLanguage::Chinese => GORTEX_MCP_INITIALIZE_INSTRUCTIONS,
+                PromptLanguage::English => GORTEX_MCP_INITIALIZE_INSTRUCTIONS_EN,
+            };
+            let required_file = prompt_doc_filename(lang, "required").unwrap();
+            let other_file = prompt_doc_filename(lang, "other").unwrap();
+
+            // 1. All 11 tools extract verbatim benchmark templates in both languages
+            for tool in [
+                "edit", "refactor", "read", "search", "analyze", "relations", "trace", "change",
+                "workspace", "workspace_admin", "session",
+            ] {
+                let tmpl = get_benchmark_templates_for_tool_in_language(lang, tool)
+                    .unwrap_or_else(|| panic!("missing {lang:?} template for {tool}"));
+                assert!(tmpl.contains(tool));
+            }
+
+            // 2. initialize.instructions: None == Some(all), 8/10, 1/10, 0/10 (zero .gortex leak!)
+            let init_none = build_mcp_initialize_instructions_for_language(lang, None);
+            let init_all = build_mcp_initialize_instructions_for_language(lang, Some(&all_keys));
+            assert_eq!(init_none, init_all);
+            assert!(init_all.starts_with(base_init));
+            assert!(init_all.ends_with(todo_rule));
+            let init_8 = build_mcp_initialize_instructions_for_language(lang, Some(&keys_8));
+            assert!(init_8.contains(&format!(".gortex/{required_file}")));
+            assert!(!init_8.contains("refactor"));
+            assert!(init_8.contains("relations"));
+            let init_0 = build_mcp_initialize_instructions_for_language(lang, Some(&empty));
+            assert!(!init_0.contains(".gortex"), "0/10 init leaked .gortex in {lang:?}: {init_0}");
+            assert!(init_0.ends_with(todo_rule));
+
+            // 3. Built-in 7-platform rules: UTF-8 confirmation, no-mixing, 1/10 no `()`, 0/10 no `.gortex`
+            let body_all = gortex_builtin_prompt_body_for_language(lang, Some(&all_keys));
+            let body_1 = gortex_builtin_prompt_body_for_language(lang, Some(&only_required));
+            let body_no_req = gortex_builtin_prompt_body_for_language(lang, Some(&no_required));
+            let body_0 = gortex_builtin_prompt_body_for_language(lang, Some(&empty));
+            assert!(body_all.contains(&format!(".gortex/{required_file}")));
+            assert!(body_all.ends_with(todo_rule));
+            assert!(!body_1.contains("()"), "1/10 body has empty parens in {lang:?}: {body_1}");
+            assert!(body_1.contains(&format!(".gortex/{required_file}")));
+            assert!(!body_no_req.contains(&format!(".gortex/{required_file}")));
+            assert!(body_no_req.contains(".gortex/search.md"));
+            assert!(body_no_req.contains(".gortex/read.md"));
+            assert!(!body_0.contains(".gortex"), "0/10 body leaked .gortex in {lang:?}: {body_0}");
+            assert!(prompt_block_matches_language(&gortex_prompt_block(&body_all), lang));
+            let other_lang = match lang {
+                PromptLanguage::Chinese => PromptLanguage::English,
+                PromptLanguage::English => PromptLanguage::Chinese,
+            };
+            assert!(!prompt_block_matches_language(&gortex_prompt_block(&body_all), other_lang));
+
+            if lang == PromptLanguage::English {
+                assert!(body_all.contains("explicit user confirmation in advance"));
+                assert!(body_all.contains("mixing host native read/write/search/edit tools"));
+                assert!(body_all.contains("tasks/<task-name>.md"));
+                assert!(body_all.contains("Checked available tools and confirmed no native Todo/Plan/Steps/Task tool exists"));
+            } else {
+                assert!(body_all.contains("使用其他编码或格式须事先经用户明确确认"));
+                assert!(body_all.contains("严禁与宿主原生读写/搜索/编辑工具混用"));
+                assert!(body_all.contains("任务/<任务名称>.md"));
+                assert!(body_all.contains("已核查可用工具，确认不存在任何 Todo/Plan/Steps/Task 类原生工具"));
+            }
+
+            // 4. Dynamic overview doc rendering in both languages
+            let docs = gortex_embedded_prompt_docs_for_language(lang);
+            let required_raw = docs
+                .iter()
+                .find(|(name, _)| name == required_file)
+                .map(|(_, b)| b.clone())
+                .unwrap();
+            assert_eq!(
+                render_gortex_prompt_doc_bytes_for_language(lang, required_file, &required_raw, Some(&all_keys)),
+                required_raw
+            );
+            let rendered_8 = String::from_utf8(render_gortex_prompt_doc_bytes_for_language(
+                lang,
+                required_file,
+                &required_raw,
+                Some(&keys_8),
+            ))
+            .unwrap();
+            assert!(!rendered_8.contains(".gortex/refactor.md"));
+            assert!(!rendered_8.contains(&format!(".gortex/{other_file}")));
+            assert!(rendered_8.contains(".gortex/search.md"));
+
+            // 5. tools/list full Contract + capabilities + read.target parity
+            let resp_tools = r#"{
+                "jsonrpc":"2.0","id":2,
+                "result":{"tools":[
+                    {"name":"search","description":"s","inputSchema":{"type":"object","properties":{}}},
+                    {"name":"read","description":"r","inputSchema":{"type":"object","properties":{"target":{"type":"object"}}}},
+                    {"name":"edit","description":"e","inputSchema":{"type":"object","properties":{"operation":{"type":"string"},"changes":{"type":"array"}}}},
+                    {"name":"refactor","description":"rf","inputSchema":{"type":"object","properties":{}}},
+                    {"name":"capabilities","description":"c","inputSchema":{"type":"object","properties":{}}}
+                ]}
+            }"#;
+            let vt: serde_json::Value = serde_json::from_str(
+                &rewrite_mcp_tools_list_response_for_language(lang, resp_tools, Some(&all_keys)).unwrap()
+            ).unwrap();
+            let tools = vt["result"]["tools"].as_array().unwrap();
+            let desc_of = |n: &str| {
+                tools.iter().find(|t| t["name"] == n).unwrap()["description"].as_str().unwrap().to_string()
+            };
+            assert!(desc_of("search").contains("path_prefix"));
+            assert!(desc_of("read").contains("max_bytes never truncates"));
+            assert!(desc_of("edit").contains("commit_evidence"));
+            assert!(desc_of("refactor").contains("FORBIDDEN: options.repo"));
+            assert!(desc_of("capabilities").contains(&format!(".gortex/{other_file}")));
+            let read_target_desc = tools.iter().find(|t| t["name"] == "read").unwrap()["inputSchema"]["properties"]["target"]["description"]
+                .as_str()
+                .unwrap();
+            assert!(read_target_desc.contains("history"));
+
+            // 6. Full tools/call runtime error guards in both languages
+            let mk_err = |msg: &str| {
+                serde_json::json!({
+                    "jsonrpc":"2.0","id":1,
+                    "result":{"isError":true,"content":[{"type":"text","text":msg}]}
+                }).to_string()
+            };
+            let proj_hint = inject_tool_call_error_hint_for_language(lang, &mk_err("projection: build past the deadline"), ToolErrorTarget::Search, Some(&all_keys)).unwrap();
+            assert!(proj_hint.contains("search(operation:\\\"text\\\")"));
+            let drift_hint = inject_tool_call_error_hint_for_language(lang, &mk_err("base_sha mismatch"), ToolErrorTarget::Edit, Some(&all_keys)).unwrap();
+            assert!(drift_hint.contains("base_sha"));
+            let timeout_hint = inject_tool_call_error_hint_for_language(lang, &mk_err("mutation_commit=c1"), ToolErrorTarget::Edit, Some(&all_keys)).unwrap();
+            assert!(timeout_hint.contains("change(operation:\\\"receipt\\\")"));
+            let pending_hint = inject_tool_call_error_hint_for_language(lang, &mk_err("symbol_edit_pending"), ToolErrorTarget::Refactor, Some(&all_keys)).unwrap();
+            assert!(pending_hint.contains("require_fresh"));
+            let trace_hint = inject_tool_call_error_hint_for_language(lang, &mk_err("accepted_by flow"), ToolErrorTarget::Trace, Some(&all_keys)).unwrap();
+            assert!(trace_hint.contains("data.accepted_by"));
+            let change_hint = inject_tool_call_error_hint_for_language(lang, &mk_err("accepted_by tests"), ToolErrorTarget::Change, Some(&all_keys)).unwrap();
+            assert!(change_hint.contains("data.accepted_by"));
+            let unindexed_edit = inject_tool_call_error_hint_for_language(lang, &mk_err("file_not_indexed"), ToolErrorTarget::Edit, Some(&all_keys)).unwrap();
+            assert!(!unindexed_edit.contains("no code symbols") && !unindexed_edit.contains("无代码符号"));
+        }
+
+        // Disabled-name cleanup list covers both languages for special filenames
+        assert_eq!(
+            all_filenames_for_key("required"),
+            vec!["使用gortex-mcp前必读内容.md", "before-using-gortex-mcp.md"]
+        );
+        assert_eq!(all_filenames_for_key("other"), vec!["其他.md", "other.md"]);
     }
 }
 

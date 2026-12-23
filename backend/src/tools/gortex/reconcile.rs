@@ -10,10 +10,12 @@ use super::integrations::{
     enabled_gortex_prompt_doc_set, ensure_codex_global_limits_at_path,
     ensure_omp_global_limits_at_path, global_mcp_entry_exists_at_path,
     gortex_builtin_prompt_body_for_docs, gortex_config_path, gortex_cursor_rule_path,
-    gortex_omp_watch_config_path, gortex_prompt_paths, prompt_markers_exist_at_path,
+    gortex_omp_watch_config_path, gortex_prompt_paths, prompt_file_matches_language,
+    prompt_markers_exist_at_path, remove_gortex_prompt,
     update_codex_mcp_config_owned_at_path, update_json_mcp_config_owned_at_path,
     upsert_gortex_prompt, GORTEX_AGENTS,
 };
+use super::prompt_language::{current_prompt_language, PromptLanguage};
 use super::project_mcp::{
     ensure_project_gortex_docs_mode_with_filter, gortex_project_mcp_config_path,
     gortex_register_project_mcp_for_single_agent, project_cursor_rule_markers_exist,
@@ -717,6 +719,7 @@ fn store_db_stat_sig(install_root: &Path) -> StoreDbStatSig {
 #[derive(Default)]
 pub struct McpPatrolSnapshots {
     pub files: HashMap<PathBuf, (SystemTime, u64)>,
+    pub prompt_language: Option<PromptLanguage>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -760,6 +763,7 @@ pub fn clear_mcp_patrol_snapshots() {
     if let Ok(mut lock) = PATROL_SNAPSHOTS.lock() {
         if let Some(ref mut snaps) = *lock {
             snaps.files.clear();
+            snaps.prompt_language = None;
         }
     }
 }
@@ -877,6 +881,7 @@ pub fn warm_mcp_patrol_snapshots(tracked_projects: &[String]) {
     for proj in tracked_projects {
         insert_project_snapshots(&mut next, proj);
     }
+    next.prompt_language = Some(current_prompt_language());
     if let Ok(mut lock) = PATROL_SNAPSHOTS.lock() {
         *lock = Some(next);
     }
@@ -963,7 +968,14 @@ pub fn reconcile_mcp_patrol_at_paths_with_prompt_docs(
         || project_targets.iter().any(|p| p.enabled);
     if !any_active {
         snapshots.files.clear();
+        snapshots.prompt_language = None;
         return outcome;
+    }
+
+    let expected_prompt_language = current_prompt_language();
+    if snapshots.prompt_language != Some(expected_prompt_language) {
+        snapshots.files.clear();
+        snapshots.prompt_language = Some(expected_prompt_language);
     }
 
     // 1. 各平台全局 MCP 配置独立巡检（仅当平台已开启且本机检测到平台存在时巡检）
@@ -1018,7 +1030,10 @@ pub fn reconcile_mcp_patrol_at_paths_with_prompt_docs(
         if !need_check {
             continue;
         }
-        if !prompt_markers_exist_at_path(prompt_path) {
+        if !prompt_markers_exist_at_path(prompt_path)
+            || !prompt_file_matches_language(prompt_path, expected_prompt_language)
+        {
+            let _ = remove_gortex_prompt(prompt_path, "");
             match upsert_gortex_prompt(prompt_path, &builtin_body) {
                 Ok((true, _)) => outcome.healed_global += 1,
                 Ok((false, _)) => {}
@@ -1085,7 +1100,9 @@ pub fn reconcile_mcp_patrol_at_paths_with_prompt_docs(
             (Some(_), _) => true,
         };
         if rule_need_check {
-            if !project_cursor_rule_markers_exist(&cursor_rule) {
+            if !project_cursor_rule_markers_exist(&cursor_rule)
+                || !prompt_file_matches_language(&cursor_rule, expected_prompt_language)
+            {
                 let w = upsert_project_cursor_rule_owned_with_docs(
                     proj,
                     install_root,

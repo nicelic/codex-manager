@@ -2006,11 +2006,13 @@ async function updateGortexPromptDocs(switchesMap) {
 }
 
 
-const gortexPromptLanguageLabel = computed(() =>
-  gortex.promptLanguage === 'zh' ? '中文' : '英文'
-)
 const gortexPromptLanguageButtonText = computed(() =>
-  gortex.promptLanguage === 'zh' ? '提示词/英文' : '提示词/中文'
+  gortex.promptLanguage === 'zh' ? '提示词/中文' : '提示词/英文'
+)
+const gortexPromptLanguageButtonTitle = computed(() =>
+  gortex.promptLanguage === 'zh'
+    ? '当前为中文提示词，点击确认后切换为英文'
+    : '当前为英文提示词，点击确认后切换为中文'
 )
 
 async function updateGortexPromptLanguage(language) {
@@ -2041,11 +2043,12 @@ async function updateGortexPromptLanguage(language) {
 
 function requestGortexPromptLanguageSwitch(event) {
   if (gortexBusy.value) return
+  const currentLabel = gortex.promptLanguage === 'zh' ? '中文' : '英文'
   const target = gortex.promptLanguage === 'zh' ? 'en' : 'zh'
   const targetLabel = target === 'zh' ? '中文' : '英文'
   openConfirmation({
     title: '切换提示词语言',
-    description: `确认将所有 Gortex 提示词切换为${targetLabel}？系统会先删除当前受管提示词文件和平台规则区块，再重新创建${targetLabel}版本。`,
+    description: `确认将全部 Gortex 提示词从${currentLabel}切换为${targetLabel}？系统会先删除当前受管 .md 提示词文件与各平台规则区块，再重新创建${targetLabel}版本（同时切换桥接提示词语言）。`,
     confirmLabel: '确定切换',
     trigger: event?.currentTarget,
     onConfirm: () => updateGortexPromptLanguage(target),
@@ -3320,9 +3323,11 @@ onBeforeUnmount(() => {
               <span>仅控制项目 .gortex 目录下的 10 个 .md 提示词文件。勾选时在注册 MCP、项目注册及巡检中生成对应文件；取消勾选会立即删除已生成的对应文件，开关状态持久落盘（移除 MCP 不会重置）。</span>
             </label>
             <div class="gortex-prompt-docs-actions">
-              <span class="gortex-prompt-language-current">当前：{{ gortexPromptLanguageLabel }}</span>
               <button
                 type="button"
+                class="gortex-prompt-language-button"
+                :title="gortexPromptLanguageButtonTitle"
+                :aria-label="gortexPromptLanguageButtonTitle"
                 :disabled="gortexBusy"
                 @click="requestGortexPromptLanguageSwitch($event)"
               >{{ gortexPromptLanguageButtonText }}</button>
